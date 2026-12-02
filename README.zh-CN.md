@@ -28,7 +28,22 @@
 - **Antigravity**（插件宿主环境）
 - 系统 `PATH` 中至少安装了一个外部编码 Agent（例如 DeepSeek Harness `dsh`、`claude-code-acp`、`codex-acp`、`opencode` 或 `gemini`）
 
-### 从源码构建并安装
+### 方式一：让 Agent 一键安装（推荐）
+
+直接把下面这段 Prompt 复制发送给 Antigravity（或任意支持终端工具的编码 Agent），即可自动完成拉取、构建与插件安装：
+
+```text
+请帮我安装 GitHub 上的 Antigravity 插件 Agent Commander（https://github.com/buguoshixc/agent-commander.git），步骤如下：
+1. 检查本机 PATH 中是否已安装 `git`、`node`（22+）和 `npm`；如有缺失请告知我需要安装的组件并停止。
+2. 将 https://github.com/buguoshixc/agent-commander.git 克隆到一个临时目录，依次执行 `npm install` 和 `npm run install:plugin`，将自包含的插件安装到 `~/.gemini/config/plugins/agent-commander`（保留已有持久化配置目录）。
+3. 检查 `~/.gemini/config/plugins/agent-commander` 下已成功生成 `plugin.json`、`mcp_config.json`、`dist/server/index.mjs` 和 `dist/ui/commander.html`，然后清理临时克隆目录。
+4. 检测系统 PATH 中可用的外部编码 Agent（`dsh`、`claude-code-acp`、`codex-acp`、`opencode`、`gemini`）并向我汇报检测结果。
+5. 不要手动修改 `~/.gemini/config/config.json`，安装完成后引导我在 Antigravity 的 Customizations / Plugins 页面（或 `/plugin`）启用 Agent Commander。
+```
+
+> `~/.gemini/config/plugins/agent-commander` 中包含完整打包后的服务端与单文件 UI 产物，可完全独立运行，无需保留临时克隆的源码目录。
+
+### 方式二：手动从源码构建安装
 
 ```bash
 git clone https://github.com/buguoshixc/agent-commander.git
@@ -46,7 +61,7 @@ npm run install:plugin
 
 ### 可选：端到端冒烟验证
 
-如果本地已安装 `dsh`，可运行冒烟测试脚本验证 ACP 探测、Worktree 隔离执行、Diff 检查及合并流程：
+如果本地已安装 `dsh`，可在本地克隆的仓库目录中运行冒烟测试脚本，验证 ACP 探测、Worktree 隔离执行、Diff 检查及合并流程：
 
 ```bash
 npm run smoke:dsh
@@ -54,7 +69,7 @@ npm run smoke:dsh
 
 ### 更新与卸载
 
-- **更新插件**：拉取最新代码并重新执行构建安装即可（持久配置会保留）：
+- **更新插件**：重新向 Agent 发送上方安装 Prompt，或在本地源码目录拉取最新代码后重新执行构建安装（持久配置会保留）：
   ```bash
   git pull
   npm install

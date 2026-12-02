@@ -28,7 +28,22 @@ An Antigravity plugin and MCP server/app that orchestrates external coding agent
 - **Antigravity** (as the host IDE/runtime)
 - At least one external coding agent available on `PATH` (for example DeepSeek Harness `dsh`, `claude-code-acp`, `codex-acp`, `opencode`, or `gemini`)
 
-### Install from Source
+### Option 1: Install via Antigravity Agent (Recommended)
+
+Paste the following prompt directly into Antigravity chat (or any coding agent with terminal access) to automate downloading, building, and installing the plugin:
+
+```text
+Please install the Antigravity plugin "Agent Commander" from https://github.com/buguoshixc/agent-commander.git by following these steps:
+1. Check that `git`, `node` (v22+), and `npm` are available on PATH. If anything is missing, stop and tell me what needs to be installed.
+2. Clone https://github.com/buguoshixc/agent-commander.git into a temporary directory, run `npm install`, and run `npm run install:plugin` to build and install the self-contained plugin into `~/.gemini/config/plugins/agent-commander` without touching any persistent plugin data.
+3. Verify that `plugin.json`, `mcp_config.json`, `dist/server/index.mjs`, and `dist/ui/commander.html` exist under `~/.gemini/config/plugins/agent-commander`, then remove the temporary clone directory.
+4. Detect which external coding agents (`dsh`, `claude-code-acp`, `codex-acp`, `opencode`, `gemini`) are available on PATH and report them to me.
+5. Do not hand-edit `~/.gemini/config/config.json`; guide me to enable Agent Commander on Antigravity's Customizations / Plugins page (or via `/plugin`).
+```
+
+> The installed directory (`~/.gemini/config/plugins/agent-commander`) is completely self-contained (bundled Node MCP server + single-file HTML UI), so keeping the cloned source repository afterward is optional.
+
+### Option 2: Manual Installation from Source
 
 ```bash
 git clone https://github.com/buguoshixc/agent-commander.git
@@ -46,7 +61,7 @@ npm run install:plugin
 
 ### Optional End-to-End Verification
 
-If you have `dsh` installed locally, you can run the ACP smoke test to verify probing, isolated worktree execution, diff inspection, and merging:
+If you have `dsh` installed locally, you can run the ACP smoke test from a local clone of this repository to verify probing, isolated worktree execution, diff inspection, and merging:
 
 ```bash
 npm run smoke:dsh
@@ -54,7 +69,7 @@ npm run smoke:dsh
 
 ### Updating & Uninstalling
 
-- **Update**: Pull the latest changes and re-run install (persistent plugin data is preserved):
+- **Update**: Re-run the Agent installation prompt above, or pull the latest changes in your local clone and re-run install (persistent plugin data is preserved):
   ```bash
   git pull
   npm install
