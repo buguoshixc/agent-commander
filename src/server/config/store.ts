@@ -1,0 +1,263 @@
+import { existsSync } from 'node:fs';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { z } from 'zod';
+import type { AgentConfig, CommanderSettings, PermissionTier } from '../../shared/types.js';
+import { BUILTIN_AGENT_PRESETS } from './presets.js';
+
+const CliAdapterOptionsSchema = z.object({
+  promptVia: z.enum(['arg', 'stdin']),
+  argsTemplate: z.array(z.string()),
+  resumeArgsTemplate: z.array(z.string()).optional(),
+  outputFormat: z.enum(['text', 'ndjson']),
+  sessionIdField: z.string().optional(),
+});
+
+export const AgentConfigSchema = z.object({
+  id: z.string().min(1).regex(/^[a-zA-Z0-9_-]+$/),
+  name: z.string().min(1),
+  description: z.string().optional(),
+  protocol: z.enum(['acp', 'cli']),
+  command: z.string().min(1),
+  args: z.array(z.string()).default([]),
+  env: z.record(z.string(), z.string()).optional(),
+  enabled: z.boolean().default(true),
+  builtin: z.boolean().optional(),
+  cliOptions: CliAdapterOptionsSchema.optional(),
+});
+
+const CommanderSettingsSchema = z.object({
+  commanderEnabled: z.boolean().default(true),
+  defaultPermission: z.enum(['read-only', 'workspace-write', 'full-access']).default('workspace-write'),
+  defaultAgentId: z.string().min(1).default('dsh'),
+  defaultModel: z.string().optional(),
+  defaultReasoningEffort: z.string().optional(),
+  autoWorktree: z.boolean().default(true),
+  defaultWaitMs: z.number().int().min(0).max(150000).default(120000),
+  agents: z.array(AgentConfigSchema).default([]),
+});
+
+export function resolveDefaultDataDir(): string {
+  if (process.env.PLUGIN_DATA && process.env.PLUGIN_DATA.trim()) {
+    return path.resolve(process.env.PLUGIN_DATA.trim());
+  }
+  return path.join(os.homedir(), '.gemini', 'config', 'plugin-data', 'agent-commander');
+}
+
+export function createDefaultSettings(): CommanderSettings {
+  return {
+    commanderEnabled: true,
+    defaultPermission: 'workspace-write',
+    defaultAgentId: 'dsh',
+    autoWorktree: true,
+    defaultWaitMs: 120000,
+    agents: BUILTIN_AGENT_PRESETS.map((preset) => ({
+      ...preset,
+      args: [...preset.args],
+      ...(preset.env ? { env: { ...preset.env } } : {}),
+      ...(preset.cliOptions
+        ? {
+            cliOptions: {
+              ...preset.cliOptions,
+              argsTemplate: [...preset.cliOptions.argsTemplate],
+              ...(preset.cliOptions.resumeArgsTemplate
+                ? { resumeArgsTemplate: [...preset.cliOptions.resumeArgsTemplate] }
+                : {}),
+            },
+          }
+        : {}),
+    })),
+  };
+}
+
+function mergeAgentsWithBuiltins(savedAgents: AgentConfig[]): AgentConfig[] {
+  const byId = new Map<string, AgentConfig>();
+  for (const preset of BUILTIN_AGENT_PRESETS) {
+    byId.set(preset.id, {
+      ...preset,
+      args: [...preset.args],
+      ...(preset.cliOptions
+        ? {
+            cliOptions: {
+              ...preset.cliOptions,
+              argsTemplate: [...preset.cliOptions.argsTemplate],
+              ...(preset.cliOptions.resumeArgsTemplate
+                ? { resumeArgsTemplate: [...preset.cliOptions.resumeArgsTemplate] }
+                : {}),
+            },
+          }
+        : {}),
+    });
+  }
+
+  for (const agent of savedAgents) {
+    const builtin = byId.get(agent.id);
+    if (builtin) {
+      byId.set(agent.id, {
+        ...builtin,
+        ...agent,
+        builtin: true,
+      });
+    } else {
+      byId.set(agent.id, { ...agent, builtin: false });
+    }
+  }
+
+  return [...byId.values()];
+}
+
+export async function atomicWriteJson(filePath: string, data: unknown): Promise<void> {
+  const dir = path.dirname(filePath);
+  await mkdir(dir, { recursive: true });
+  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
+  await writeFile(tmpPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+  await rename(tmpPath, filePath);
+}
+
+export interface SettingsUpdatePatch {
+  commanderEnabled?: boolean;
+  defaultPermission?: PermissionTier;
+  defaultAgentId?: string;
+  defaultModel?: string | null;
+  defaultReasoningEffort?: string | null;
+  autoWorktree?: boolean;
+  defaultWaitMs?: number;
+}
+
+export class ConfigStore {
+  readonly dataDir: string;
+  readonly configPath: string;
+  private settings: CommanderSettings;
+  private writeQueue: Promise<void> = Promise.resolve();
+
+  constructor(dataDir?: string) {
+    this.dataDir = path.resolve(dataDir ?? resolveDefaultDataDir());
+    this.configPath = path.join(this.dataDir, 'config.json');
+    this.settings = createDefaultSettings();
+  }
+
+  async load(): Promise<CommanderSettings> {
+    await mkdir(this.dataDir, { recursive: true });
+    if (!existsSync(this.configPath)) {
+      this.settings = createDefaultSettings();
+      await this.save();
+      return this.getSettings();
+    }
+
+    try {
+      const raw = await readFile(this.configPath, 'utf8');
+      const parsedJson = JSON.parse(raw) as unknown;
+      const validated = CommanderSettingsSchema.parse(parsedJson);
+      const mergedAgents = mergeAgentsWithBuiltins(validated.agents);
+      const defaultAgentExists = mergedAgents.some((a) => a.id === validated.defaultAgentId);
+      this.settings = {
+        ...validated,
+        defaultAgentId: defaultAgentExists ? validated.defaultAgentId : 'dsh',
+        agents: mergedAgents,
+      };
+    } catch (error) {
+      process.stderr.write(
+        `[agent-commander] Failed to load config.json, using defaults: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+      this.settings = createDefaultSettings();
+    }
+    return this.getSettings();
+  }
+
+  getSettings(): CommanderSettings {
+    return structuredClone(this.settings);
+  }
+
+  getAgent(agentId: string): AgentConfig | undefined {
+    const found = this.settings.agents.find((a) => a.id === agentId);
+    return found ? structuredClone(found) : undefined;
+  }
+
+  async updateSettings(patch: SettingsUpdatePatch): Promise<CommanderSettings> {
+    const next: CommanderSettings = {
+      ...this.settings,
+      ...(patch.commanderEnabled !== undefined ? { commanderEnabled: patch.commanderEnabled } : {}),
+      ...(patch.defaultPermission !== undefined ? { defaultPermission: patch.defaultPermission } : {}),
+      ...(patch.defaultAgentId !== undefined ? { defaultAgentId: patch.defaultAgentId } : {}),
+      ...(patch.autoWorktree !== undefined ? { autoWorktree: patch.autoWorktree } : {}),
+      ...(patch.defaultWaitMs !== undefined
+        ? { defaultWaitMs: Math.max(0, Math.min(150000, Math.round(patch.defaultWaitMs))) }
+        : {}),
+    };
+
+    if (patch.defaultModel === null || patch.defaultModel === '') {
+      delete next.defaultModel;
+    } else if (patch.defaultModel !== undefined) {
+      next.defaultModel = patch.defaultModel;
+    }
+
+    if (patch.defaultReasoningEffort === null || patch.defaultReasoningEffort === '') {
+      delete next.defaultReasoningEffort;
+    } else if (patch.defaultReasoningEffort !== undefined) {
+      next.defaultReasoningEffort = patch.defaultReasoningEffort;
+    }
+
+    if (!next.agents.some((a) => a.id === next.defaultAgentId)) {
+      throw new Error(`Unknown defaultAgentId: ${next.defaultAgentId}`);
+    }
+
+    this.settings = next;
+    await this.save();
+    return this.getSettings();
+  }
+
+  async saveAgent(input: AgentConfig): Promise<CommanderSettings> {
+    const parsed = AgentConfigSchema.parse(input);
+    const isBuiltin = BUILTIN_AGENT_PRESETS.some((p) => p.id === parsed.id);
+    const normalized: AgentConfig = {
+      ...parsed,
+      builtin: isBuiltin,
+    };
+
+    const existingIdx = this.settings.agents.findIndex((a) => a.id === normalized.id);
+    const agents = [...this.settings.agents];
+    if (existingIdx >= 0) {
+      agents[existingIdx] = normalized;
+    } else {
+      agents.push(normalized);
+    }
+
+    this.settings = {
+      ...this.settings,
+      agents,
+    };
+    await this.save();
+    return this.getSettings();
+  }
+
+  async deleteAgent(agentId: string): Promise<CommanderSettings> {
+    const target = this.settings.agents.find((a) => a.id === agentId);
+    if (!target) {
+      throw new Error(`Agent not found: ${agentId}`);
+    }
+    if (target.builtin) {
+      throw new Error(`Built-in agent "${agentId}" cannot be deleted; disable it instead.`);
+    }
+
+    const agents = this.settings.agents.filter((a) => a.id !== agentId);
+    const defaultAgentId =
+      this.settings.defaultAgentId === agentId ? 'dsh' : this.settings.defaultAgentId;
+
+    this.settings = {
+      ...this.settings,
+      defaultAgentId,
+      agents,
+    };
+    await this.save();
+    return this.getSettings();
+  }
+
+  private async save(): Promise<void> {
+    const snapshot = structuredClone(this.settings);
+    this.writeQueue = this.writeQueue
+      .catch(() => undefined)
+      .then(() => atomicWriteJson(this.configPath, snapshot));
+    await this.writeQueue;
+  }
+}

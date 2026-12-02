@@ -1,0 +1,308 @@
+import path from 'node:path';
+import {
+  agent as createAcpAgentApp,
+  methods,
+  PROTOCOL_VERSION,
+  type SessionConfigOption,
+} from '@agentclientprotocol/sdk';
+import { describe, expect, it } from 'vitest';
+import { AcpAdapter } from '../src/server/adapters/acp-adapter.js';
+import type { AgentConfig } from '../src/shared/types.js';
+
+function createMockDshLikeAgent() {
+  const closedSessions: string[] = [];
+  const configCalls: Array<{ sessionId: string; configId: string; value: unknown }> = [];
+  const promptsReceived: Array<{ sessionId: string; text: string }> = [];
+  const sessionState = new Map<
+    string,
+    {
+      cwd: string;
+      modelValue: string;
+      effortValue: string;
+      cancelled: boolean;
+    }
+  >();
+  let counter = 0;
+
+  const buildOptions = (modelValue: string, effortValue: string): SessionConfigOption[] => {
+    const isPro = modelValue.includes('deepseek-v4-pro');
+    return [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        currentValue: modelValue,
+        options: [
+          {
+            group: 'deepseek-official',
+            name: 'DeepSeek',
+            options: [
+              { value: '["deepseek-official","deepseek-flash"]', name: 'DeepSeek-V4.1-Flash' },
+              { value: '["deepseek-official","deepseek-v4-pro"]', name: 'DeepSeek-V4-Pro' },
+            ],
+          },
+        ],
+      },
+      {
+        id: 'reasoning_effort',
+        name: 'Reasoning effort',
+        category: 'thought_level',
+        type: 'select',
+        currentValue: effortValue,
+        options: isPro
+          ? [
+              { value: 'medium', name: 'Medium' },
+              { value: 'high', name: 'High' },
+            ]
+          : [{ value: 'medium', name: 'Medium' }],
+      },
+    ];
+  };
+
+  let clientCtx: Parameters<Parameters<ReturnType<typeof createAcpAgentApp>['onConnect']>[0]>[0]['client'] | undefined;
+
+  const app = createAcpAgentApp({ name: 'mock-dsh-acp' })
+    .onConnect((conn) => {
+      clientCtx = conn.client;
+    })
+    .onRequest(methods.agent.initialize, async () => ({
+      protocolVersion: PROTOCOL_VERSION,
+      agentInfo: { name: 'mock-dsh', version: '0.1.0' },
+      agentCapabilities: {
+        mcpCapabilities: { http: true },
+        promptCapabilities: { image: false, audio: false, embeddedContext: false },
+        sessionCapabilities: { close: {}, list: {}, resume: {} },
+      },
+      authMethods: [],
+    }))
+    .onRequest(methods.agent.session.new, async ({ params }) => {
+      counter += 1;
+      const sessionId = `ses_${counter}`;
+      const modelValue = '["deepseek-official","deepseek-flash"]';
+      const effortValue = 'medium';
+      sessionState.set(sessionId, { cwd: params.cwd, modelValue, effortValue, cancelled: false });
+      return { sessionId, configOptions: buildOptions(modelValue, effortValue) };
+    })
+    .onRequest(methods.agent.session.resume, async ({ params }) => {
+      const state = sessionState.get(params.sessionId) ?? {
+        cwd: params.cwd,
+        modelValue: '["deepseek-official","deepseek-flash"]',
+        effortValue: 'medium',
+        cancelled: false,
+      };
+      sessionState.set(params.sessionId, state);
+      return { configOptions: buildOptions(state.modelValue, state.effortValue) };
+    })
+    .onRequest(methods.agent.session.setConfigOption, async ({ params }) => {
+      const state = sessionState.get(params.sessionId);
+      if (!state) throw new Error('unknown session');
+      const value = 'value' in params ? params.value : '';
+      configCalls.push({ sessionId: params.sessionId, configId: params.configId, value });
+      if (params.configId === 'model' && typeof value === 'string') {
+        state.modelValue = value;
+      } else if (params.configId === 'reasoning_effort' && typeof value === 'string') {
+        state.effortValue = value;
+      }
+      return { configOptions: buildOptions(state.modelValue, state.effortValue) };
+    })
+    .onRequest(methods.agent.session.close, async ({ params }) => {
+      closedSessions.push(params.sessionId);
+      return {};
+    })
+    .onNotification(methods.agent.session.cancel, ({ params }) => {
+      const state = sessionState.get(params.sessionId);
+      if (state) state.cancelled = true;
+    })
+    .onRequest(methods.agent.session.prompt, async ({ params }) => {
+      const state = sessionState.get(params.sessionId);
+      if (!state || !clientCtx) throw new Error('missing state');
+      state.cancelled = false;
+      const text = params.prompt
+        .map((b) => (b.type === 'text' ? b.text : ''))
+        .join('');
+      promptsReceived.push({ sessionId: params.sessionId, text });
+
+      if (text.includes('WAIT_CANCEL')) {
+        await new Promise<void>((resolve) => {
+          const timer = setInterval(() => {
+            if (state.cancelled) {
+              clearInterval(timer);
+              resolve();
+            }
+          }, 15);
+        });
+        return { stopReason: 'cancelled' };
+      }
+
+      const callId = `call_${counter}`;
+      await clientCtx.notify(methods.client.session.update, {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: callId,
+          title: 'bash',
+          kind: 'other',
+          status: 'in_progress',
+          rawInput: { command: text.includes('DANGEROUS') ? 'git push origin main' : 'npm test' },
+        },
+      });
+
+      // DSH only passes toolCallId in session/request_permission
+      const perm = await clientCtx.request(methods.client.session.requestPermission, {
+        sessionId: params.sessionId,
+        toolCall: { toolCallId: callId },
+        options: [
+          { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+          { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+        ],
+      });
+
+      const allowed =
+        perm.outcome.outcome === 'selected' && perm.outcome.optionId === 'allow-once';
+
+      await clientCtx.notify(methods.client.session.update, {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: callId,
+          status: allowed ? 'completed' : 'failed',
+          content: [{ type: 'content', content: { type: 'text', text: allowed ? 'ok' : 'denied' } }],
+        },
+      });
+
+      await clientCtx.notify(methods.client.session.update, {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: 'agent_thought_chunk',
+          content: { type: 'text', text: 'Checking tests...' },
+        },
+      });
+
+      await clientCtx.notify(methods.client.session.update, {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: {
+            type: 'text',
+            text: allowed ? `Done (${state.modelValue}/${state.effortValue})` : 'Permission denied',
+          },
+        },
+      });
+
+      await clientCtx.notify(methods.client.session.update, {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: 'usage_update',
+          used: 1200,
+          size: 64000,
+        },
+      });
+
+      return { stopReason: 'end_turn' };
+    });
+
+  return { app, closedSessions, configCalls, promptsReceived };
+}
+
+const MOCK_CFG: AgentConfig = {
+  id: 'dsh',
+  name: 'Mock DSH',
+  protocol: 'acp',
+  command: 'dsh',
+  args: ['--profile', 'acp'],
+  enabled: true,
+  builtin: true,
+};
+
+describe('AcpAdapter', () => {
+  it('probes models and reasoning options, then closes probe session', async () => {
+    const mock = createMockDshLikeAgent();
+    const adapter = new AcpAdapter(MOCK_CFG, async () => ({ agentApp: mock.app }));
+
+    const probe = await adapter.probe(path.resolve('.'));
+    expect(probe.installed).toBe(true);
+    expect(probe.connected).toBe(true);
+    expect(probe.models).toHaveLength(2);
+    expect(probe.models[1]?.value).toBe('["deepseek-official","deepseek-v4-pro"]');
+    expect(mock.closedSessions).toEqual(['ses_1']);
+
+    await adapter.dispose();
+  });
+
+  it('switches model and reasoning, joins toolCallId permission requests, and streams output', async () => {
+    const mock = createMockDshLikeAgent();
+    const adapter = new AcpAdapter(MOCK_CFG, async () => ({ agentApp: mock.app }));
+
+    const seenPermNames: string[] = [];
+    const seenInputs: unknown[] = [];
+    const res = await adapter.runTurn(
+      {
+        cwd: path.resolve('.'),
+        prompt: 'DANGEROUS task',
+        model: 'deepseek-official/deepseek-v4-pro',
+        reasoningEffort: 'high',
+      },
+      {
+        onPermissionRequest: async (req) => {
+          seenPermNames.push(req.toolName);
+          seenInputs.push(req.rawInput);
+          return 'allow';
+        },
+      },
+    );
+
+    expect(mock.configCalls).toEqual([
+      {
+        sessionId: 'ses_1',
+        configId: 'model',
+        value: '["deepseek-official","deepseek-v4-pro"]',
+      },
+      {
+        sessionId: 'ses_1',
+        configId: 'reasoning_effort',
+        value: 'high',
+      },
+    ]);
+    expect(seenPermNames).toEqual(['bash']);
+    expect(seenInputs).toEqual([{ command: 'git push origin main' }]);
+    expect(res.outputText).toContain('deepseek-v4-pro');
+    expect(res.outputText).toContain('high');
+    expect(res.usage).toEqual({ used: 1200, size: 64000 });
+
+    await adapter.dispose();
+  });
+
+  it('supports cancellation and session resume across fresh connection', async () => {
+    const mock = createMockDshLikeAgent();
+    const adapter1 = new AcpAdapter(MOCK_CFG, async () => ({ agentApp: mock.app }));
+
+    let createdId = '';
+    const turnPromise = adapter1.runTurn(
+      { cwd: path.resolve('.'), prompt: 'WAIT_CANCEL' },
+      {
+        onSessionCreated: (id) => {
+          createdId = id;
+        },
+        onPermissionRequest: async () => 'allow',
+      },
+    );
+
+    // Wait until session is created, then cancel
+    await new Promise((r) => setTimeout(r, 40));
+    await adapter1.cancel(createdId);
+    const cancelledRes = await turnPromise;
+    expect(cancelledRes.stopReason).toBe('cancelled');
+    await adapter1.dispose();
+
+    // New adapter resumes the session id via session/resume
+    const adapter2 = new AcpAdapter(MOCK_CFG, async () => ({ agentApp: mock.app }));
+    const resumedRes = await adapter2.runTurn(
+      { cwd: path.resolve('.'), prompt: 'follow up', sessionId: createdId },
+      { onPermissionRequest: async () => 'allow' },
+    );
+    expect(resumedRes.sessionId).toBe(createdId);
+    expect(resumedRes.outputText).toContain('Done');
+    await adapter2.dispose();
+  });
+});

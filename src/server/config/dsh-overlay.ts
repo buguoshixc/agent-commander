@@ -1,0 +1,229 @@
+import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import yaml from 'js-yaml';
+import type { AgentConfig } from '../../shared/types.js';
+
+export interface DshOverlayResult {
+  overlayPath?: string;
+  hash: string;
+  providerIds: string[];
+  sourceProfiles: string[];
+}
+
+const TARGET_LLM_ROW_IDS = new Set(['llm-pi-ai', 'llm-deepseek', 'llm-deepseek-account']);
+const SIBLING_PROFILES = ['tui', 'qq', 'desktop', 'web'] as const;
+
+const JS_EXPR_MARKER = '__dshJsExpr';
+
+const DSH_YAML_SCHEMA = yaml.DEFAULT_SCHEMA.extend([
+  new yaml.Type('tag:yaml.org,2002:js', {
+    kind: 'scalar',
+    construct: () => ({ [JS_EXPR_MARKER]: true }),
+  }),
+  new yaml.Type('tag:yaml.org,2002:js', {
+    kind: 'sequence',
+    construct: () => ({ [JS_EXPR_MARKER]: true }),
+  }),
+  new yaml.Type('tag:yaml.org,2002:js', {
+    kind: 'mapping',
+    construct: () => ({ [JS_EXPR_MARKER]: true }),
+  }),
+]);
+
+function isJsMarker(value: unknown): boolean {
+  return Boolean(
+    value &&
+      typeof value === 'object' &&
+      !Array.isArray(value) &&
+      (value as Record<string, unknown>)[JS_EXPR_MARKER] === true,
+  );
+}
+
+function stripJsMarkers(value: unknown): unknown {
+  if (isJsMarker(value)) return undefined;
+  if (Array.isArray(value)) {
+    const cleaned = value.map(stripJsMarkers).filter((item) => item !== undefined);
+    return cleaned;
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      const cleaned = stripJsMarkers(v);
+      if (cleaned !== undefined) {
+        out[k] = cleaned;
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+export function isDshAcpCommand(config: AgentConfig): boolean {
+  if (config.protocol !== 'acp') return false;
+  if (config.args.some((arg) => arg === '--patch' || arg.startsWith('--patch='))) {
+    return false;
+  }
+  const baseName = path
+    .basename(config.command.trim())
+    .replace(/\.(?:exe|cmd|bat|ps1)$/i, '')
+    .toLowerCase();
+  return config.id === 'dsh' || baseName === 'dsh';
+}
+
+export function resolveDshTargetProfile(args: string[]): string {
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i];
+    if (!a) continue;
+    if (a === '--profile' && args[i + 1]) {
+      return args[i + 1]!;
+    }
+    if (a.startsWith('--profile=')) {
+      return a.slice('--profile='.length);
+    }
+  }
+  return 'acp';
+}
+
+async function atomicWriteText(filePath: string, text: string): Promise<void> {
+  await mkdir(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
+  await writeFile(tmpPath, text, 'utf8');
+  await rename(tmpPath, filePath);
+}
+
+export async function buildDshLlmOverlay(options: {
+  dataDir: string;
+  dshHome?: string;
+  targetProfile?: string;
+}): Promise<DshOverlayResult> {
+  const dshHome = path.resolve(
+    options.dshHome ??
+      (process.env.DSH_HOME && process.env.DSH_HOME.trim()
+        ? process.env.DSH_HOME.trim()
+        : path.join(os.homedir(), '.dsh')),
+  );
+  const targetProfile = (options.targetProfile ?? 'acp').toLowerCase();
+
+  const mergedPiAiProviders: Record<string, Record<string, unknown>> = {};
+  let piAiRowName = '@deepseek-ai/dsh-llm-pi-ai';
+  let hasPiAi = false;
+
+  const latestOtherRows = new Map<string, Record<string, unknown>>();
+  const sourceProfiles: string[] = [];
+
+  for (const profile of SIBLING_PROFILES) {
+    if (profile.toLowerCase() === targetProfile) continue;
+    const patchPath = path.join(dshHome, 'profiles', profile, 'cordis.patch.yml');
+    if (!existsSync(patchPath)) continue;
+
+    let parsed: unknown;
+    try {
+      const content = await readFile(patchPath, 'utf8');
+      parsed = yaml.load(content, { schema: DSH_YAML_SCHEMA });
+    } catch (error) {
+      process.stderr.write(
+        `[agent-commander] Failed to parse DSH patch ${patchPath}: ${
+          error instanceof Error ? error.message : String(error)
+        }\n`,
+      );
+      continue;
+    }
+
+    if (!Array.isArray(parsed)) continue;
+
+    let profileContributed = false;
+    for (const rawRow of parsed) {
+      if (!rawRow || typeof rawRow !== 'object') continue;
+      const row = rawRow as Record<string, unknown>;
+      const id = typeof row.id === 'string' ? row.id : '';
+      if (!TARGET_LLM_ROW_IDS.has(id)) continue;
+
+      const cleanedConfig = stripJsMarkers(row.config);
+      if (
+        !cleanedConfig ||
+        typeof cleanedConfig !== 'object' ||
+        Array.isArray(cleanedConfig) ||
+        Object.keys(cleanedConfig as Record<string, unknown>).length === 0
+      ) {
+        continue;
+      }
+
+      if (id === 'llm-pi-ai') {
+        const cfgObj = cleanedConfig as Record<string, unknown>;
+        const providers = cfgObj.providers;
+        if (providers && typeof providers === 'object' && !Array.isArray(providers)) {
+          if (typeof row.name === 'string' && row.name) {
+            piAiRowName = row.name;
+          }
+          for (const [providerId, providerCfg] of Object.entries(
+            providers as Record<string, unknown>,
+          )) {
+            if (providerCfg && typeof providerCfg === 'object' && !Array.isArray(providerCfg)) {
+              mergedPiAiProviders[providerId] = providerCfg as Record<string, unknown>;
+              hasPiAi = true;
+              profileContributed = true;
+            }
+          }
+        }
+      } else {
+        const entry: Record<string, unknown> = {
+          id,
+          ...(typeof row.name === 'string' && row.name ? { name: row.name } : {}),
+          config: cleanedConfig,
+        };
+        latestOtherRows.set(id, entry);
+        profileContributed = true;
+      }
+    }
+
+    if (profileContributed) {
+      sourceProfiles.push(profile);
+    }
+  }
+
+  const outputRows: Record<string, unknown>[] = [];
+  const providerIds = Object.keys(mergedPiAiProviders);
+
+  if (hasPiAi && providerIds.length > 0) {
+    outputRows.push({
+      id: 'llm-pi-ai',
+      name: piAiRowName,
+      config: {
+        providers: mergedPiAiProviders,
+      },
+    });
+  }
+
+  for (const rowId of ['llm-deepseek', 'llm-deepseek-account']) {
+    const row = latestOtherRows.get(rowId);
+    if (row) {
+      outputRows.push(row);
+    }
+  }
+
+  if (outputRows.length === 0) {
+    return {
+      hash: 'empty',
+      providerIds: [],
+      sourceProfiles: [],
+    };
+  }
+
+  const yamlText = `# Auto-generated by agent-commander from DSH profiles (${sourceProfiles.join(', ')})\n${yaml.dump(
+    outputRows,
+    { lineWidth: 120, noRefs: true },
+  )}`;
+  const hash = createHash('sha256').update(yamlText).digest('hex');
+  const overlayPath = path.join(options.dataDir, 'dsh-llm-overlay.yml');
+  await atomicWriteText(overlayPath, yamlText);
+
+  return {
+    overlayPath,
+    hash,
+    providerIds,
+    sourceProfiles,
+  };
+}

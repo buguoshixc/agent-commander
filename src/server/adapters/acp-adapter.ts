@@ -1,0 +1,370 @@
+import os from 'node:os';
+import path from 'node:path';
+import { methods } from '@agentclientprotocol/sdk';
+import type { AgentConfig, ModelOption, ReasoningOption, UsageInfo } from '../../shared/types.js';
+import { detectCommand } from '../config/presets.js';
+import {
+  AcpClientManager,
+  type AcpTransportFactory,
+  type ParsedConfigOptions,
+  parseAcpConfigOptions,
+} from './acp-client.js';
+import type {
+  AdapterProbeResult,
+  AdapterTurnCallbacks,
+  AdapterTurnRequest,
+  AdapterTurnResult,
+  ExternalAgentAdapter,
+} from './types.js';
+
+const PROBE_CACHE_TTL_MS = 60_000;
+
+function matchModelChoice(models: ModelOption[], requested: string): string | undefined {
+  const needle = requested.trim();
+  if (!needle) return undefined;
+
+  // 1. Exact value match (including opaque JSON strings like '["deepseek-official","deepseek-flash"]')
+  const exactValue = models.find((m) => m.value === needle);
+  if (exactValue) return exactValue.value;
+
+  // 2. Match JSON-encoded [provider, model] emitted by DSH
+  for (const m of models) {
+    if (m.value.startsWith('[')) {
+      try {
+        const decoded = JSON.parse(m.value) as unknown;
+        if (Array.isArray(decoded) && decoded.length >= 2) {
+          const provider = String(decoded[0]);
+          const modelId = String(decoded[1]);
+          if (
+            `${provider}/${modelId}` === needle ||
+            `${provider}::${modelId}` === needle ||
+            modelId === needle
+          ) {
+            return m.value;
+          }
+        }
+      } catch {
+        // ignore non-JSON opaque value
+      }
+    }
+  }
+
+  // 3. Exact or case-insensitive name match
+  const lower = needle.toLowerCase();
+  const byName =
+    models.find((m) => m.name === needle) ??
+    models.find((m) => m.name.toLowerCase() === lower) ??
+    models.find((m) => m.value.toLowerCase() === lower);
+  return byName?.value;
+}
+
+function matchReasoningChoice(options: ReasoningOption[], requested: string): string | undefined {
+  const needle = requested.trim();
+  const exact = options.find((o) => o.value === needle);
+  if (exact) return exact.value;
+  const lower = needle.toLowerCase();
+  return options.find((o) => o.name.toLowerCase() === lower || o.value.toLowerCase() === lower)?.value;
+}
+
+export class AcpAdapter implements ExternalAgentAdapter {
+  readonly config: AgentConfig;
+  private readonly client: AcpClientManager;
+  private cachedProbe: AdapterProbeResult | undefined;
+  private lastProbedPreferredModel: string | undefined;
+  private readonly transportFactory?: AcpTransportFactory;
+
+  constructor(config: AgentConfig, transportFactory?: AcpTransportFactory, dataDir?: string) {
+    this.config = config;
+    this.transportFactory = transportFactory;
+    this.client = new AcpClientManager(config, transportFactory, dataDir);
+  }
+
+  isConnected(): boolean {
+    return this.client.isConnected();
+  }
+
+  async probe(cwd?: string, force = false, preferredModel?: string): Promise<AdapterProbeResult> {
+    const now = Date.now();
+    const cacheValid =
+      !force &&
+      this.cachedProbe &&
+      now - this.cachedProbe.probedAt < PROBE_CACHE_TTL_MS &&
+      preferredModel === this.lastProbedPreferredModel;
+
+    if (cacheValid && this.cachedProbe) {
+      return {
+        ...this.cachedProbe,
+        connected: this.isConnected(),
+      };
+    }
+
+    const overlayReset = await this.client.syncOverlayIfChanged().catch(() => false);
+    if (overlayReset) {
+      this.cachedProbe = undefined;
+    }
+
+    let installed = Boolean(this.transportFactory);
+    let resolvedExecutable: string | undefined;
+
+    if (!this.transportFactory) {
+      const detection = await detectCommand(this.config.command);
+      installed = detection.installed;
+      resolvedExecutable = detection.resolvedExecutable;
+    }
+
+    if (!installed) {
+      this.cachedProbe = {
+        installed: false,
+        connected: false,
+        models: [],
+        reasoningOptions: [],
+        probedAt: now,
+      };
+      return this.cachedProbe;
+    }
+
+    if (!this.config.enabled) {
+      this.cachedProbe = {
+        installed: true,
+        resolvedExecutable,
+        connected: false,
+        models: this.cachedProbe?.models ?? [],
+        reasoningOptions: this.cachedProbe?.reasoningOptions ?? [],
+        probedAt: now,
+      };
+      return this.cachedProbe;
+    }
+
+    try {
+      const agent = await this.client.ensureConnected();
+      const probeCwd = path.resolve(cwd ?? os.tmpdir());
+      const created = await agent.request(methods.agent.session.new, {
+        cwd: probeCwd,
+        mcpServers: [],
+      });
+      let parsed = parseAcpConfigOptions(created.configOptions);
+
+      if (preferredModel && parsed.models.length > 0) {
+        const matched = matchModelChoice(parsed.models, preferredModel);
+        if (matched && matched !== parsed.currentModel) {
+          try {
+            const updated = await agent.request(methods.agent.session.setConfigOption, {
+              sessionId: created.sessionId,
+              configId: 'model',
+              value: matched,
+            });
+            parsed = parseAcpConfigOptions(updated.configOptions);
+          } catch {
+            // Keep baseline options if setting preferredModel fails
+          }
+        }
+      }
+
+      await agent
+        .request(methods.agent.session.close, { sessionId: created.sessionId })
+        .catch(() => undefined);
+
+      this.lastProbedPreferredModel = preferredModel;
+      this.cachedProbe = {
+        installed: true,
+        resolvedExecutable,
+        connected: true,
+        models: parsed.models,
+        currentModel: parsed.currentModel,
+        reasoningOptions: parsed.reasoningOptions,
+        currentReasoningEffort: parsed.currentReasoningEffort,
+        probedAt: Date.now(),
+      };
+      return this.cachedProbe;
+    } catch (error) {
+      this.cachedProbe = {
+        installed: true,
+        resolvedExecutable,
+        connected: this.isConnected(),
+        models: [],
+        reasoningOptions: [],
+        error: error instanceof Error ? error.message : String(error),
+        probedAt: Date.now(),
+      };
+      return this.cachedProbe;
+    }
+  }
+
+  async runTurn(
+    request: AdapterTurnRequest,
+    callbacks: AdapterTurnCallbacks,
+  ): Promise<AdapterTurnResult> {
+    const absCwd = path.resolve(request.cwd);
+    const agent = await this.client.ensureConnected();
+
+    let sessionId = request.sessionId;
+    let parsedConfig: ParsedConfigOptions = { models: [], reasoningOptions: [] };
+
+    if (!sessionId) {
+      const created = await agent.request(methods.agent.session.new, {
+        cwd: absCwd,
+        mcpServers: [],
+      });
+      sessionId = created.sessionId;
+      this.client.markSessionActive(sessionId);
+      parsedConfig = parseAcpConfigOptions(created.configOptions);
+    } else if (!this.client.hasActiveSession(sessionId)) {
+      const caps = this.client.getInitializeResponse()?.agentCapabilities?.sessionCapabilities;
+      if (caps?.resume) {
+        const resumed = await agent.request(methods.agent.session.resume, {
+          sessionId,
+          cwd: absCwd,
+          mcpServers: [],
+        });
+        this.client.markSessionActive(sessionId);
+        parsedConfig = parseAcpConfigOptions(resumed.configOptions);
+      } else {
+        throw new Error(`ACP agent "${this.config.id}" does not support session/resume for ${sessionId}`);
+      }
+    } else if (this.cachedProbe) {
+      parsedConfig = {
+        models: this.cachedProbe.models,
+        currentModel: this.cachedProbe.currentModel,
+        reasoningOptions: this.cachedProbe.reasoningOptions,
+        currentReasoningEffort: this.cachedProbe.currentReasoningEffort,
+      };
+    }
+
+    callbacks.onSessionCreated?.(sessionId);
+
+    // Apply model override if requested and different
+    if (request.model && parsedConfig.models.length > 0) {
+      const matchedModel = matchModelChoice(parsedConfig.models, request.model);
+      if (!matchedModel) {
+        throw new Error(
+          `Requested model "${request.model}" not found in ${this.config.id} catalog.`,
+        );
+      }
+      if (matchedModel !== parsedConfig.currentModel) {
+        const updated = await agent.request(methods.agent.session.setConfigOption, {
+          sessionId,
+          configId: 'model',
+          value: matchedModel,
+        });
+        parsedConfig = parseAcpConfigOptions(updated.configOptions);
+      }
+    }
+
+    // Apply reasoning effort override if requested and supported by current model
+    if (request.reasoningEffort !== undefined && request.reasoningEffort !== '') {
+      if (parsedConfig.reasoningOptions.length > 0) {
+        const matchedEffort = matchReasoningChoice(
+          parsedConfig.reasoningOptions,
+          request.reasoningEffort,
+        );
+        if (!matchedEffort) {
+          throw new Error(
+            `Requested reasoningEffort "${request.reasoningEffort}" is not supported by the selected model.`,
+          );
+        }
+        if (matchedEffort !== parsedConfig.currentReasoningEffort) {
+          const updated = await agent.request(methods.agent.session.setConfigOption, {
+            sessionId,
+            configId: 'reasoning_effort',
+            value: matchedEffort,
+          });
+          parsedConfig = parseAcpConfigOptions(updated.configOptions);
+        }
+      }
+    }
+
+    callbacks.onConfigOptions?.(
+      parsedConfig.models,
+      parsedConfig.currentModel,
+      parsedConfig.reasoningOptions,
+      parsedConfig.currentReasoningEffort,
+    );
+
+    let outputText = '';
+    let thoughtSummary = '';
+    let latestUsage: UsageInfo | undefined;
+
+    const unregister = this.client.registerSessionListener(sessionId, {
+      onText: (chunk) => {
+        outputText += chunk;
+        callbacks.onText?.(chunk);
+      },
+      onThought: (chunk) => {
+        thoughtSummary += chunk;
+        callbacks.onThought?.(chunk);
+      },
+      onToolCall: (activity) => {
+        callbacks.onToolCall?.(activity);
+      },
+      onToolResult: (callId, status, preview) => {
+        callbacks.onToolResult?.(callId, status, preview);
+      },
+      onUsage: (usage) => {
+        latestUsage = usage;
+        callbacks.onUsage?.(usage);
+      },
+      onConfigOptions: (models, currentModel, reasoningOptions, currentReasoningEffort) => {
+        parsedConfig = {
+          models,
+          currentModel,
+          reasoningOptions: reasoningOptions ?? [],
+          currentReasoningEffort,
+        };
+        callbacks.onConfigOptions?.(models, currentModel, reasoningOptions, currentReasoningEffort);
+      },
+      onPermissionRequest: callbacks.onPermissionRequest,
+    });
+
+    try {
+      const promptRes = await agent.request(methods.agent.session.prompt, {
+        sessionId,
+        prompt: [{ type: 'text', text: request.prompt }],
+      });
+
+      if (this.cachedProbe && parsedConfig.models.length > 0) {
+        this.cachedProbe = {
+          ...this.cachedProbe,
+          models: parsedConfig.models,
+          currentModel: parsedConfig.currentModel,
+          reasoningOptions: parsedConfig.reasoningOptions,
+          currentReasoningEffort: parsedConfig.currentReasoningEffort,
+          probedAt: Date.now(),
+        };
+      }
+
+      return {
+        sessionId,
+        stopReason: promptRes.stopReason,
+        outputText: outputText.trim(),
+        ...(thoughtSummary.trim() ? { thoughtSummary: thoughtSummary.trim() } : {}),
+        ...(latestUsage ? { usage: latestUsage } : {}),
+        models: parsedConfig.models,
+        currentModel: parsedConfig.currentModel,
+        reasoningOptions: parsedConfig.reasoningOptions,
+        currentReasoningEffort: parsedConfig.currentReasoningEffort,
+      };
+    } finally {
+      unregister();
+    }
+  }
+
+  async cancel(sessionId: string): Promise<void> {
+    if (!this.client.isConnected()) return;
+    const agent = await this.client.ensureConnected();
+    await agent.notify(methods.agent.session.cancel, { sessionId });
+  }
+
+  async closeSession(sessionId: string): Promise<void> {
+    if (!this.client.hasActiveSession(sessionId)) return;
+    try {
+      const agent = await this.client.ensureConnected();
+      await agent.request(methods.agent.session.close, { sessionId });
+    } finally {
+      this.client.markSessionClosed(sessionId);
+    }
+  }
+
+  async dispose(): Promise<void> {
+    await this.client.dispose();
+  }
+}

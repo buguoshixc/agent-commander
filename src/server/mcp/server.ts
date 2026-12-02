@@ -1,0 +1,638 @@
+import { existsSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  RESOURCE_MIME_TYPE,
+  registerAppResource,
+  registerAppTool,
+} from '@modelcontextprotocol/ext-apps/server';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { TaskRecord } from '../../shared/types.js';
+import type { AdapterRegistry } from '../adapters/registry.js';
+import type { ConfigStore } from '../config/store.js';
+import type { TaskManager } from '../tasks/manager.js';
+import {
+  AppDeleteAgentInputSchema,
+  AppGetStateInputSchema,
+  AppSaveAgentInputSchema,
+  AppUpdateSettingsInputSchema,
+  CancelTaskInputSchema,
+  DiscardTaskInputSchema,
+  DispatchTaskInputSchema,
+  GetTaskStatusInputSchema,
+  InspectTaskDiffInputSchema,
+  ListAgentsInputSchema,
+  MergeTaskInputSchema,
+  OpenCommanderPanelInputSchema,
+  ResolveApprovalInputSchema,
+  WaitTaskInputSchema,
+} from './schemas.js';
+
+export const PANEL_URI = 'ui://agent-commander/panel.html';
+
+function compactTaskForModel(task: TaskRecord): Record<string, unknown> {
+  return {
+    taskId: task.taskId,
+    sessionId: task.sessionId,
+    agentId: task.agentId,
+    agentName: task.agentName,
+    model: task.model,
+    reasoningEffort: task.reasoningEffort,
+    permission: task.permission,
+    status: task.status,
+    stopReason: task.stopReason,
+    requestedCwd: task.requestedCwd,
+    effectiveCwd: task.effectiveCwd,
+    isolation: task.isolation,
+    isolationFallbackReason: task.isolationFallbackReason,
+    worktree: task.worktree
+      ? {
+          branch: task.worktree.branch,
+          worktreePath: task.worktree.worktreePath,
+          repoRoot: task.worktree.repoRoot,
+        }
+      : undefined,
+    worktreeState: task.worktreeState,
+    outputText:
+      task.outputText.length > 24000
+        ? `${task.outputText.slice(0, 24000)}\n... [output truncated for trajectory limit]`
+        : task.outputText,
+    error: task.error,
+    recentTools: task.toolActivities.slice(-15).map((t) => ({
+      callId: t.callId,
+      title: t.title,
+      status: t.status,
+      outputPreview: t.outputPreview,
+    })),
+    pendingApprovals: task.pendingApprovals,
+    changedFiles: task.diffSummary?.changedFiles,
+    diffStat: task.diffSummary?.statText,
+    usage: task.usage,
+    durationMs: (task.completedAt ?? Date.now()) - task.createdAt,
+  };
+}
+
+function summarizeTaskText(task: TaskRecord): string {
+  const header = `[${task.taskId}] agent=${task.agentId} status=${task.status}${
+    task.sessionId ? ` session=${task.sessionId}` : ''
+  }`;
+  if (task.status === 'waiting_approval' && task.pendingApprovals.length > 0) {
+    const first = task.pendingApprovals[0]!;
+    return `${header}\nApproval required (${first.approvalId}): ${first.summary}\nReason: ${first.reason}\nCall resolve_approval(approvalId="${first.approvalId}", decision="allow"|"deny") or approve in Agent Commander panel.`;
+  }
+  if (task.status === 'running') {
+    return `${header}\nStill running in background at ${task.effectiveCwd}. Call wait_task(taskId="${task.taskId}") to collect results or dispatch other workers in parallel.`;
+  }
+  if (task.status === 'failed') {
+    return `${header}\nFailed: ${task.error ?? 'Unknown error'}`;
+  }
+  const filesInfo =
+    task.diffSummary && task.diffSummary.changedFiles.length > 0
+      ? `\nChanged files (${task.diffSummary.changedFiles.length}): ${task.diffSummary.changedFiles
+          .map((f) => `${f.status}:${f.path}`)
+          .join(', ')}`
+      : '';
+  const body = task.outputText ? `\n\n${task.outputText.slice(0, 12000)}` : '';
+  return `${header}${filesInfo}${body}`;
+}
+
+async function resolvePanelHtml(): Promise<string> {
+  const override = process.env.AGENT_COMMANDER_APP_HTML;
+  if (override && existsSync(override)) {
+    return await readFile(override, 'utf8');
+  }
+
+  const currentDir = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.resolve(currentDir, '../ui/commander.html'),
+    path.resolve(currentDir, '../../dist/ui/commander.html'),
+    path.resolve(currentDir, '../../../dist/ui/commander.html'),
+  ];
+
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return await readFile(candidate, 'utf8');
+    }
+  }
+
+  return '<!doctype html><html><body><p>Agent Commander UI bundle not found. Run npm run build.</p></body></html>';
+}
+
+export function createCommanderMcpServer(deps: {
+  configStore: ConfigStore;
+  registry: AdapterRegistry;
+  taskManager: TaskManager;
+}): McpServer {
+  const { configStore, registry, taskManager } = deps;
+
+  const server = new McpServer({
+    name: 'agent-commander',
+    version: '0.1.0',
+  });
+
+  // 1. Register MCP App UI HTML resource
+  registerAppResource(
+    server,
+    'Agent Commander Control Panel',
+    PANEL_URI,
+    {
+      description: 'Unified Agent Commander side-pane and sidebar dashboard.',
+      _meta: {
+        ui: {
+          prefersBorder: false,
+        },
+      },
+    },
+    async () => ({
+      contents: [
+        {
+          uri: PANEL_URI,
+          mimeType: RESOURCE_MIME_TYPE,
+          text: await resolvePanelHtml(),
+        },
+      ],
+    }),
+  );
+
+  // 2. Model-visible tools (10 tools)
+  server.registerTool(
+    'list_agents',
+    {
+      title: 'List External Agents',
+      description:
+        'Check commander mode status, default permission tier, installed external agents (DSH and others), live available models/reasoning options, and active tasks.',
+      inputSchema: ListAgentsInputSchema,
+    },
+    async (args) => {
+      const settings = configStore.getSettings();
+      const agents = await registry.listRuntimeInfo({
+        cwd: args.cwd,
+        forceProbe: args.forceProbe,
+      });
+      const activeTasks = taskManager
+        .listTasks()
+        .filter((t) => t.status === 'running' || t.status === 'waiting_approval')
+        .map(compactTaskForModel);
+      const pendingApprovals = taskManager.listPendingApprovals();
+
+      const payload = {
+        commanderEnabled: settings.commanderEnabled,
+        defaultPermission: settings.defaultPermission,
+        defaultAgentId: settings.defaultAgentId,
+        defaultModel: settings.defaultModel,
+        defaultReasoningEffort: settings.defaultReasoningEffort,
+        autoWorktree: settings.autoWorktree,
+        agents,
+        activeTasks,
+        pendingApprovals,
+      };
+
+      const summary = [
+        `commanderEnabled=${settings.commanderEnabled} defaultAgent=${settings.defaultAgentId} defaultPermission=${settings.defaultPermission} autoWorktree=${settings.autoWorktree}`,
+        ...agents.map(
+          (a) =>
+            `- ${a.id} (${a.protocol}): installed=${a.installed} enabled=${a.enabled} models=${a.models.length}${
+              a.probeError ? ` error="${a.probeError}"` : ''
+            }`,
+        ),
+        `activeTasks=${activeTasks.length} pendingApprovals=${pendingApprovals.length}`,
+      ].join('\n');
+
+      return {
+        content: [{ type: 'text', text: summary }],
+        structuredContent: payload,
+      };
+    },
+  );
+
+  server.registerTool(
+    'dispatch_task',
+    {
+      title: 'Dispatch Task to External Agent',
+      description:
+        'Delegate a coding, refactoring, debugging, or shell task to an external agent (such as DSH). Supports hybrid async wait (waitMs=0 for parallel fan-out), Git worktree isolation, model overrides, and multi-turn sessionId follow-ups.',
+      inputSchema: DispatchTaskInputSchema,
+    },
+    async (args) => {
+      const task = await taskManager.dispatchTask(args);
+      return {
+        content: [{ type: 'text', text: summarizeTaskText(task) }],
+        structuredContent: compactTaskForModel(task),
+      };
+    },
+  );
+
+  server.registerTool(
+    'wait_task',
+    {
+      title: 'Wait for Running External Task',
+      description:
+        'Wait for an in-progress external agent task to complete, fail, or pause for high-risk permission approval without re-sending the prompt.',
+      inputSchema: WaitTaskInputSchema,
+    },
+    async (args) => {
+      const task = await taskManager.waitTask(args.taskId, args.waitMs);
+      return {
+        content: [{ type: 'text', text: summarizeTaskText(task) }],
+        structuredContent: compactTaskForModel(task),
+      };
+    },
+  );
+
+  server.registerTool(
+    'get_task_status',
+    {
+      title: 'Get External Task Status',
+      description:
+        'Non-blocking status check for one task or all recent tasks and pending approvals.',
+      inputSchema: GetTaskStatusInputSchema,
+    },
+    async (args) => {
+      if (args.taskId) {
+        const task = taskManager.getTask(args.taskId);
+        if (!task) {
+          throw new Error(`Unknown taskId: ${args.taskId}`);
+        }
+        return {
+          content: [{ type: 'text', text: summarizeTaskText(task) }],
+          structuredContent: compactTaskForModel(task),
+        };
+      }
+      const tasks = taskManager.listTasks().slice(0, 20).map(compactTaskForModel);
+      const pendingApprovals = taskManager.listPendingApprovals();
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Tasks: ${tasks.length}, pendingApprovals: ${pendingApprovals.length}`,
+          },
+        ],
+        structuredContent: { tasks, pendingApprovals },
+      };
+    },
+  );
+
+  server.registerTool(
+    'cancel_task',
+    {
+      title: 'Cancel External Task',
+      description: 'Cancel an active external agent task and release pending approvals.',
+      inputSchema: CancelTaskInputSchema,
+    },
+    async (args) => {
+      const task = await taskManager.cancelTask(args.taskId);
+      return {
+        content: [{ type: 'text', text: summarizeTaskText(task) }],
+        structuredContent: compactTaskForModel(task),
+      };
+    },
+  );
+
+  server.registerTool(
+    'resolve_approval',
+    {
+      title: 'Resolve Pending Permission Approval',
+      description:
+        'Approve (allow) or reject (deny) a high-risk operation requested by an external agent.',
+      inputSchema: ResolveApprovalInputSchema,
+    },
+    async (args) => {
+      const res = await taskManager.resolveApproval(args.approvalId, args.decision);
+      return {
+        content: [
+          {
+            type: 'text',
+            text: res.alreadyResolved
+              ? `Approval ${res.approvalId} was already resolved (${res.decision}).`
+              : `Approval ${res.approvalId} resolved as "${res.decision}" for task ${res.taskId}.`,
+          },
+        ],
+        structuredContent: {
+          ...res,
+          task: res.task ? compactTaskForModel(res.task) : undefined,
+        },
+      };
+    },
+  );
+
+  server.registerTool(
+    'inspect_task_diff',
+    {
+      title: 'Inspect Task Worktree Diff',
+      description:
+        'Review changed files and unified git diff produced by an external agent task before merging or requesting rework.',
+      inputSchema: InspectTaskDiffInputSchema,
+    },
+    async (args) => {
+      const res = await taskManager.inspectTaskDiff(args.taskId, {
+        file: args.file,
+        maxChars: args.maxChars,
+      });
+      const text = [
+        `Task ${res.taskId} diff (${res.diff.changedFiles.length} file(s)):`,
+        res.diff.statText,
+        res.diff.diffPreview ? `\n${res.diff.diffPreview}` : '',
+      ].join('\n');
+      return {
+        content: [{ type: 'text', text }],
+        structuredContent: res,
+      };
+    },
+  );
+
+  server.registerTool(
+    'merge_task',
+    {
+      title: 'Merge Worktree Task Changes',
+      description:
+        'Merge a verified worktree task back into the main workspace and clean up the temporary worktree. Preserves worktree intact if a merge conflict occurs.',
+      inputSchema: MergeTaskInputSchema,
+    },
+    async (args) => {
+      const res = await taskManager.mergeTask(args.taskId, args.strategy);
+      const summary = res.merged
+        ? `Merged task ${args.taskId} (${res.changedFiles.length} file(s)). ${res.note ?? ''}`
+        : `Merge blocked for task ${args.taskId}: ${res.error ?? 'conflict'}`;
+      return {
+        content: [{ type: 'text', text: summary }],
+        structuredContent: {
+          ...res,
+          task: compactTaskForModel(res.task),
+        },
+      };
+    },
+  );
+
+  server.registerTool(
+    'discard_task',
+    {
+      title: 'Discard Worktree Task',
+      description: 'Cancel (if active) and delete a task worktree and temporary branch.',
+      inputSchema: DiscardTaskInputSchema,
+    },
+    async (args) => {
+      const task = await taskManager.discardTask(args.taskId);
+      return {
+        content: [{ type: 'text', text: `Discarded worktree for task ${args.taskId}.` }],
+        structuredContent: compactTaskForModel(task),
+      };
+    },
+  );
+
+  // Entrypoint tool for aux_pane + global sidebar (all arguments optional!)
+  registerAppTool(
+    server,
+    'open_commander_panel',
+    {
+      title: 'Agent Commander',
+      description:
+        'Open the interactive Agent Commander control panel to switch permission tier, configure agents/models, monitor workers, and handle approvals.',
+      inputSchema: OpenCommanderPanelInputSchema.shape,
+      _meta: {
+        ui: {
+          resourceUri: PANEL_URI,
+        },
+        'com.google.antigravity/ui': {
+          entrypoints: [
+            { type: 'aux_pane', title: 'Agent Commander' },
+            { type: 'global', title: 'Agent Commander' },
+          ],
+        },
+      },
+    },
+    async (args) => {
+      const state = await taskManager.getDashboardState({ cwd: args.cwd });
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Agent Commander panel ready (commanderEnabled=${state.settings.commanderEnabled}, defaultPermission=${state.settings.defaultPermission}, tasks=${state.tasks.length}).`,
+          },
+        ],
+        structuredContent: {
+          ...state,
+          initialTab: args.tab ?? 'workers',
+        },
+      };
+    },
+  );
+
+  // 3. App-only tools (hidden from model, callable only by the UI iframe)
+  const APP_ONLY_META = {
+    ui: {
+      visibility: ['app'] as Array<'app' | 'model'>,
+    },
+  };
+
+  registerAppTool(
+    server,
+    'app_get_state',
+    {
+      title: 'App Get Dashboard State',
+      description: 'Fetch latest commander settings, agents, tasks, and pending approvals.',
+      inputSchema: AppGetStateInputSchema.shape,
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      const state = await taskManager.getDashboardState({
+        cwd: args.cwd,
+        forceProbe: args.forceProbe,
+      });
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: state as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    'app_update_settings',
+    {
+      title: 'App Update Settings',
+      description: 'Persist commander toggle, default permission tier, default agent/model, or worktree preference.',
+      inputSchema: AppUpdateSettingsInputSchema.shape,
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      const settings = await configStore.updateSettings(args);
+      await registry.syncFromConfig();
+      const needModelReprobe =
+        args.defaultModel !== undefined || args.defaultAgentId !== undefined;
+      const state = await taskManager.getDashboardState({
+        forceProbe: needModelReprobe,
+      });
+      return {
+        content: [{ type: 'text', text: `Updated settings (permission=${settings.defaultPermission})` }],
+        structuredContent: state as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    'app_save_agent',
+    {
+      title: 'App Save External Agent',
+      description: 'Create or update an external ACP or CLI agent definition.',
+      inputSchema: AppSaveAgentInputSchema.shape,
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      await configStore.saveAgent(args);
+      await registry.syncFromConfig();
+      const state = await taskManager.getDashboardState({ forceProbe: true });
+      return {
+        content: [{ type: 'text', text: `Saved agent ${args.id}` }],
+        structuredContent: state as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    'app_delete_agent',
+    {
+      title: 'App Delete External Agent',
+      description: 'Delete a custom external agent definition.',
+      inputSchema: AppDeleteAgentInputSchema.shape,
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      await configStore.deleteAgent(args.agentId);
+      await registry.syncFromConfig();
+      const state = await taskManager.getDashboardState();
+      return {
+        content: [{ type: 'text', text: `Deleted agent ${args.agentId}` }],
+        structuredContent: state as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    'app_refresh_agents',
+    {
+      title: 'App Refresh Agent Probes',
+      description: 'Force re-probing all enabled external agents and their live models.',
+      inputSchema: AppGetStateInputSchema.shape,
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      const state = await taskManager.getDashboardState({
+        cwd: args.cwd,
+        forceProbe: true,
+      });
+      return {
+        content: [{ type: 'text', text: 'Probes refreshed' }],
+        structuredContent: state as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    'app_resolve_approval',
+    {
+      title: 'App Resolve Approval',
+      description: 'Approve or reject a pending permission request from the control panel.',
+      inputSchema: ResolveApprovalInputSchema.shape,
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      const res = await taskManager.resolveApproval(args.approvalId, args.decision);
+      const state = await taskManager.getDashboardState();
+      return {
+        content: [{ type: 'text', text: `Approval ${res.decision}` }],
+        structuredContent: {
+          resolution: res,
+          state,
+        },
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    'app_cancel_task',
+    {
+      title: 'App Cancel Task',
+      description: 'Cancel a running task from the control panel.',
+      inputSchema: CancelTaskInputSchema.shape,
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      await taskManager.cancelTask(args.taskId);
+      const state = await taskManager.getDashboardState();
+      return {
+        content: [{ type: 'text', text: `Cancelled ${args.taskId}` }],
+        structuredContent: state as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    'app_merge_task',
+    {
+      title: 'App Merge Task',
+      description: 'Merge a completed worktree task into main workspace from the panel.',
+      inputSchema: MergeTaskInputSchema.shape,
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      const mergeResult = await taskManager.mergeTask(args.taskId, args.strategy);
+      const state = await taskManager.getDashboardState();
+      return {
+        content: [{ type: 'text', text: mergeResult.merged ? 'Merged' : mergeResult.error ?? 'Failed' }],
+        structuredContent: {
+          mergeResult,
+          state,
+        },
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    'app_discard_task',
+    {
+      title: 'App Discard Task',
+      description: 'Discard a task worktree from the panel.',
+      inputSchema: DiscardTaskInputSchema.shape,
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      await taskManager.discardTask(args.taskId);
+      const state = await taskManager.getDashboardState();
+      return {
+        content: [{ type: 'text', text: `Discarded ${args.taskId}` }],
+        structuredContent: state as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    'app_get_task_diff',
+    {
+      title: 'App Get Task Diff',
+      description: 'Fetch detailed diff for a task inside the UI modal.',
+      inputSchema: InspectTaskDiffInputSchema.shape,
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      const diffResult = await taskManager.inspectTaskDiff(args.taskId, {
+        file: args.file,
+        maxChars: args.maxChars ?? 60000,
+      });
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: diffResult as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  return server;
+}

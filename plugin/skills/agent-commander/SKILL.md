@@ -1,0 +1,48 @@
+---
+name: agent-commander
+description: >-
+  Orchestrate and delegate coding, refactoring, debugging, and command execution tasks from
+  Antigravity to external agent products such as DeepSeek Harness (DSH) via the
+  agent-commander_commander MCP server. Use whenever planning or delegating implementation work
+  to external workers, monitoring parallel worktree tasks, resolving high-risk permission
+  approvals, or inspecting and merging external agent diffs.
+---
+
+# Agent Commander Runbook
+
+Use `call_mcp_tool` against server `agent-commander_commander` to dispatch work to DSH and other configured ACP/CLI agents while keeping Antigravity focused on orchestration, review, and verification.
+
+## 1. Inspect Capabilities & Default Routing
+1. Call `list_agents` (optionally passing the workspace `cwd`) to read:
+   - `commanderEnabled` and `defaultPermission` (`read-only`, `workspace-write`, `full-access`)
+   - `defaultAgentId`, `defaultModel`, `defaultReasoningEffort`, and `autoWorktree`
+   - Installed external agents with live `models` and `reasoningOptions`
+   - Any currently active tasks or `pendingApprovals`
+2. Choose models appropriately:
+   - Leave `model` / `reasoningEffort` omitted to use the console's configured default.
+   - Override `model` or `reasoningEffort` for a task when complexity warrants a stronger or faster model from the probed `models` list, or when the user specifies one.
+
+## 2. Single Task & Long-Running Tasks
+1. Call `dispatch_task({ prompt, cwd, ... })` with an absolute `cwd` and clear acceptance criteria.
+2. **Short tasks** (< `waitMs`, default `120000`) return directly with `status: "completed"`, `outputText`, and `changedFiles`.
+3. **Long tasks** yield cleanly with `status: "running"` and `taskId` before Antigravity's 180s MCP deadline. Call `wait_task({ taskId })` to continue waiting — never re-send the same prompt via `dispatch_task`.
+
+## 3. Parallel Fan-Out with Git Worktrees
+When splitting independent work across modules or files:
+1. Launch each worker with `dispatch_task({ prompt, cwd, waitMs: 0 })` (with `autoWorktree` enabled, each write-capable task gets an isolated branch/worktree automatically).
+2. Collect outcomes by calling `wait_task({ taskId })` for each task.
+3. Inspect each worker's diff and merge sequentially via `merge_task({ taskId })` so conflicts are caught cleanly one by one.
+
+## 4. High-Risk Permission Approvals
+1. If an external worker triggers an out-of-bounds write or dangerous shell command (e.g. `rm -rf`, `git push`, `npm install -g`), `dispatch_task` / `wait_task` returns `status: "waiting_approval"` with `pendingApprovals`.
+2. Show the user the exact operation `summary`, `reason`, and `riskLevel`, and ask whether to allow once or deny (users can also click directly in the Agent Commander UI panel).
+3. Call `resolve_approval({ approvalId, decision: "allow" | "deny" })`, then call `wait_task({ taskId })` to resume waiting for completion.
+
+## 5. Review, Same-Session Rework, Merge & Discard
+1. Call `inspect_task_diff({ taskId })` to review `changedFiles` and the unified diff.
+2. If changes need adjustments, call `dispatch_task({ prompt: "revise ...", cwd, sessionId })` — passing the task's `sessionId` automatically resumes the conversation in the exact same worktree.
+3. Once verified, call `merge_task({ taskId })` to 3-way apply changes into the main workspace and clean up the temporary worktree. If a merge conflict occurs, the worktree is preserved intact for manual or agent resolution.
+4. To abandon changes, call `discard_task({ taskId })`.
+
+## 6. Control Panel
+Call `open_commander_panel` (or guide the user to the side pane `+` menu / sidebar **Agent Commander** entry) to switch the default permission tier (`read-only` / `workspace-write` / `full-access`), toggle commander mode, register custom ACP/CLI agents, or approve/merge tasks visually.
