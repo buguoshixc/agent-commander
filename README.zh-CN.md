@@ -1,0 +1,148 @@
+# Agent Commander
+
+[English](./README.md) | 简体中文
+
+这是一个用于 Antigravity 的插件及 MCP 服务/应用：以 Antigravity 作为**总指挥官（Commander）**，统筹并调度外部编码 Agent（优先支持通过持久化 ACP 协议接入 DeepSeek Harness / DSH），提供分级权限管控、Git Worktree 隔离以及统一的可视化控制面板。
+
+## 核心特性
+
+- **ACP 与 CLI 双适配器**：支持基于 Agent Client Protocol（ACP）JSON-RPC stdio 的持久化会话，并支持可配置的单次 CLI 子进程回退模式。
+- **内置外部 Agent 预设**：
+  - `dsh` — 通过持久化 ACP 运行 DeepSeek Harness（`dsh --profile acp`，默认）
+  - `dsh-headless` — DeepSeek Harness 单次无头 CLI 模式（`--profile headless --json`）
+  - `claude-acp` — Claude Code ACP 适配器（`claude-code-acp`）
+  - `codex-acp` — OpenAI Codex ACP 适配器（`codex-acp`）
+  - `opencode-acp` — OpenCode ACP 模式（`opencode acp`）
+  - `gemini-cli` — Gemini CLI 非交互模式回退（`gemini -p`）
+  - 支持在控制面板中自由注册和编辑自定义 ACP / CLI 外部 Agent。
+- **分级权限与高危审批策略**：提供 `read-only`（只读）、`workspace-write`（工作区写入）与 `full-access`（完全权限）三档权限；越界写入或高危终端命令会暂停并进入 `waiting_approval` 状态，等待用户明确点击“允许一次”或“拒绝”。
+- **Git Worktree 隔离与 Diff 审查工作流**：写入型任务默认自动创建独立的 Git Worktree 与临时分支，支持异步并行派发（`waitMs: 0`）、统一 Diff 预览（`inspect_task_diff`）、同会话上下文返工（`sessionId`）、三路补丁或合并提交入库（`merge_task`）以及一键丢弃清理（`discard_task`）。
+- **一体化 MCP App 控制面板**：通过 `open_commander_panel` 启动单文件自包含 HTML 面板（`dist/ui/commander.html`），可在侧边栏或辅助面板中切换指挥模式、调整默认权限、探测模型并审批或合并任务。
+
+## 安装方法
+
+### 环境要求
+
+- **Node.js 22+** 与 **npm**
+- **Git**（用于自动 Worktree 隔离、Diff 检查与合并工作流）
+- **Antigravity**（插件宿主环境）
+- 系统 `PATH` 中至少安装了一个外部编码 Agent（例如 DeepSeek Harness `dsh`、`claude-code-acp`、`codex-acp`、`opencode` 或 `gemini`）
+
+### 从源码构建并安装
+
+```bash
+git clone https://github.com/buguoshixc/agent-commander.git
+cd agent-commander
+npm install
+npm run install:plugin
+```
+
+执行 `npm run install:plugin` 时，会先后运行 `scripts/build.mjs`（编译服务端 `dist/server/index.mjs` 与单文件控制面板 `dist/ui/commander.html`）以及 `scripts/install-plugin.mjs`，将插件安装到 `~/.gemini/config/plugins/agent-commander`。持久化配置与任务状态单独保存在 `~/.gemini/config/plugin-data/agent-commander`（或在 Antigravity 运行时由 `${PLUGIN_DATA}` 指定），重新构建安装不会覆盖已有配置。
+
+### 在 Antigravity 中启用
+
+1. 打开 Antigravity 的 **Customizations / Plugins（自定义与插件）** 页面（或在对话中输入 `/plugin`）。
+2. 找到 **Agent Commander**（`agent-commander`）并确认其处于启用状态；启用或停用均实时生效，无需重启。
+
+### 可选：端到端冒烟验证
+
+如果本地已安装 `dsh`，可运行冒烟测试脚本验证 ACP 探测、Worktree 隔离执行、Diff 检查及合并流程：
+
+```bash
+npm run smoke:dsh
+```
+
+### 更新与卸载
+
+- **更新插件**：拉取最新代码并重新执行构建安装即可（持久配置会保留）：
+  ```bash
+  git pull
+  npm install
+  npm run install:plugin
+  ```
+- **卸载插件**：在 Antigravity 的 **Customizations / Plugins** 页面中停用或卸载 **Agent Commander**（或删除 `~/.gemini/config/plugins/agent-commander` 目录）。
+
+## 使用方法
+
+### 1. 打开控制面板
+
+可通过以下任意方式打开 **Agent Commander** 面板：
+
+- 在 Antigravity 全局侧边栏点击 **Agent Commander** 入口。
+- 在辅助面板右上角 `+` 菜单中选择 **Agent Commander**（`aux_pane`）。
+- 直接在对话中要求 Antigravity 打开（例如输入 `打开 Agent Commander 面板并检查已安装的外部 Agent`），Antigravity 将调用 `open_commander_panel`。
+
+### 2. 配置指挥模式、权限与模型
+
+在控制面板顶部与分页中可实时调整以下设置：
+
+- **指挥模式**（`commanderEnabled`，默认开启）：开启时，Antigravity 专注负责需求澄清、只读代码探索、任务拆解、Diff 审查与最终汇报，并将代码编写、重构、调试、测试编写及构建测试命令通过 `dispatch_task` 委派给外部 Agent；随时可在面板顶部点击 **停用指挥** / **启用指挥**，切回由 Antigravity 直接操作。
+- **默认权限等级**（`defaultPermission`，默认 `workspace-write`）：
+  - **只读**（`read-only`）：仅自动放行读取与检索类工具，文件写入和终端执行需人工审批。
+  - **工作区写入**（`workspace-write`）：自动放行工作区内的读写操作；若触发工作区外写入或高危命令（如 `rm -rf`、`Remove-Item -Recurse`、`git push`、`git reset --hard`、`git clean -f`、`sudo`、全局包安装、管道远程脚本等），任务会暂停并进入 `waiting_approval` 等待确认。
+  - **完全权限**（`full-access`）：自动放行工具调用，不再暂停审批。
+- **自动 Worktree 隔离**（`autoWorktree`，默认开启）：开启后，具备写入权限的任务会自动在独立的 Git Worktree 与临时分支中执行，避免多任务并行时相互覆盖工作区文件。
+- **Agent 与模型**分页：
+  - 配置**默认外部 Agent**（`defaultAgentId`）、**默认模型**（由 ACP 实时探测并按 Provider 分组）与**默认推理强度**。
+  - 点击右上角 **刷新探测** 可重新检测本机可用外部 Agent 与模型列表。
+  - 点击 **+ 注册外部 Agent** 可新增或编辑自定义 Agent，支持 **ACP (`JSON-RPC stdio`)** 与 **通用 CLI 子进程**（CLI 模式支持 `{{prompt}}`、`{{cwd}}`、`{{model}}`、`{{sessionId}}` 参数模板、`arg` / `stdin` 传参以及 `text` / `ndjson` 输出解析）。
+
+### 3. 在对话中的典型工作流
+
+- **单任务委派**：在对话中直接提出开发、重构或测试需求（例如 `把某个模块的重构任务派发给 DSH，完成后审查它的 worktree diff`）。Antigravity 会先调用 `list_agents` 检查可用能力，再通过 `dispatch_task` 派发任务；耗时较长的任务会自动转为后台运行，并由 `wait_task` 接续等待结果（默认单次同步等待预算为 `120000` 毫秒）。
+- **多任务并行派发**：当需求可拆分为多个互不干扰的子模块时（例如 `使用 DSH 并行执行两个独立的子任务`），Antigravity 会通过 `waitMs: 0` 异步启动多个 Worker，各自在独立 Git Worktree 中运行，最后逐一审查并按顺序合并。
+- **高危操作审批**：当外部 Worker 触发受限或高危操作而暂停时，控制面板顶部和对话中均会展示操作摘要、风险等级与拦截原因。可在面板中点击 **允许一次** 或 **拒绝**，也可在对话中确认交由 Antigravity 调用 `resolve_approval`。
+- **Diff 审查、同会话返工、合并与丢弃**：在 **运行看板** 分页（或通过对话指令）中：
+  - 点击变更文件标签可在辅助面板打开对应文件，点击 **查看 Diff** 可打开统一 Diff 弹窗（`inspect_task_diff`）。
+  - 若需继续微调，只需在对话中提出修改意见，Antigravity 会携带原任务的 `sessionId` 继续在同一个 Worktree 与上下文中返工。
+  - 确认无误后点击 **合并到主工作区**（`merge_task`，默认采用三路补丁 `apply`，也支持 `merge_commit`），合并后会自动清理临时 Worktree；如不需要该次改动，点击 **丢弃**（`discard_task`）即可清理临时分支与目录。
+
+## MCP 工具一览
+
+| 工具名 | 说明 |
+| --- | --- |
+| `list_agents` | 检查指挥模式状态、默认设置、当前任务与待审批项，并探测外部 Agent 及其可用模型/推理强度。 |
+| `dispatch_task` | 向外部 Agent 派发新任务（或传入 `sessionId` 继续原会话），支持 `waitMs: 0` 异步并行启动。 |
+| `wait_task` | 持续等待运行中或恢复中的任务完成，或在触发审批时返回 `waiting_approval`。 |
+| `get_task_status` | 查询指定任务或全部受管任务的最新状态及待审批请求。 |
+| `cancel_task` | 取消正在运行的任务。 |
+| `resolve_approval` | 对指定的待审批操作（`approvalId`）执行“允许一次（`allow`）”或“拒绝（`deny`）”。 |
+| `inspect_task_diff` | 查看任务产生的 `changedFiles` 列表及统一 Diff 预览。 |
+| `merge_task` | 将已完成 Worktree 任务的改动合并回主工作区（支持 `apply` 三路补丁或 `merge_commit`）。 |
+| `discard_task` | 丢弃指定任务在 Worktree 中的更改并清理临时分支与目录。 |
+| `open_commander_panel` | 打开 Agent Commander 交互式控制面板（可指定 `workers` 或 `agents` 分页）。 |
+
+## 项目结构
+
+```text
+.
+├── plugin/                  # Antigravity 插件清单、MCP 配置、规则、技能与图标
+│   ├── assets/logo.svg
+│   ├── mcp_config.json
+│   ├── plugin.json
+│   ├── rules/AGENTS.md
+│   └── skills/agent-commander/SKILL.md
+├── scripts/                 # 构建、插件安装与 DSH ACP 冒烟测试脚本
+│   ├── build.mjs
+│   ├── install-plugin.mjs
+│   └── smoke-dsh.mjs
+├── src/
+│   ├── server/              # MCP 服务端、ACP/CLI 适配器、配置存储与预设、DSH 覆盖配置、Git Worktree、权限策略与任务管理器
+│   ├── shared/              # 前后端共享 TypeScript 类型定义
+│   └── ui/                  # 控制面板前端源码（HTML、CSS、TypeScript）
+├── tests/                   # Vitest 单元测试
+├── package.json
+├── tsconfig.json
+└── vitest.config.ts
+```
+
+## 开发与测试脚本
+
+```bash
+npm install
+npm run typecheck       # TypeScript 类型检查（tsc --noEmit）
+npm test                # 运行单元测试（vitest run）
+npm run build           # 构建 dist/server/index.mjs 与单文件 dist/ui/commander.html
+npm run install:plugin  # 构建并安装插件到 ~/.gemini/config/plugins/agent-commander
+npm run smoke:dsh       # 针对本地 dsh 运行端到端 ACP 冒烟测试
+```

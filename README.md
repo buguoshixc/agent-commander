@@ -1,5 +1,7 @@
 # Agent Commander
 
+English | [简体中文](./README.zh-CN.md)
+
 An Antigravity plugin and MCP server/app that orchestrates external coding agents (starting with DeepSeek Harness / DSH over persistent ACP) from Antigravity as commander, with tiered permissions, Git worktree isolation, and a unified control panel.
 
 ## Key Features
@@ -16,6 +18,84 @@ An Antigravity plugin and MCP server/app that orchestrates external coding agent
 - **Tiered Permission & Approval Policy**: Supports `read-only`, `workspace-write`, and `full-access` modes. Out-of-bounds writes or high-risk shell commands pause with `waiting_approval` for explicit `allow` or `deny` confirmation.
 - **Git Worktree Isolation & Diff Workflow**: Automatically creates per-task Git worktrees for write-capable tasks, supports parallel fan-out (`waitMs: 0`), unified diff inspection (`inspect_task_diff`), same-session rework (`sessionId`), 3-way patch or merge-commit integration (`merge_task`), and clean rollback (`discard_task`).
 - **Unified MCP App Control Panel**: Bundles into a single self-contained HTML UI (`dist/ui/commander.html`) launched via `open_commander_panel` to toggle commander mode, switch permission tiers, configure agents, and approve or merge tasks visually.
+
+## Installation
+
+### Prerequisites
+
+- **Node.js 22+** and **npm**
+- **Git** (required for automatic worktree isolation, diff inspection, and merge workflows)
+- **Antigravity** (as the host IDE/runtime)
+- At least one external coding agent available on `PATH` (for example DeepSeek Harness `dsh`, `claude-code-acp`, `codex-acp`, `opencode`, or `gemini`)
+
+### Install from Source
+
+```bash
+git clone https://github.com/buguoshixc/agent-commander.git
+cd agent-commander
+npm install
+npm run install:plugin
+```
+
+`npm run install:plugin` builds the server bundle (`dist/server/index.mjs`) and the single-file UI (`dist/ui/commander.html`) via `scripts/build.mjs`, then copies the plugin files into `~/.gemini/config/plugins/agent-commander` via `scripts/install-plugin.mjs`. Persistent settings and task state are stored separately under `~/.gemini/config/plugin-data/agent-commander` (or `${PLUGIN_DATA}` when launched by Antigravity) and are preserved across rebuilds.
+
+### Enable in Antigravity
+
+1. Open Antigravity's **Customizations / Plugins** page (or run `/plugin` in chat).
+2. Locate **Agent Commander** (`agent-commander`) and ensure it is enabled. Plugin activation takes effect live without restarting.
+
+### Optional End-to-End Verification
+
+If you have `dsh` installed locally, you can run the ACP smoke test to verify probing, isolated worktree execution, diff inspection, and merging:
+
+```bash
+npm run smoke:dsh
+```
+
+### Updating & Uninstalling
+
+- **Update**: Pull the latest changes and re-run install (persistent plugin data is preserved):
+  ```bash
+  git pull
+  npm install
+  npm run install:plugin
+  ```
+- **Uninstall**: Disable or uninstall **Agent Commander** from Antigravity's Customizations / Plugins page (or remove `~/.gemini/config/plugins/agent-commander`).
+
+## Usage
+
+### 1. Open the Control Panel
+
+You can open **Agent Commander** in any of three ways:
+
+- Click **Agent Commander** in Antigravity's global sidebar.
+- Add **Agent Commander** from the side-pane `+` menu (`aux_pane`).
+- Ask Antigravity directly in chat (for example, `"Open Agent Commander panel and check installed external agents"`), which calls `open_commander_panel`.
+
+### 2. Configure Commander Mode, Permissions & Models
+
+In the control panel header and tabs:
+
+- **Commander Mode** (`commanderEnabled`, enabled by default): When active, Antigravity focuses on planning, read-only codebase exploration, task decomposition, diff review, and reporting, while delegating implementation, refactoring, debugging, test authoring, and build/test commands to external agents via `dispatch_task`. Toggle it off anytime in the panel header to have Antigravity edit files directly.
+- **Default Permission Tier** (`defaultPermission`, default `workspace-write`):
+  - `read-only`: Auto-allows read and search tools; file writes and shell commands require approval.
+  - `workspace-write`: Auto-allows reads and writes within the workspace; out-of-bounds writes and high-risk shell commands (such as `rm -rf`, `Remove-Item -Recurse`, `git push`, `git reset --hard`, `git clean -f`, `sudo`, global package installs, or piped remote scripts) pause with `waiting_approval`.
+  - `full-access`: Auto-allows tool operations without pausing for approval.
+- **Auto Worktree Isolation** (`autoWorktree`, enabled by default): Automatically runs write-capable tasks in isolated Git worktrees on temporary branches so parallel tasks do not collide in the main workspace.
+- **Agents & Models Tab**:
+  - Select the default external agent (`defaultAgentId`), live-probed ACP model (grouped by provider), and reasoning effort.
+  - Click **Refresh Probe** (`刷新探测`) to re-detect installed agents and live models.
+  - Click **+ Register External Agent** (`+ 注册外部 Agent`) to add custom ACP (`JSON-RPC stdio`) or CLI subprocess agents (supporting `{{prompt}}`, `{{cwd}}`, `{{model}}`, and `{{sessionId}}` placeholders, `arg` or `stdin` prompt delivery, and `text` or `ndjson` output).
+
+### 3. Typical Workflows in Antigravity Chat
+
+- **Single-Task Delegation**: Ask Antigravity to implement, refactor, or test something (for example, `"Delegate a refactoring task to DSH and review its worktree diff"`). Antigravity inspects `list_agents`, dispatches via `dispatch_task`, collects long-running tasks via `wait_task` (default sync wait budget `120000` ms), reviews changes, and merges them.
+- **Parallel Fan-Out**: Ask Antigravity to run independent subtasks concurrently (for example, `"Run two independent implementation subtasks in parallel using DSH"`). Workers launch asynchronously (`waitMs: 0`) in separate Git worktrees and merge sequentially so any conflicts are handled cleanly.
+- **High-Risk Permission Approvals**: When a worker triggers a gated action and enters `waiting_approval`, inspect the operation summary and reason, then click **Allow once** (`允许一次`) / **Deny** (`拒绝`) in the control panel or respond in chat (`resolve_approval`).
+- **Diff Review, Same-Session Rework, Merge & Discard**: In the **Workers** tab (`运行看板`) or via chat:
+  - Click changed file chips to preview files in the auxiliary pane, or click **View Diff** (`查看 Diff`) to inspect the unified diff (`inspect_task_diff`).
+  - Ask Antigravity for adjustments on the same `sessionId` to resume work inside the existing worktree.
+  - Click **Merge to Main Workspace** (`merge_task`, using 3-way patch `apply` by default or `merge_commit`) once verified, or **Discard** (`discard_task`) to remove the worktree and temporary branch.
 
 ## MCP Tools
 
@@ -56,10 +136,7 @@ An Antigravity plugin and MCP server/app that orchestrates external coding agent
 └── vitest.config.ts
 ```
 
-## Requirements & Scripts
-
-- **Node.js 22+** (targeted by the server build and `@types/node`)
-- **Git** (required for worktree isolation and diff/merge workflows)
+## Development Scripts
 
 ```bash
 npm install
