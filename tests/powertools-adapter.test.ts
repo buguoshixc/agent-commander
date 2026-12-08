@@ -1,8 +1,9 @@
 import { existsSync } from 'node:fs';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { CliAdapter } from '../src/server/adapters/cli-adapter.js';
 import type {
   AdapterProbeResult,
   AdapterTurnCallbacks,
@@ -10,9 +11,14 @@ import type {
   AdapterTurnResult,
   ExternalAgentAdapter,
 } from '../src/server/adapters/types.js';
+import { BUILTIN_AGENT_PRESETS } from '../src/server/config/presets.js';
 import type { AgentConfig } from '../src/shared/types.js';
 import type { NdjsonEvent } from '../src/powertools-mod/adapter-protocol.js';
 import { runExecAction, runProbeAction } from '../src/powertools-mod/adapter-runner.js';
+import {
+  loadReadOnlyAgentConfigs,
+  sortAgentsByCompanionPriority,
+} from '../src/powertools-mod/session-store.js';
 
 function makeAgent(id: string, name: string, protocol: 'acp' | 'cli' = 'acp'): AgentConfig {
   return {
@@ -515,5 +521,187 @@ describe('Powertools Companion Adapter', () => {
     expect(adapterRef?.cancelledSessionId).toBe('raw-abort-1');
     expect(adapterRef?.disposed).toBe(true);
     expect(events.some((e) => e.type === 'error' && e.code === 'ABORT_ERR')).toBe(true);
+  });
+
+  it('exposes all new ACP and CLI presets under Strategy B with priority order, zero middle dots, and fallbackCommands forwarding', async () => {
+    const sorted = sortAgentsByCompanionPriority(BUILTIN_AGENT_PRESETS.map((p) => structuredClone(p)));
+    const expectedIds = [
+      'dsh',
+      'qoder-desktop',
+      'qoder-cli',
+      'gemini-acp',
+      'codebuddy-acp',
+      'qwen-acp',
+      'kimi-acp',
+      'cursor-acp',
+      'copilot-acp',
+      'opencode-acp',
+      'claude-acp',
+      'claude-cli',
+      'codex-acp',
+      'codex-cli',
+      'gemini-cli',
+      'dsh-headless',
+    ];
+    expect(sorted.map((a) => a.id)).toEqual(expectedIds);
+
+    const seenDetections: Array<{ command: string; fallbackCommands?: string[] }> = [];
+    const probeRes = await runProbeAction(
+      { protocolVersion: 1, action: 'probe' },
+      {
+        dataDir,
+        maxLiveProbes: 2,
+        loadCatalog: () => ({ agents: sorted, defaultAgentId: 'dsh' }),
+        detectCommandFn: async (cmd, fallbackCommands) => {
+          seenDetections.push({ command: cmd, fallbackCommands });
+          return { installed: true, resolvedExecutable: `/mock/${cmd}` };
+        },
+        createAdapter: (cfg) =>
+          new MockAdapter(cfg, {
+            probe: async () => ({
+              installed: true,
+              connected: true,
+              models: [{ value: `${cfg.id}-default`, name: `${cfg.id} model` }],
+              reasoningOptions: [],
+              probedAt: Date.now(),
+            }),
+          }),
+      },
+    );
+
+    expect(probeRes.available).toBe(true);
+    const slugs = (probeRes.models ?? []).map((m) => m.model);
+    for (const id of [
+      'dsh',
+      'qoder-desktop',
+      'qoder-cli',
+      'gemini-acp',
+      'codebuddy-acp',
+      'qwen-acp',
+      'kimi-acp',
+      'cursor-acp',
+      'copilot-acp',
+      'claude-acp',
+      'claude-cli',
+      'codex-acp',
+      'codex-cli',
+      'gemini-cli',
+    ]) {
+      expect(slugs).toContain(`${id}/default`);
+    }
+    // dsh-headless is disabled by default so should not be included
+    expect(slugs).not.toContain('dsh-headless/default');
+
+    for (const entry of probeRes.models ?? []) {
+      expect(entry.displayName ?? '').not.toMatch(/[\u00b7\u2022\u2027\u30fb]/);
+      expect(entry.description ?? '').not.toMatch(/[\u00b7\u2022\u2027\u30fb]/);
+    }
+
+    const cursorCall = seenDetections.find((d) => d.command === 'cursor-agent');
+    expect(cursorCall?.fallbackCommands).toEqual(['agent']);
+
+    const emptyRes = await runProbeAction(
+      { action: 'probe' },
+      {
+        dataDir,
+        loadCatalog: () => ({ agents: sorted, defaultAgentId: 'dsh' }),
+        detectCommandFn: async () => ({ installed: false }),
+      },
+    );
+    expect(emptyRes.available).toBe(false);
+    expect(emptyRes.error ?? '').not.toMatch(/[\u00b7\u2022\u2027\u30fb]/);
+  });
+
+  it('forwards Powertools 4-tier permissions into CliAdapter subprocesses, reports split usage, and keeps ephemeral zero-disk', async () => {
+    const { mkdir } = await import('node:fs/promises');
+    await mkdir(workspaceDir, { recursive: true });
+    const scriptPath = path.join(tempDir, 'mock-pt-codex.mjs');
+    await writeFile(
+      scriptPath,
+      `
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+const stdinText = fs.readFileSync(0, 'utf8').trim();
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thr_pt_1' }));
+console.log(JSON.stringify({ type: 'item.completed', item: { id: 'i1', type: 'agent_message', text: 'ARGS:' + args.join('|') + ' PROMPT:' + stdinText } }));
+console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 200, cached_input_tokens: 50, output_tokens: 30 } }));
+`,
+      'utf8',
+    );
+
+    const codexPreset = BUILTIN_AGENT_PRESETS.find((p) => p.id === 'codex-cli')!;
+    const mockCodexCfg: AgentConfig = {
+      ...structuredClone(codexPreset),
+      command: process.execPath,
+      args: [scriptPath],
+    };
+
+    const events: NdjsonEvent[] = [];
+    const res = await runExecAction(
+      {
+        action: 'run',
+        prompt: 'audit code',
+        cwd: workspaceDir,
+        permission: 'read-only',
+        model: 'codex-cli/default',
+        ephemeral: true,
+      },
+      {
+        dataDir,
+        loadCatalog: () => ({ agents: [mockCodexCfg], defaultAgentId: 'codex-cli' }),
+        detectCommandFn: async () => ({ installed: true }),
+        emit: (ev) => events.push(ev),
+        createAdapter: (cfg) => new CliAdapter(cfg),
+      },
+    );
+
+    expect(res.ok).toBe(true);
+    expect(existsSync(path.join(dataDir, 'sessions.json'))).toBe(false);
+    expect(existsSync(path.join(dataDir, 'probe-cache.json'))).toBe(false);
+
+    const doneEv = events.find((e) => e.type === 'done') as Extract<NdjsonEvent, { type: 'done' }>;
+    expect(doneEv.text).toContain('--ask-for-approval|never|--sandbox|read-only|exec|--json');
+    expect(doneEv.usage).toEqual({
+      inputTokens: 200,
+      outputTokens: 30,
+      cachedInputTokens: 50,
+      totalTokens: 230,
+    });
+  });
+
+  it('loads read-only catalog from config.json (preferring over settings.json) and upgrades legacy gemini-cli', async () => {
+    const { mkdir } = await import('node:fs/promises');
+    await mkdir(commanderDir, { recursive: true });
+    await writeFile(
+      path.join(commanderDir, 'config.json'),
+      JSON.stringify({
+        defaultAgentId: 'cursor-acp',
+        agents: [
+          {
+            id: 'gemini-cli',
+            name: 'Gemini CLI',
+            description: 'Google Gemini CLI non-interactive mode fallback.',
+            protocol: 'cli',
+            command: 'gemini',
+            args: [],
+            enabled: false,
+            cliOptions: {
+              promptVia: 'arg',
+              argsTemplate: ['-p', '{{prompt}}'],
+              outputFormat: 'text',
+            },
+          },
+        ],
+      }),
+      'utf8',
+    );
+
+    const catalog = loadReadOnlyAgentConfigs({ agentCommanderDataDir: commanderDir });
+    expect(catalog.defaultAgentId).toBe('cursor-acp');
+    const gemini = catalog.agents.find((a) => a.id === 'gemini-cli');
+    expect(gemini?.enabled).toBe(false);
+    expect(gemini?.cliOptions?.ndjsonDialect).toBe('gemini');
+    expect(gemini?.cliOptions?.outputFormat).toBe('ndjson');
+    expect(catalog.agents.find((a) => a.id === 'cursor-acp')?.fallbackCommands).toEqual(['agent']);
   });
 });

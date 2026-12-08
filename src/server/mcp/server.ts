@@ -168,7 +168,7 @@ export function createCommanderMcpServer(deps: {
 
   const server = new McpServer({
     name: 'agent-commander',
-    version: '0.1.0',
+    version: '0.2.0',
   });
 
   // 1. Register MCP App UI HTML resource

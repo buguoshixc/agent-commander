@@ -1,5 +1,9 @@
 export type PermissionTier = 'read-only' | 'workspace-write' | 'full-access';
 
+export type CliPermissionTier = 'read-only' | 'workspace-write' | 'workspace-exec' | 'full-access';
+
+export type CliNdjsonDialect = 'dsh' | 'claude' | 'codex' | 'gemini' | 'generic';
+
 export type IsolationMode = 'auto' | 'worktree' | 'none';
 
 export type AgentProtocol = 'acp' | 'cli';
@@ -17,7 +21,9 @@ export interface CliAdapterOptions {
   argsTemplate: string[];
   resumeArgsTemplate?: string[];
   outputFormat: 'text' | 'ndjson';
+  ndjsonDialect?: CliNdjsonDialect;
   sessionIdField?: string;
+  permissionArgs?: Partial<Record<CliPermissionTier, string[]>>;
 }
 
 export interface AgentConfig {
@@ -26,6 +32,7 @@ export interface AgentConfig {
   description?: string;
   protocol: AgentProtocol;
   command: string;
+  fallbackCommands?: string[];
   args: string[];
   env?: Record<string, string>;
   enabled: boolean;
@@ -54,6 +61,7 @@ export interface AgentRuntimeInfo {
   enabled: boolean;
   builtin: boolean;
   command: string;
+  fallbackCommands?: string[];
   args: string[];
   installed: boolean;
   resolvedExecutable?: string;
@@ -124,6 +132,9 @@ export interface DiffSummary {
 export interface UsageInfo {
   used: number;
   size: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  cachedInputTokens?: number;
 }
 
 export interface TaskRecord {

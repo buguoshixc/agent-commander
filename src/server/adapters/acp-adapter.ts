@@ -185,7 +185,7 @@ export class AcpAdapter implements ExternalAgentAdapter {
     let resolvedExecutable: string | undefined;
 
     if (!this.transportFactory) {
-      const detection = await detectCommand(this.config.command);
+      const detection = await detectCommand(this.config.command, this.config.fallbackCommands);
       installed = detection.installed;
       resolvedExecutable = detection.resolvedExecutable;
     }
@@ -311,8 +311,8 @@ export class AcpAdapter implements ExternalAgentAdapter {
       legacyModels = (created as SessionResponseWithLegacyModels).models ?? undefined;
       parsedConfig = parseAcpConfigOptions(sessionConfigOptions, legacyModels);
     } else if (!this.client.hasActiveSession(sessionId)) {
-      const caps = this.client.getInitializeResponse()?.agentCapabilities?.sessionCapabilities;
-      if (caps?.resume) {
+      const caps = this.client.getInitializeResponse()?.agentCapabilities;
+      if (caps?.sessionCapabilities?.resume) {
         const resumed = await agent.request(methods.agent.session.resume, {
           sessionId,
           cwd: absCwd,
@@ -321,6 +321,19 @@ export class AcpAdapter implements ExternalAgentAdapter {
         this.client.markSessionActive(sessionId);
         sessionConfigOptions = resumed.configOptions;
         legacyModels = (resumed as SessionResponseWithLegacyModels).models ?? undefined;
+        parsedConfig = parseAcpConfigOptions(sessionConfigOptions, legacyModels);
+      } else if (caps?.loadSession) {
+        const loaded = (await agent.request(methods.agent.session.load, {
+          sessionId,
+          cwd: absCwd,
+          mcpServers: [],
+        })) as
+          | ({ configOptions?: SessionConfigOption[] | null } & SessionResponseWithLegacyModels)
+          | undefined
+          | void;
+        this.client.markSessionActive(sessionId);
+        sessionConfigOptions = loaded?.configOptions;
+        legacyModels = loaded?.models ?? undefined;
         parsedConfig = parseAcpConfigOptions(sessionConfigOptions, legacyModels);
       } else {
         throw new Error(`ACP agent "${this.config.id}" does not support session/resume for ${sessionId}`);

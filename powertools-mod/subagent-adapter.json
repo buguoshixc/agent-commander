@@ -6,8 +6,8 @@
   "entry": "dist/adapter.mjs",
   "defaultModel": "dsh/default",
   "description": {
-    "zh-CN": "通过标准 ACP/CLI 协议将本机 DSH、Qoder Desktop/CLI、OpenCode 等编码 Agent 接入 Powertools 子智能体与官方 MCP。",
-    "en": "Bridge local DSH, Qoder Desktop/CLI, OpenCode, and other ACP/CLI coding agents into Powertools Subagents and official MCP."
+    "zh-CN": "通过标准 ACP/CLI 协议将本机 DSH、Qoder Desktop/CLI、Claude Code、Codex、Gemini CLI、CodeBuddy、Qwen Code、Kimi CLI、Cursor Agent、Copilot CLI 与 OpenCode 等编码 Agent 接入 Powertools 子智能体与官方 MCP。",
+    "en": "Bridge local DSH, Qoder Desktop/CLI, Claude Code, Codex, Gemini CLI, CodeBuddy, Qwen Code, Kimi CLI, Cursor Agent, Copilot CLI, OpenCode, and other ACP/CLI coding agents into Powertools Subagents and official MCP."
   },
   "capabilities": {
     "streaming": true,

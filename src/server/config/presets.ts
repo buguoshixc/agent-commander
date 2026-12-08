@@ -8,6 +8,7 @@ import {
 } from './qoder-discovery.js';
 
 export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
+  // DeepSeek Harness (ACP) — verified locally (`dsh --profile acp`)
   {
     id: 'dsh',
     name: 'DeepSeek Harness (DSH)',
@@ -18,6 +19,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     enabled: true,
     builtin: true,
   },
+  // DeepSeek Harness Headless CLI — verified locally (`dsh --profile headless --json -`)
   {
     id: 'dsh-headless',
     name: 'DSH Headless CLI',
@@ -32,9 +34,11 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
       argsTemplate: ['--profile', 'headless', '--json', '-'],
       resumeArgsTemplate: ['--profile', 'headless', '--json', '--session-id', '{{sessionId}}', '-'],
       outputFormat: 'ndjson',
+      ndjsonDialect: 'dsh',
       sessionIdField: 'sessionId',
     },
   },
+  // Qoder / Qoder CN Desktop (ACP) — verified locally via qoder-discovery
   {
     id: 'qoder-desktop',
     name: 'Qoder Desktop (ACP)',
@@ -45,16 +49,19 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     enabled: true,
     builtin: true,
   },
+  // Qoder CLI / Qoder CN CLI (ACP) — verified per official CLI flags (`qodercli` / `qoderclicn --acp`)
   {
     id: 'qoder-cli',
     name: 'Qoder CLI (ACP)',
     description: 'Standalone Qoder CLI / Qoder CLI CN over persistent ACP (qodercli / qoderclicn --acp).',
     protocol: 'acp',
     command: 'qodercli',
+    fallbackCommands: ['qoderclicn'],
     args: ['--acp'],
     enabled: true,
     builtin: true,
   },
+  // Claude Code ACP adapter — preset per official ACP wrapper (`claude-code-acp`)
   {
     id: 'claude-acp',
     name: 'Claude Code (ACP)',
@@ -65,6 +72,50 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     enabled: true,
     builtin: true,
   },
+  // Claude Code native headless CLI — preset per official docs (`claude -p --output-format stream-json --verbose`, `--resume`, `--permission-mode`)
+  {
+    id: 'claude-cli',
+    name: 'Claude Code (CLI)',
+    description: 'Anthropic Claude Code native headless stream-json mode with session resume and permission mapping.',
+    protocol: 'cli',
+    command: 'claude',
+    args: [],
+    enabled: true,
+    builtin: true,
+    cliOptions: {
+      promptVia: 'stdin',
+      argsTemplate: [
+        '-p',
+        '--output-format',
+        'stream-json',
+        '--verbose',
+        '--model',
+        '{{model}}',
+        '{{permissionArgs}}',
+      ],
+      resumeArgsTemplate: [
+        '-p',
+        '--resume',
+        '{{sessionId}}',
+        '--output-format',
+        'stream-json',
+        '--verbose',
+        '--model',
+        '{{model}}',
+        '{{permissionArgs}}',
+      ],
+      outputFormat: 'ndjson',
+      ndjsonDialect: 'claude',
+      sessionIdField: 'session_id',
+      permissionArgs: {
+        'read-only': ['--permission-mode', 'plan'],
+        'workspace-write': ['--permission-mode', 'acceptEdits'],
+        'workspace-exec': ['--permission-mode', 'acceptEdits', '--allowedTools', 'Bash'],
+        'full-access': ['--permission-mode', 'bypassPermissions'],
+      },
+    },
+  },
+  // OpenAI Codex ACP adapter — preset per official ACP wrapper (`codex-acp`)
   {
     id: 'codex-acp',
     name: 'OpenAI Codex (ACP)',
@@ -75,6 +126,168 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     enabled: true,
     builtin: true,
   },
+  // OpenAI Codex native headless CLI — preset per openai/codex docs (global `--ask-for-approval` / `--sandbox` precede `exec` and `exec resume`)
+  {
+    id: 'codex-cli',
+    name: 'OpenAI Codex (CLI)',
+    description: 'OpenAI Codex native headless mode (codex exec --json / exec resume) with sandbox and approval flags.',
+    protocol: 'cli',
+    command: 'codex',
+    args: [],
+    enabled: true,
+    builtin: true,
+    cliOptions: {
+      promptVia: 'stdin',
+      argsTemplate: [
+        '--ask-for-approval',
+        'never',
+        '{{permissionArgs}}',
+        'exec',
+        '--json',
+        '--skip-git-repo-check',
+        '--model',
+        '{{model}}',
+        '-c',
+        'model_reasoning_effort={{reasoningEffort}}',
+        '-',
+      ],
+      resumeArgsTemplate: [
+        '--ask-for-approval',
+        'never',
+        '{{permissionArgs}}',
+        'exec',
+        'resume',
+        '--json',
+        '--skip-git-repo-check',
+        '--model',
+        '{{model}}',
+        '-c',
+        'model_reasoning_effort={{reasoningEffort}}',
+        '{{sessionId}}',
+        '-',
+      ],
+      outputFormat: 'ndjson',
+      ndjsonDialect: 'codex',
+      sessionIdField: 'thread_id',
+      permissionArgs: {
+        'read-only': ['--sandbox', 'read-only'],
+        'workspace-write': ['--sandbox', 'workspace-write'],
+        'workspace-exec': ['--sandbox', 'workspace-write'],
+        'full-access': ['--sandbox', 'danger-full-access'],
+      },
+    },
+  },
+  // Google Gemini CLI native ACP — preset per geminicli.com docs (`gemini --acp`; legacy `--experimental-acp`)
+  {
+    id: 'gemini-acp',
+    name: 'Gemini CLI (ACP)',
+    description: 'Google Gemini CLI over native ACP JSON-RPC stdio (gemini --acp; legacy versions may use --experimental-acp).',
+    protocol: 'acp',
+    command: 'gemini',
+    args: ['--acp'],
+    enabled: true,
+    builtin: true,
+  },
+  // Google Gemini CLI headless CLI — upgraded per geminicli.com docs (`-p`, `--output-format stream-json`, `--resume`, `--approval-mode`)
+  {
+    id: 'gemini-cli',
+    name: 'Gemini CLI',
+    description: 'Google Gemini CLI headless stream-json mode with session resume and approval tiers.',
+    protocol: 'cli',
+    command: 'gemini',
+    args: [],
+    enabled: true,
+    builtin: true,
+    cliOptions: {
+      promptVia: 'arg',
+      argsTemplate: [
+        '-p',
+        '{{prompt}}',
+        '--output-format',
+        'stream-json',
+        '--model',
+        '{{model}}',
+        '{{permissionArgs}}',
+      ],
+      resumeArgsTemplate: [
+        '--resume',
+        '{{sessionId}}',
+        '-p',
+        '{{prompt}}',
+        '--output-format',
+        'stream-json',
+        '--model',
+        '{{model}}',
+        '{{permissionArgs}}',
+      ],
+      outputFormat: 'ndjson',
+      ndjsonDialect: 'gemini',
+      sessionIdField: 'session_id',
+      permissionArgs: {
+        'read-only': ['--approval-mode', 'plan'],
+        'workspace-write': ['--approval-mode', 'auto_edit'],
+        'workspace-exec': ['--approval-mode', 'auto_edit'],
+        'full-access': ['--approval-mode', 'yolo'],
+      },
+    },
+  },
+  // Tencent CodeBuddy Code native ACP — preset per @tencent-ai/codebuddy-code docs (`codebuddy --acp`)
+  {
+    id: 'codebuddy-acp',
+    name: 'CodeBuddy Code (ACP)',
+    description: 'Tencent CodeBuddy Code CLI over native ACP JSON-RPC stdio (codebuddy --acp).',
+    protocol: 'acp',
+    command: 'codebuddy',
+    args: ['--acp'],
+    enabled: true,
+    builtin: true,
+  },
+  // Alibaba Qwen Code native ACP — preset per QwenLM/qwen-code docs (`qwen --acp`; legacy `--experimental-acp`)
+  {
+    id: 'qwen-acp',
+    name: 'Qwen Code (ACP)',
+    description: 'Alibaba Qwen Code CLI over native ACP JSON-RPC stdio (qwen --acp; legacy versions may use --experimental-acp).',
+    protocol: 'acp',
+    command: 'qwen',
+    args: ['--acp'],
+    enabled: true,
+    builtin: true,
+  },
+  // Moonshot AI Kimi Code CLI native ACP — preset per MoonshotAI/kimi-cli docs (`kimi acp`)
+  {
+    id: 'kimi-acp',
+    name: 'Kimi Code CLI (ACP)',
+    description: 'Moonshot AI Kimi Code CLI over native ACP JSON-RPC stdio (kimi acp).',
+    protocol: 'acp',
+    command: 'kimi',
+    args: ['acp'],
+    enabled: true,
+    builtin: true,
+  },
+  // Cursor Agent CLI native ACP — preset per cursor.com/docs/cli (`cursor-agent acp` with `agent` alias fallback)
+  {
+    id: 'cursor-acp',
+    name: 'Cursor Agent (ACP)',
+    description: 'Cursor Agent CLI over native ACP JSON-RPC stdio (cursor-agent acp / agent acp).',
+    protocol: 'acp',
+    command: 'cursor-agent',
+    fallbackCommands: ['agent'],
+    args: ['acp'],
+    enabled: true,
+    builtin: true,
+  },
+  // GitHub Copilot CLI native ACP — preset per GitHub Copilot CLI ACP docs (`copilot --acp --stdio`)
+  {
+    id: 'copilot-acp',
+    name: 'GitHub Copilot CLI (ACP)',
+    description: 'GitHub Copilot CLI over native ACP JSON-RPC stdio (copilot --acp --stdio).',
+    protocol: 'acp',
+    command: 'copilot',
+    args: ['--acp', '--stdio'],
+    enabled: true,
+    builtin: true,
+  },
+  // OpenCode native ACP — preset per OpenCode docs (`opencode acp`)
   {
     id: 'opencode-acp',
     name: 'OpenCode (ACP)',
@@ -84,21 +297,6 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: ['acp'],
     enabled: true,
     builtin: true,
-  },
-  {
-    id: 'gemini-cli',
-    name: 'Gemini CLI',
-    description: 'Google Gemini CLI non-interactive mode fallback.',
-    protocol: 'cli',
-    command: 'gemini',
-    args: [],
-    enabled: true,
-    builtin: true,
-    cliOptions: {
-      promptVia: 'arg',
-      argsTemplate: ['-p', '{{prompt}}'],
-      outputFormat: 'text',
-    },
   },
 ];
 
@@ -205,14 +403,43 @@ export async function resolveNpmCmdShim(cmdPath: string): Promise<string | undef
   }
 }
 
-async function resolveQoderCliFallback(command: string): Promise<string | undefined> {
-  if (command.trim().toLowerCase() !== 'qodercli') {
-    return undefined;
+async function resolveFallbackExecutable(
+  command: string,
+  fallbackCommands?: string[],
+): Promise<string | undefined> {
+  const primaryLower = command.trim().toLowerCase();
+  const candidates: string[] = [];
+  const seen = new Set<string>([primaryLower]);
+
+  const pushCandidate = (candidate: string | undefined): void => {
+    const trimmed = candidate?.trim();
+    if (!trimmed) return;
+    const lower = trimmed.toLowerCase();
+    if (seen.has(lower)) return;
+    seen.add(lower);
+    candidates.push(trimmed);
+  };
+
+  for (const alias of fallbackCommands ?? []) {
+    pushCandidate(alias);
   }
-  return findExecutableOnPath('qoderclicn');
+  if (primaryLower === 'qodercli') {
+    pushCandidate('qoderclicn');
+  }
+
+  for (const candidate of candidates) {
+    const resolved = await findExecutableOnPath(candidate);
+    if (resolved) {
+      return resolved;
+    }
+  }
+  return undefined;
 }
 
-export async function detectCommand(command: string): Promise<CommandDetectionResult> {
+export async function detectCommand(
+  command: string,
+  fallbackCommands?: string[],
+): Promise<CommandDetectionResult> {
   const found = await findExecutableOnPath(command);
   if (found) {
     const shimEntry = await resolveNpmCmdShim(found);
@@ -232,7 +459,7 @@ export async function detectCommand(command: string): Promise<CommandDetectionRe
     }
   }
 
-  const fallback = await resolveQoderCliFallback(command);
+  const fallback = await resolveFallbackExecutable(command, fallbackCommands);
   if (fallback) {
     const shimEntry = await resolveNpmCmdShim(fallback);
     return {
@@ -248,7 +475,11 @@ function hasConfigDirArg(args: string[]): boolean {
   return args.some((arg) => arg === '--config-dir' || arg.startsWith('--config-dir='));
 }
 
-export async function resolveSpawnSpec(command: string, args: string[]): Promise<SpawnSpec> {
+export async function resolveSpawnSpec(
+  command: string,
+  args: string[],
+  fallbackCommands?: string[],
+): Promise<SpawnSpec> {
   const found = await findExecutableOnPath(command);
 
   if (!found && isQoderDesktopCommand(command)) {
@@ -266,9 +497,13 @@ export async function resolveSpawnSpec(command: string, args: string[]): Promise
     }
   }
 
-  const resolved = found ?? (await resolveQoderCliFallback(command));
+  const resolved = found ?? (await resolveFallbackExecutable(command, fallbackCommands));
   if (!resolved) {
-    throw new Error(`Command not found on PATH: ${command}`);
+    throw new Error(
+      `Command not found on PATH: ${command}${
+        fallbackCommands?.length ? ` (fallbacks: ${fallbackCommands.join(', ')})` : ''
+      }`,
+    );
   }
   const shimEntry = await resolveNpmCmdShim(resolved);
   if (shimEntry) {

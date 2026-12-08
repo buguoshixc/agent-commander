@@ -254,6 +254,7 @@ export class TaskManager {
           sessionId: rec.sessionId,
           model: rec.model,
           reasoningEffort: rec.reasoningEffort,
+          permission: rec.permission,
         },
         {
           onSessionCreated: (sid) => {

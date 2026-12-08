@@ -5,7 +5,11 @@ import os from 'node:os';
 import path from 'node:path';
 import type { AgentConfig, ModelOption, ReasoningOption } from '../shared/types.js';
 import { BUILTIN_AGENT_PRESETS } from '../server/config/presets.js';
-import { AgentConfigSchema } from '../server/config/store.js';
+import {
+  AgentConfigSchema,
+  cloneAgentConfig,
+  isLegacyStockGeminiCliOptions,
+} from '../server/config/store.js';
 
 export const COMPANION_MOD_ID = 'agy-powertools-mods-agent-commander';
 export const COMPANION_ADAPTER_ID = 'agent-commander';
@@ -16,11 +20,19 @@ const AGENT_PRIORITY = new Map<string, number>([
   ['dsh', 0],
   ['qoder-desktop', 1],
   ['qoder-cli', 2],
-  ['opencode-acp', 3],
-  ['gemini-cli', 4],
-  ['claude-acp', 6],
-  ['codex-acp', 7],
-  ['dsh-headless', 8],
+  ['gemini-acp', 3],
+  ['codebuddy-acp', 4],
+  ['qwen-acp', 5],
+  ['kimi-acp', 6],
+  ['cursor-acp', 7],
+  ['copilot-acp', 8],
+  ['opencode-acp', 9],
+  ['claude-acp', 10],
+  ['claude-cli', 11],
+  ['codex-acp', 12],
+  ['codex-cli', 13],
+  ['gemini-cli', 14],
+  ['dsh-headless', 15],
 ]);
 
 function readCleanDirEnv(value: string | undefined): string | undefined {
@@ -52,41 +64,37 @@ export function resolveReadOnlyCommanderDataDir(
   return path.join(homeDir, '.gemini', 'config', 'plugin-data', 'agent-commander');
 }
 
-function clonePreset(preset: AgentConfig): AgentConfig {
-  return {
-    ...preset,
-    args: [...preset.args],
-    ...(preset.env ? { env: { ...preset.env } } : {}),
-    ...(preset.cliOptions
-      ? {
-          cliOptions: {
-            ...preset.cliOptions,
-            argsTemplate: [...preset.cliOptions.argsTemplate],
-            ...(preset.cliOptions.resumeArgsTemplate
-              ? { resumeArgsTemplate: [...preset.cliOptions.resumeArgsTemplate] }
-              : {}),
-          },
-        }
-      : {}),
-  };
-}
-
 function mergeAgentsWithBuiltins(savedAgents: AgentConfig[]): AgentConfig[] {
   const byId = new Map<string, AgentConfig>();
   for (const preset of BUILTIN_AGENT_PRESETS) {
-    byId.set(preset.id, clonePreset(preset));
+    byId.set(preset.id, cloneAgentConfig(preset));
   }
   for (const saved of savedAgents) {
     const existing = byId.get(saved.id);
     if (existing?.builtin) {
-      byId.set(saved.id, {
+      const clonedSaved = cloneAgentConfig(saved);
+      const merged: AgentConfig = {
         ...existing,
-        ...saved,
+        ...clonedSaved,
         builtin: true,
-        args: saved.args.length > 0 ? [...saved.args] : [...existing.args],
-      });
+        args: clonedSaved.args.length > 0 ? [...clonedSaved.args] : [...existing.args],
+        ...(clonedSaved.fallbackCommands === undefined && existing.fallbackCommands
+          ? { fallbackCommands: [...existing.fallbackCommands] }
+          : {}),
+      };
+      if (
+        saved.id === 'gemini-cli' &&
+        isLegacyStockGeminiCliOptions(clonedSaved.cliOptions) &&
+        existing.cliOptions
+      ) {
+        merged.cliOptions = cloneAgentConfig(existing).cliOptions;
+        if (clonedSaved.description === 'Google Gemini CLI non-interactive mode fallback.') {
+          merged.description = existing.description;
+        }
+      }
+      byId.set(saved.id, merged);
     } else {
-      byId.set(saved.id, clonePreset(saved));
+      byId.set(saved.id, cloneAgentConfig(saved));
     }
   }
   return [...byId.values()];
@@ -94,8 +102,8 @@ function mergeAgentsWithBuiltins(savedAgents: AgentConfig[]): AgentConfig[] {
 
 export function sortAgentsByCompanionPriority(agents: AgentConfig[]): AgentConfig[] {
   return [...agents].sort((a, b) => {
-    const rankA = AGENT_PRIORITY.get(a.id) ?? (a.builtin ? 9 : 5);
-    const rankB = AGENT_PRIORITY.get(b.id) ?? (b.builtin ? 9 : 5);
+    const rankA = AGENT_PRIORITY.get(a.id) ?? (a.builtin ? 30 : 20);
+    const rankB = AGENT_PRIORITY.get(b.id) ?? (b.builtin ? 30 : 20);
     if (rankA !== rankB) return rankA - rankB;
     return a.id.localeCompare(b.id);
   });
@@ -114,10 +122,12 @@ export function loadReadOnlyAgentConfigs(options?: {
   const dataDir =
     options?.agentCommanderDataDir ??
     resolveReadOnlyCommanderDataDir(options?.env, options?.homeDir);
-  const settingsFile = path.join(dataDir, 'settings.json');
+  const configFile = path.join(dataDir, 'config.json');
+  const legacySettingsFile = path.join(dataDir, 'settings.json');
+  const targetFile = existsSync(configFile) ? configFile : legacySettingsFile;
 
-  const fallbackAgents = sortAgentsByCompanionPriority(BUILTIN_AGENT_PRESETS.map(clonePreset));
-  if (!existsSync(settingsFile)) {
+  const fallbackAgents = sortAgentsByCompanionPriority(BUILTIN_AGENT_PRESETS.map(cloneAgentConfig));
+  if (!existsSync(targetFile)) {
     return {
       agents: fallbackAgents,
       defaultAgentId: 'dsh',
@@ -125,7 +135,7 @@ export function loadReadOnlyAgentConfigs(options?: {
   }
 
   try {
-    const raw = JSON.parse(readFileSync(settingsFile, 'utf8')) as {
+    const raw = JSON.parse(readFileSync(targetFile, 'utf8')) as {
       defaultAgentId?: unknown;
       agents?: unknown;
     };

@@ -80,6 +80,9 @@ export class AdapterRegistry {
           enabled: cfg.enabled,
           builtin: Boolean(cfg.builtin),
           command: cfg.command,
+          ...(cfg.fallbackCommands?.length
+            ? { fallbackCommands: [...cfg.fallbackCommands] }
+            : {}),
           args: [...cfg.args],
           installed: prev?.installed ?? false,
           resolvedExecutable: prev?.resolvedExecutable,
@@ -116,6 +119,9 @@ export class AdapterRegistry {
         enabled: cfg.enabled,
         builtin: Boolean(cfg.builtin),
         command: cfg.command,
+        ...(cfg.fallbackCommands?.length
+          ? { fallbackCommands: [...cfg.fallbackCommands] }
+          : {}),
         args: [...cfg.args],
         installed: probe.installed,
         resolvedExecutable: probe.resolvedExecutable,

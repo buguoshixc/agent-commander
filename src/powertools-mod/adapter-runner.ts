@@ -1,5 +1,5 @@
 import path from 'node:path';
-import type { AgentConfig, ModelOption, ReasoningOption } from '../shared/types.js';
+import type { AgentConfig, ModelOption, ReasoningOption, UsageInfo } from '../shared/types.js';
 import { AcpAdapter } from '../server/adapters/acp-adapter.js';
 import { CliAdapter } from '../server/adapters/cli-adapter.js';
 import type { AdapterProbeResult, ExternalAgentAdapter } from '../server/adapters/types.js';
@@ -48,7 +48,10 @@ export interface CompanionRunnerDeps {
   probeBudgetMs?: number;
   maxLiveProbes?: number;
   loadCatalog?: () => LoadedAgentCatalog;
-  detectCommandFn?: (command: string) => Promise<CommandDetectionResult>;
+  detectCommandFn?: (
+    command: string,
+    fallbackCommands?: string[],
+  ) => Promise<CommandDetectionResult>;
   createAdapter?: (config: AgentConfig, dataDir: string) => ExternalAgentAdapter;
   now?: () => number;
   emit?: (event: NdjsonEvent) => void;
@@ -82,6 +85,38 @@ function isAbortError(error: unknown, signal?: AbortSignal): boolean {
 
 function formatErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function toCompanionUsage(u: UsageInfo): {
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens: number;
+  totalTokens: number;
+  contextWindow?: number;
+} {
+  const used = Math.max(0, Math.floor(Number(u.used) || 0));
+  const size = Math.max(0, Math.floor(Number(u.size) || 0));
+  const hasSplit =
+    u.inputTokens !== undefined ||
+    u.outputTokens !== undefined ||
+    u.cachedInputTokens !== undefined;
+  const inputTokens = hasSplit
+    ? Math.max(0, Math.floor(Number(u.inputTokens) || 0))
+    : used;
+  const outputTokens = hasSplit
+    ? Math.max(0, Math.floor(Number(u.outputTokens) || 0))
+    : 0;
+  const cachedInputTokens = hasSplit
+    ? Math.max(0, Math.floor(Number(u.cachedInputTokens) || 0))
+    : 0;
+  const totalTokens = used > 0 ? used : inputTokens + outputTokens + cachedInputTokens;
+  return {
+    inputTokens,
+    outputTokens,
+    cachedInputTokens,
+    totalTokens,
+    ...(size >= 1024 ? { contextWindow: size } : {}),
+  };
 }
 
 async function probeSingleAgentBounded(
@@ -202,7 +237,7 @@ export async function runProbeAction(
   const detections = await Promise.all(
     enabledAgents.map(async (config) => ({
       config,
-      detection: await detectCommandFn(config.command).catch(
+      detection: await detectCommandFn(config.command, config.fallbackCommands).catch(
         (): CommandDetectionResult => ({ installed: false }),
       ),
     })),
@@ -213,7 +248,7 @@ export async function runProbeAction(
     return {
       available: false,
       error:
-        'No supported ACP/CLI agents found on PATH (dsh, qoder-desktop, qodercli, opencode, gemini).',
+        'No supported ACP/CLI agents found on PATH (dsh, qoder-desktop, qodercli, claude, codex, gemini, codebuddy, qwen, kimi, cursor-agent/agent, copilot, opencode).',
     };
   }
 
@@ -281,7 +316,7 @@ export async function runProbeAction(
 
   return {
     available: true,
-    version: sanitizeCompanionLabel(deps.version ?? '0.1.0', 48),
+    version: sanitizeCompanionLabel(deps.version ?? '0.2.0', 48),
     defaultModel: encodeAgentDefaultSlug(preferredAgent.id),
     models,
   };
@@ -312,7 +347,7 @@ export async function runWarmupAction(deps: CompanionRunnerDeps = {}): Promise<{
   const summary: Array<{ agentId: string; modelsCount: number; error?: string }> = [];
 
   for (const config of enabledAcp) {
-    const det = await detectCommandFn(config.command).catch(
+    const det = await detectCommandFn(config.command, config.fallbackCommands).catch(
       (): CommandDetectionResult => ({ installed: false }),
     );
     if (!det.installed) continue;
@@ -433,7 +468,10 @@ export async function runExecAction(
     publicSessionId = ephemeral ? '' : CompanionSessionStore.generateSessionId();
   }
 
-  const detection = await detectCommandFn(targetConfig.command).catch(
+  const detection = await detectCommandFn(
+    targetConfig.command,
+    targetConfig.fallbackCommands,
+  ).catch(
     (): CommandDetectionResult => ({ installed: false }),
   );
   if (!detection.installed) {
@@ -520,6 +558,7 @@ export async function runExecAction(
           typeof req.reasoningEffort === 'string' && req.reasoningEffort.trim()
             ? req.reasoningEffort.trim()
             : undefined,
+        permission,
       },
       {
         onSessionCreated: (sid) => {
@@ -569,18 +608,13 @@ export async function runExecAction(
           emit({ type: 'delta', text: chunk });
         },
         onUsage: (u) => {
-          const used = Math.max(0, Math.floor(Number(u.used) || 0));
-          const size = Math.max(0, Math.floor(Number(u.size) || 0));
-          lastUsage = {
-            inputTokens: used,
-            outputTokens: 0,
-            cachedInputTokens: 0,
-            totalTokens: used,
-          };
+          const formatted = toCompanionUsage(u);
+          const { contextWindow, ...counts } = formatted;
+          lastUsage = counts;
           emit({
             type: 'usage',
-            ...lastUsage,
-            ...(size >= 1024 ? { contextWindow: size } : {}),
+            ...counts,
+            ...(contextWindow ? { contextWindow } : {}),
           });
         },
         onPermissionRequest: async (permReq) => {
@@ -604,13 +638,8 @@ export async function runExecAction(
     updateActiveModelFromOptions(result.models, result.currentModel);
 
     if (result.usage) {
-      const used = Math.max(0, Math.floor(Number(result.usage.used) || 0));
-      lastUsage = {
-        inputTokens: used,
-        outputTokens: 0,
-        cachedInputTokens: 0,
-        totalTokens: used,
-      };
+      const { contextWindow: _cw, ...counts } = toCompanionUsage(result.usage);
+      lastUsage = counts;
     }
 
     const finalRawSessionId = result.sessionId || activeRawSessionId;

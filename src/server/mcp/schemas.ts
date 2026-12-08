@@ -79,6 +79,7 @@ export const AppSaveAgentInputSchema = z.object({
   description: z.string().optional(),
   protocol: z.enum(['acp', 'cli']),
   command: z.string().min(1),
+  fallbackCommands: z.array(z.string().min(1)).optional(),
   args: z.array(z.string()).default([]),
   env: z.record(z.string(), z.string()).optional(),
   enabled: z.boolean().default(true),
@@ -88,7 +89,16 @@ export const AppSaveAgentInputSchema = z.object({
       argsTemplate: z.array(z.string()),
       resumeArgsTemplate: z.array(z.string()).optional(),
       outputFormat: z.enum(['text', 'ndjson']),
+      ndjsonDialect: z.enum(['dsh', 'claude', 'codex', 'gemini', 'generic']).optional(),
       sessionIdField: z.string().optional(),
+      permissionArgs: z
+        .object({
+          'read-only': z.array(z.string()).optional(),
+          'workspace-write': z.array(z.string()).optional(),
+          'workspace-exec': z.array(z.string()).optional(),
+          'full-access': z.array(z.string()).optional(),
+        })
+        .optional(),
     })
     .optional(),
 });

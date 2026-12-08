@@ -181,12 +181,28 @@ export function formatAgentShortLabel(agent: Pick<AgentConfig, 'id' | 'name'>): 
       return 'Qoder CLI';
     case 'claude-acp':
       return 'Claude Code (ACP)';
+    case 'claude-cli':
+      return 'Claude Code CLI';
     case 'codex-acp':
       return 'Codex (ACP)';
-    case 'opencode-acp':
-      return 'OpenCode (ACP)';
+    case 'codex-cli':
+      return 'Codex CLI';
+    case 'gemini-acp':
+      return 'Gemini CLI (ACP)';
     case 'gemini-cli':
       return 'Gemini CLI';
+    case 'codebuddy-acp':
+      return 'CodeBuddy (ACP)';
+    case 'qwen-acp':
+      return 'Qwen Code (ACP)';
+    case 'kimi-acp':
+      return 'Kimi CLI (ACP)';
+    case 'cursor-acp':
+      return 'Cursor Agent (ACP)';
+    case 'copilot-acp':
+      return 'Copilot CLI (ACP)';
+    case 'opencode-acp':
+      return 'OpenCode (ACP)';
     default:
       return sanitizeCompanionLabel(agent.name, 32) || agent.id;
   }

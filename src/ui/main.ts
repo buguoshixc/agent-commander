@@ -20,7 +20,7 @@ const EmptyOrErrorSchema = z.object({ isError: z.boolean().optional() }).passthr
 
 // autoResize must stay off: Qoder only wants explicit size-changed notifications while inline.
 const app = new App(
-  { name: 'Agent Commander', version: '0.1.0' },
+  { name: 'Agent Commander', version: '0.2.0' },
   { availableDisplayModes: ['inline', 'fullscreen'] },
   { autoResize: false },
 );
@@ -362,9 +362,12 @@ function renderAgentForm(editing?: AgentConfig): string {
   if (!showAgentForm) return '';
   const isEdit = Boolean(editing);
   const protocol = editing?.protocol ?? 'acp';
+  const fallbackCommands = editing?.fallbackCommands?.join(', ') ?? '';
   const cliArgs = editing?.cliOptions?.argsTemplate?.join(' ') ?? '-p {{prompt}}';
+  const resumeArgs = editing?.cliOptions?.resumeArgsTemplate?.join(' ') ?? '';
   const promptVia = editing?.cliOptions?.promptVia ?? 'arg';
   const outputFormat = editing?.cliOptions?.outputFormat ?? 'text';
+  const ndjsonDialect = editing?.cliOptions?.ndjsonDialect ?? 'dsh';
 
   return `
     <div class="ac-card" style="border-color: var(--ac-accent);">
@@ -398,6 +401,10 @@ function renderAgentForm(editing?: AgentConfig): string {
           <label class="ac-label">固定启动参数 (空格分隔)</label>
           <input class="ac-input" name="args" value="${escapeHtml(editing?.args?.join(' ') ?? '')}" placeholder="例如 --profile acp" />
         </div>
+        <div class="ac-field">
+          <label class="ac-label">备选命令别名 (逗号或空格分隔，可选)</label>
+          <input class="ac-input" name="fallbackCommands" value="${escapeHtml(fallbackCommands)}" placeholder="例如 agent 或 qoderclicn" />
+        </div>
         <div id="cli-extra-fields" class="ac-grid" style="${protocol === 'cli' ? '' : 'display:none;'}">
           <div class="ac-field">
             <label class="ac-label">CLI Prompt 传入方式</label>
@@ -413,9 +420,23 @@ function renderAgentForm(editing?: AgentConfig): string {
               <option value="ndjson" ${outputFormat === 'ndjson' ? 'selected' : ''}>NDJSON 事件流</option>
             </select>
           </div>
+          <div class="ac-field">
+            <label class="ac-label">NDJSON 方言 (输出为 NDJSON 时生效)</label>
+            <select class="ac-select" name="ndjsonDialect">
+              <option value="dsh" ${ndjsonDialect === 'dsh' ? 'selected' : ''}>DSH 默认事件流</option>
+              <option value="claude" ${ndjsonDialect === 'claude' ? 'selected' : ''}>Claude stream-json</option>
+              <option value="codex" ${ndjsonDialect === 'codex' ? 'selected' : ''}>Codex exec --json</option>
+              <option value="gemini" ${ndjsonDialect === 'gemini' ? 'selected' : ''}>Gemini stream-json</option>
+              <option value="generic" ${ndjsonDialect === 'generic' ? 'selected' : ''}>通用兼容 (generic)</option>
+            </select>
+          </div>
           <div class="ac-field" style="grid-column: 1 / -1;">
-            <label class="ac-label">CLI 参数模板 (支持 {{prompt}} {{cwd}} {{model}} {{sessionId}})</label>
+            <label class="ac-label">CLI 参数模板 (支持 {{prompt}} {{cwd}} {{model}} {{reasoningEffort}} {{sessionId}} {{permissionArgs}})</label>
             <input class="ac-input" name="argsTemplate" value="${escapeHtml(cliArgs)}" />
+          </div>
+          <div class="ac-field" style="grid-column: 1 / -1;">
+            <label class="ac-label">会话恢复参数模板 (可选，留空表示不启用恢复)</label>
+            <input class="ac-input" name="resumeArgsTemplate" value="${escapeHtml(resumeArgs)}" placeholder="例如 -p --resume {{sessionId}} --output-format stream-json" />
           </div>
         </div>
         <div class="ac-control-group">
@@ -531,7 +552,7 @@ function renderAgentsTab(state: DashboardState): string {
               </div>
             </div>
             <div class="ac-muted ac-mono">
-              cmd: ${escapeHtml(a.command)} ${escapeHtml(a.args.join(' '))}${a.resolvedExecutable ? ` -> ${escapeHtml(a.resolvedExecutable)}` : ''}
+              cmd: ${escapeHtml(a.command)} ${escapeHtml(a.args.join(' '))}${a.fallbackCommands?.length ? ` (aliases: ${escapeHtml(a.fallbackCommands.join(', '))})` : ''}${a.resolvedExecutable ? ` -> ${escapeHtml(a.resolvedExecutable)}` : ''}
             </div>
             ${a.description ? `<div class="ac-muted">${escapeHtml(a.description)}</div>` : ''}
             ${a.id === 'dsh' ? `<div class="ac-muted">ⓘ 自动同步 DSH Web/Desktop 的第三方 API 配置；在 DSH 新增接口后点击「刷新探测」即可加载。</div>` : ''}
@@ -895,6 +916,8 @@ document.addEventListener('submit', (event) => {
   const command = String(fd.get('command') ?? '').trim();
   const argsStr = String(fd.get('args') ?? '').trim();
   const args = argsStr ? argsStr.split(/\s+/) : [];
+  const fallbackRaw = String(fd.get('fallbackCommands') ?? '').trim();
+  const fallbackCommands = fallbackRaw ? fallbackRaw.split(/[\s,]+/).filter(Boolean) : [];
   const existing = currentState?.settings.agents.find((a) => a.id === id);
 
   const payload: Record<string, unknown> = {
@@ -902,6 +925,7 @@ document.addEventListener('submit', (event) => {
     name,
     protocol,
     command,
+    ...(fallbackCommands.length > 0 ? { fallbackCommands } : {}),
     args,
     enabled: existing?.enabled ?? true,
     ...(existing?.description ? { description: existing.description } : {}),
@@ -911,16 +935,21 @@ document.addEventListener('submit', (event) => {
   if (protocol === 'cli') {
     const promptVia = String(fd.get('promptVia') ?? 'arg') as 'arg' | 'stdin';
     const outputFormat = String(fd.get('outputFormat') ?? 'text') as 'text' | 'ndjson';
+    const ndjsonDialect = String(fd.get('ndjsonDialect') ?? 'dsh').trim();
     const tplRaw = String(fd.get('argsTemplate') ?? '').trim();
+    const resumeRaw = String(fd.get('resumeArgsTemplate') ?? '').trim();
+    const resumeArgsTemplate = resumeRaw ? resumeRaw.split(/\s+/).filter(Boolean) : undefined;
     payload.cliOptions = {
       promptVia,
       outputFormat,
+      ...(outputFormat === 'ndjson' && ndjsonDialect ? { ndjsonDialect } : {}),
       argsTemplate: tplRaw ? tplRaw.split(/\s+/) : [],
-      ...(existing?.cliOptions?.resumeArgsTemplate
-        ? { resumeArgsTemplate: existing.cliOptions.resumeArgsTemplate }
-        : {}),
+      ...(resumeArgsTemplate?.length ? { resumeArgsTemplate } : {}),
       ...(existing?.cliOptions?.sessionIdField
         ? { sessionIdField: existing.cliOptions.sessionIdField }
+        : {}),
+      ...(existing?.cliOptions?.permissionArgs
+        ? { permissionArgs: existing.cliOptions.permissionArgs }
         : {}),
     };
   }

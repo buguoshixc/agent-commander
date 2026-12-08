@@ -2,20 +2,30 @@
 
 English | [简体中文](./README.zh-CN.md)
 
-An MCP server/app shipped as an **Antigravity plugin** and a **Qoder / Qoder CN plugin**. It orchestrates external coding agents (DeepSeek Harness / DSH, Qoder Desktop, Qoder CLI, Claude Code, Codex, OpenCode, Gemini CLI) from the host agent as commander, with tiered permissions, Git worktree isolation, and a unified control panel.
+An MCP server/app shipped as an **Antigravity plugin** and a **Qoder / Qoder CN plugin**. It orchestrates external coding agents (DeepSeek Harness / DSH, Qoder Desktop, Qoder CLI, Claude Code, Codex, Gemini CLI, CodeBuddy, Qwen Code, Kimi CLI, Cursor Agent, GitHub Copilot CLI, OpenCode) from the host agent as commander, with tiered permissions, Git worktree isolation, and a unified control panel.
 
 ## Key Features
 
-- **ACP & CLI Adapters**: Persistent Agent Client Protocol (ACP) JSON-RPC stdio sessions plus configurable one-shot CLI fallback.
+- **ACP & CLI Adapters**: Persistent Agent Client Protocol (ACP) JSON-RPC stdio sessions (with `session/resume` and `session/load` fallback) plus multi-dialect NDJSON (`dsh`, `claude`, `codex`, `gemini`, `generic`) headless CLI execution with tier-mapped CLI permission flags and `fallbackCommands` alias resolution.
 - **Built-in Agent Presets**:
-  - `dsh` — DeepSeek Harness over persistent ACP (`dsh --profile acp`, default)
-  - `dsh-headless` — DeepSeek Harness one-shot CLI fallback (`--profile headless --json`)
-  - `qoder-desktop` — Qoder Desktop / Qoder CN Desktop bundled ACP runtime (`--acp`)
-  - `qoder-cli` — Qoder CLI / Qoder CN CLI (`qodercli --acp`, `qoderclicn --acp`)
-  - `claude-acp` — Claude Code ACP (`claude-code-acp`)
-  - `codex-acp` — OpenAI Codex ACP (`codex-acp`)
-  - `opencode-acp` — OpenCode ACP (`opencode acp`)
-  - `gemini-cli` — Gemini CLI non-interactive fallback (`gemini -p`)
+  - **Locally verified on real runtimes**:
+    - `dsh` — DeepSeek Harness over persistent ACP (`dsh --profile acp`, default)
+    - `dsh-headless` — DeepSeek Harness one-shot CLI fallback (`--profile headless --json`, disabled by default)
+    - `qoder-desktop` — Qoder Desktop / Qoder CN Desktop bundled ACP runtime (`--acp`)
+    - `qoder-cli` — Qoder CLI / Qoder CN CLI (`qodercli --acp`, fallback `qoderclicn --acp`)
+  - **Preset per official specifications (verified with mock subprocess & protocol unit tests; community hardware feedback welcome)**:
+    - `claude-acp` — Claude Code ACP (`claude-code-acp`)
+    - `claude-cli` — Claude Code native headless CLI (`claude -p --output-format stream-json --verbose`, `--resume`, `--permission-mode`)
+    - `codex-acp` — OpenAI Codex ACP (`codex-acp`)
+    - `codex-cli` — OpenAI Codex native headless CLI (`codex --ask-for-approval never --sandbox ... exec --json`, `exec resume`)
+    - `gemini-acp` — Google Gemini CLI native ACP (`gemini --acp`; legacy `--experimental-acp`)
+    - `gemini-cli` — Google Gemini CLI headless `stream-json` (`gemini -p --output-format stream-json`, `--resume`, `--approval-mode`)
+    - `codebuddy-acp` — Tencent CodeBuddy Code native ACP (`codebuddy --acp`)
+    - `qwen-acp` — Alibaba Qwen Code native ACP (`qwen --acp`; legacy `--experimental-acp`)
+    - `kimi-acp` — Moonshot AI Kimi Code CLI native ACP (`kimi acp`)
+    - `cursor-acp` — Cursor Agent CLI native ACP (`cursor-agent acp`, fallback `agent acp`)
+    - `copilot-acp` — GitHub Copilot CLI native ACP (`copilot --acp --stdio`)
+    - `opencode-acp` — OpenCode ACP (`opencode acp`)
   - Plus custom ACP/CLI agent registration via the control panel UI.
 - **Tiered Permission & Approval Policy**: Supports `read-only`, `workspace-write`, and `full-access` modes. Out-of-bounds writes or high-risk shell commands pause with `waiting_approval` for explicit `allow` or `deny` confirmation.
 - **Git Worktree Isolation & Diff Workflow**: Automatically creates per-task Git worktrees for write-capable tasks, supports parallel fan-out (`waitMs: 0`), unified diff inspection (`inspect_task_diff`), same-session rework (`sessionId`), 3-way patch or merge-commit integration (`merge_task`), and clean rollback (`discard_task`).
@@ -28,7 +38,7 @@ An MCP server/app shipped as an **Antigravity plugin** and a **Qoder / Qoder CN 
 - **Node.js 22+** and **npm**
 - **Git** (required for automatic worktree isolation, diff inspection, and merge workflows)
 - **Antigravity** and/or **Qoder / Qoder CN** (as the host IDE/runtime)
-- At least one external coding agent available on `PATH` (for example DeepSeek Harness `dsh`, `qodercli`, `claude-code-acp`, `codex-acp`, `opencode`, or `gemini`)
+- At least one external coding agent available on `PATH` (for example `dsh`, `qodercli`, `claude`, `codex`, `gemini`, `codebuddy`, `qwen`, `kimi`, `cursor-agent` / `agent`, `copilot`, or `opencode`)
 
 ### Option 1: Install via Antigravity Agent (Recommended)
 
@@ -97,21 +107,21 @@ Subsequently run `/plugins reload` in the Qoder CLI (or start a new session / re
 
 ### Install as an Agy Powertools Companion Mod
 
-If you use [Agy Powertools](https://github.com/WhiteBr1ck/agy-powertools) (`v2.20.0-beta+`), you can install the standalone companion adapter (`agy-powertools-mods-agent-commander`) side-by-side in `~/.gemini/config/plugins/` to route `mod:agent-commander::*` calls (DSH, Qoder Desktop/CLI, OpenCode, Gemini CLI) directly through Powertools' native Subagents UI and official MCP.
+If you use [Agy Powertools](https://github.com/WhiteBr1ck/agy-powertools) (`v2.20.0-beta+`), you can install the standalone companion adapter (`agy-powertools-mods-agent-commander`) side-by-side in `~/.gemini/config/plugins/` to route `mod:agent-commander::*` calls across all locally detected and enabled ACP/CLI presets (DSH, Qoder Desktop/CLI, Claude Code, Codex, Gemini CLI, CodeBuddy, Qwen Code, Kimi CLI, Cursor Agent, GitHub Copilot CLI, OpenCode) directly through Powertools' native Subagents UI and official MCP.
 
 #### Option 1: Prebuilt Release ZIP (Recommended, zero `npm install`)
 
-1. Download `agy-powertools-mods-agent-commander-<version>.zip` and `agy-powertools-mods-agent-commander-<version>.zip.sha256` (e.g., `0.1.0`) from [GitHub Releases](https://github.com/buguoshixc/agent-commander/releases/latest).
+1. Download `agy-powertools-mods-agent-commander-<version>.zip` and `agy-powertools-mods-agent-commander-<version>.zip.sha256` (e.g., `0.2.0`) from [GitHub Releases](https://github.com/buguoshixc/agent-commander/releases/latest).
 2. Verify the SHA-256 checksum:
    ```powershell
    # Windows PowerShell
-   Get-FileHash -Algorithm SHA256 .\agy-powertools-mods-agent-commander-0.1.0.zip
-   Get-Content .\agy-powertools-mods-agent-commander-0.1.0.zip.sha256
+   Get-FileHash -Algorithm SHA256 .\agy-powertools-mods-agent-commander-0.2.0.zip
+   Get-Content .\agy-powertools-mods-agent-commander-0.2.0.zip.sha256
    ```
    ```bash
    # Linux / macOS
-   sha256sum -c agy-powertools-mods-agent-commander-0.1.0.zip.sha256
-   # macOS fallback: shasum -a 256 -c agy-powertools-mods-agent-commander-0.1.0.zip.sha256
+   sha256sum -c agy-powertools-mods-agent-commander-0.2.0.zip.sha256
+   # macOS fallback: shasum -a 256 -c agy-powertools-mods-agent-commander-0.2.0.zip.sha256
    ```
 3. The archive has a **flat root** (it directly contains `plugin.json`, `subagent-adapter.json`, `LICENSE`, and `dist/adapter.mjs`), so extract its contents directly **into** `~/.gemini/config/plugins/agy-powertools-mods-agent-commander/` (not loosely into `~/.gemini/config/plugins/`).
 4. Optional: pre-warm the ACP model probe cache:
@@ -138,7 +148,7 @@ npm run smoke:powertools     # Optional: verify Companion Protocol v1 behavior
 ```
 
 - **Coexistence**: Runs independently from both `agy-powertools` and full `agent-commander`. Contains no `rules/AGENTS.md` and never touches Powertools files or OS keyrings.
-- **Paths & Uninstall**: Reads `~/.gemini/config/plugin-data/agent-commander/settings.json` (read-only, optional) and stores its own cache/session mapping in `~/.gemini/antigravity/plugin_data/agy-powertools-mods-agent-commander/`. Run `npm run uninstall:powertools` or delete those folders to uninstall cleanly. See [`powertools-mod/README.md`](./powertools-mod/README.md).
+- **Paths & Uninstall**: Reads `~/.gemini/config/plugin-data/agent-commander/config.json` (with legacy `settings.json` fallback, read-only, optional) and stores its own cache/session mapping in `~/.gemini/antigravity/plugin_data/agy-powertools-mods-agent-commander/`. Run `npm run uninstall:powertools` or delete those folders to uninstall cleanly. See [`powertools-mod/README.md`](./powertools-mod/README.md).
 
 ### Optional End-to-End Verification
 

@@ -300,7 +300,11 @@ export class AcpClientManager {
           launchArgs = [...launchArgs, '--patch', overlay.overlayPath];
         }
       }
-      const spec = await resolveSpawnSpec(this.config.command, launchArgs);
+      const spec = await resolveSpawnSpec(
+        this.config.command,
+        launchArgs,
+        this.config.fallbackCommands,
+      );
       const child = spawn(spec.executable, spec.args, {
         stdio: ['pipe', 'pipe', 'pipe'],
         shell: false,
@@ -360,7 +364,7 @@ export class AcpClientManager {
         {
           protocolVersion: PROTOCOL_VERSION,
           clientCapabilities: {},
-          clientInfo: { name: 'agent-commander', version: '0.1.0' },
+          clientInfo: { name: 'agent-commander', version: '0.2.0' },
         },
         signal ? { cancellationSignal: signal } : undefined,
       );

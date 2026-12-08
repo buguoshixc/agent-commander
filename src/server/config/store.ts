@@ -4,15 +4,30 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
-import type { AgentConfig, CommanderSettings, PermissionTier } from '../../shared/types.js';
+import type {
+  AgentConfig,
+  CliAdapterOptions,
+  CliPermissionTier,
+  CommanderSettings,
+  PermissionTier,
+} from '../../shared/types.js';
 import { BUILTIN_AGENT_PRESETS } from './presets.js';
+
+const CliPermissionArgsSchema = z.object({
+  'read-only': z.array(z.string()).optional(),
+  'workspace-write': z.array(z.string()).optional(),
+  'workspace-exec': z.array(z.string()).optional(),
+  'full-access': z.array(z.string()).optional(),
+});
 
 const CliAdapterOptionsSchema = z.object({
   promptVia: z.enum(['arg', 'stdin']),
   argsTemplate: z.array(z.string()),
   resumeArgsTemplate: z.array(z.string()).optional(),
   outputFormat: z.enum(['text', 'ndjson']),
+  ndjsonDialect: z.enum(['dsh', 'claude', 'codex', 'gemini', 'generic']).optional(),
   sessionIdField: z.string().optional(),
+  permissionArgs: CliPermissionArgsSchema.optional(),
 });
 
 export const AgentConfigSchema = z.object({
@@ -21,6 +36,7 @@ export const AgentConfigSchema = z.object({
   description: z.string().optional(),
   protocol: z.enum(['acp', 'cli']),
   command: z.string().min(1),
+  fallbackCommands: z.array(z.string().min(1)).optional(),
   args: z.array(z.string()).default([]),
   env: z.record(z.string(), z.string()).optional(),
   enabled: z.boolean().default(true),
@@ -114,6 +130,58 @@ export function resolveDefaultDataDir(options: ResolveDefaultDataDirOptions = {}
   return path.join(homeDir, '.gemini', 'config', 'plugin-data', 'agent-commander');
 }
 
+function clonePermissionArgs(
+  permissionArgs?: Partial<Record<CliPermissionTier, string[]>>,
+): Partial<Record<CliPermissionTier, string[]>> | undefined {
+  if (!permissionArgs) return undefined;
+  const cloned: Partial<Record<CliPermissionTier, string[]>> = {};
+  for (const tier of ['read-only', 'workspace-write', 'workspace-exec', 'full-access'] as const) {
+    const args = permissionArgs[tier];
+    if (args) {
+      cloned[tier] = [...args];
+    }
+  }
+  return cloned;
+}
+
+export function cloneAgentConfig(agent: AgentConfig): AgentConfig {
+  return {
+    ...agent,
+    ...(agent.fallbackCommands ? { fallbackCommands: [...agent.fallbackCommands] } : {}),
+    args: [...agent.args],
+    ...(agent.env ? { env: { ...agent.env } } : {}),
+    ...(agent.cliOptions
+      ? {
+          cliOptions: {
+            ...agent.cliOptions,
+            argsTemplate: [...agent.cliOptions.argsTemplate],
+            ...(agent.cliOptions.resumeArgsTemplate
+              ? { resumeArgsTemplate: [...agent.cliOptions.resumeArgsTemplate] }
+              : {}),
+            ...(agent.cliOptions.permissionArgs
+              ? { permissionArgs: clonePermissionArgs(agent.cliOptions.permissionArgs) }
+              : {}),
+          },
+        }
+      : {}),
+  };
+}
+
+export function isLegacyStockGeminiCliOptions(options?: CliAdapterOptions): boolean {
+  if (!options) return false;
+  return (
+    options.promptVia === 'arg' &&
+    options.outputFormat === 'text' &&
+    options.argsTemplate.length === 2 &&
+    options.argsTemplate[0] === '-p' &&
+    options.argsTemplate[1] === '{{prompt}}' &&
+    !options.resumeArgsTemplate &&
+    !options.ndjsonDialect &&
+    !options.sessionIdField &&
+    !options.permissionArgs
+  );
+}
+
 export function createDefaultSettings(): CommanderSettings {
   return {
     commanderEnabled: true,
@@ -121,55 +189,41 @@ export function createDefaultSettings(): CommanderSettings {
     defaultAgentId: 'dsh',
     autoWorktree: true,
     defaultWaitMs: 120000,
-    agents: BUILTIN_AGENT_PRESETS.map((preset) => ({
-      ...preset,
-      args: [...preset.args],
-      ...(preset.env ? { env: { ...preset.env } } : {}),
-      ...(preset.cliOptions
-        ? {
-            cliOptions: {
-              ...preset.cliOptions,
-              argsTemplate: [...preset.cliOptions.argsTemplate],
-              ...(preset.cliOptions.resumeArgsTemplate
-                ? { resumeArgsTemplate: [...preset.cliOptions.resumeArgsTemplate] }
-                : {}),
-            },
-          }
-        : {}),
-    })),
+    agents: BUILTIN_AGENT_PRESETS.map((preset) => cloneAgentConfig(preset)),
   };
 }
 
 function mergeAgentsWithBuiltins(savedAgents: AgentConfig[]): AgentConfig[] {
   const byId = new Map<string, AgentConfig>();
   for (const preset of BUILTIN_AGENT_PRESETS) {
-    byId.set(preset.id, {
-      ...preset,
-      args: [...preset.args],
-      ...(preset.cliOptions
-        ? {
-            cliOptions: {
-              ...preset.cliOptions,
-              argsTemplate: [...preset.cliOptions.argsTemplate],
-              ...(preset.cliOptions.resumeArgsTemplate
-                ? { resumeArgsTemplate: [...preset.cliOptions.resumeArgsTemplate] }
-                : {}),
-            },
-          }
-        : {}),
-    });
+    byId.set(preset.id, cloneAgentConfig(preset));
   }
 
   for (const agent of savedAgents) {
     const builtin = byId.get(agent.id);
     if (builtin) {
-      byId.set(agent.id, {
+      const clonedSaved = cloneAgentConfig(agent);
+      const merged: AgentConfig = {
         ...builtin,
-        ...agent,
+        ...clonedSaved,
         builtin: true,
-      });
+        ...(clonedSaved.fallbackCommands === undefined && builtin.fallbackCommands
+          ? { fallbackCommands: [...builtin.fallbackCommands] }
+          : {}),
+      };
+      if (
+        agent.id === 'gemini-cli' &&
+        isLegacyStockGeminiCliOptions(clonedSaved.cliOptions) &&
+        builtin.cliOptions
+      ) {
+        merged.cliOptions = cloneAgentConfig(builtin).cliOptions;
+        if (clonedSaved.description === 'Google Gemini CLI non-interactive mode fallback.') {
+          merged.description = builtin.description;
+        }
+      }
+      byId.set(agent.id, merged);
     } else {
-      byId.set(agent.id, { ...agent, builtin: false });
+      byId.set(agent.id, { ...cloneAgentConfig(agent), builtin: false });
     }
   }
 

@@ -9,6 +9,7 @@ import {
 } from '@agentclientprotocol/sdk';
 import { describe, expect, it } from 'vitest';
 import { AcpAdapter } from '../src/server/adapters/acp-adapter.js';
+import { BUILTIN_AGENT_PRESETS } from '../src/server/config/presets.js';
 import type { AgentConfig } from '../src/shared/types.js';
 
 function createMockDshLikeAgent() {
@@ -430,5 +431,118 @@ describe('AcpAdapter', () => {
     expect(probe.error).toContain('QODER_PERSONAL_ACCESS_TOKEN');
 
     await adapter.dispose();
+  });
+
+  it('registers all newly added ACP and CLI built-in presets with verified specs', () => {
+    const byId = new Map(BUILTIN_AGENT_PRESETS.map((p) => [p.id, p]));
+
+    expect(byId.get('gemini-acp')).toMatchObject({ protocol: 'acp', command: 'gemini', args: ['--acp'], enabled: true });
+    expect(byId.get('codebuddy-acp')).toMatchObject({ protocol: 'acp', command: 'codebuddy', args: ['--acp'], enabled: true });
+    expect(byId.get('qwen-acp')).toMatchObject({ protocol: 'acp', command: 'qwen', args: ['--acp'], enabled: true });
+    expect(byId.get('kimi-acp')).toMatchObject({ protocol: 'acp', command: 'kimi', args: ['acp'], enabled: true });
+    expect(byId.get('cursor-acp')).toMatchObject({
+      protocol: 'acp',
+      command: 'cursor-agent',
+      fallbackCommands: ['agent'],
+      args: ['acp'],
+      enabled: true,
+    });
+    expect(byId.get('copilot-acp')).toMatchObject({
+      protocol: 'acp',
+      command: 'copilot',
+      args: ['--acp', '--stdio'],
+      enabled: true,
+    });
+    expect(byId.get('claude-cli')).toMatchObject({ protocol: 'cli', command: 'claude', enabled: true });
+    expect(byId.get('codex-cli')).toMatchObject({ protocol: 'cli', command: 'codex', enabled: true });
+    expect(byId.get('gemini-cli')).toMatchObject({ protocol: 'cli', command: 'gemini', enabled: true });
+  });
+
+  it('falls back to session/load when ACP agent advertises loadSession without sessionCapabilities.resume', async () => {
+    let loadedSessions: string[] = [];
+    let clientCtx:
+      | Parameters<Parameters<ReturnType<typeof createAcpAgentApp>['onConnect']>[0]>[0]['client']
+      | undefined;
+
+    const app = createAcpAgentApp({ name: 'mock-load-only-acp' })
+      .onConnect((conn) => {
+        clientCtx = conn.client;
+      })
+      .onRequest(methods.agent.initialize, async () => ({
+        protocolVersion: PROTOCOL_VERSION,
+        agentInfo: { name: 'mock-copilot-like', version: '1.0.0' },
+        agentCapabilities: {
+          loadSession: true,
+        },
+        authMethods: [],
+      }))
+      .onRequest(methods.agent.session.new, async () => ({
+        sessionId: 'ses_load_1',
+      }))
+      .onRequest(methods.agent.session.load, async ({ params }) => {
+        loadedSessions.push(params.sessionId);
+        // Simulate standard ACP session/load history replay notification
+        await clientCtx?.notify(methods.client.session.update, {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'HISTORICAL_MESSAGE_SHOULD_NOT_LEAK' },
+          },
+        });
+        return {};
+      })
+      .onRequest(methods.agent.session.prompt, async ({ params }) => {
+        await clientCtx?.notify(methods.client.session.update, {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'Fresh reply on loaded session' },
+          },
+        });
+        return { stopReason: 'end_turn' };
+      });
+
+    const adapter1 = new AcpAdapter(
+      { id: 'copilot-acp', name: 'Copilot', protocol: 'acp', command: 'copilot', args: ['--acp', '--stdio'], enabled: true },
+      async () => ({ agentApp: app }),
+    );
+    const turn1 = await adapter1.runTurn(
+      { cwd: path.resolve('.'), prompt: 'turn 1' },
+      { onPermissionRequest: async () => 'allow' },
+    );
+    expect(turn1.sessionId).toBe('ses_load_1');
+    await adapter1.dispose();
+
+    const adapter2 = new AcpAdapter(
+      { id: 'copilot-acp', name: 'Copilot', protocol: 'acp', command: 'copilot', args: ['--acp', '--stdio'], enabled: true },
+      async () => ({ agentApp: app }),
+    );
+    const turn2 = await adapter2.runTurn(
+      { cwd: path.resolve('.'), prompt: 'turn 2', sessionId: 'ses_load_1' },
+      { onPermissionRequest: async () => 'allow' },
+    );
+    expect(loadedSessions).toEqual(['ses_load_1']);
+    expect(turn2.outputText).toBe('Fresh reply on loaded session');
+    await adapter2.dispose();
+
+    // Agent with neither resume nor loadSession must still reject with session/resume unsupported
+    const noResumeApp = createAcpAgentApp({ name: 'mock-no-resume' })
+      .onRequest(methods.agent.initialize, async () => ({
+        protocolVersion: PROTOCOL_VERSION,
+        agentInfo: { name: 'no-resume', version: '1.0.0' },
+        agentCapabilities: {},
+        authMethods: [],
+      }));
+    const noResumeAdapter = new AcpAdapter(
+      { id: 'no-resume', name: 'NoResume', protocol: 'acp', command: 'none', args: [], enabled: true },
+      async () => ({ agentApp: noResumeApp }),
+    );
+    await expect(
+      noResumeAdapter.runTurn(
+        { cwd: path.resolve('.'), prompt: 'resume', sessionId: 'ses_x' },
+        { onPermissionRequest: async () => 'allow' },
+      ),
+    ).rejects.toThrow('does not support session/resume');
+    await noResumeAdapter.dispose();
   });
 });

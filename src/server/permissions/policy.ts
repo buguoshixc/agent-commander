@@ -1,8 +1,8 @@
 import os from 'node:os';
 import path from 'node:path';
-import type { PermissionTier } from '../../shared/types.js';
+import type { CliPermissionTier, PermissionTier } from '../../shared/types.js';
 
-export type CompanionPermissionTier = 'read-only' | 'workspace-write' | 'workspace-exec' | 'full-access';
+export type CompanionPermissionTier = CliPermissionTier;
 
 export interface PermissionEvaluationInput {
   tier: PermissionTier;

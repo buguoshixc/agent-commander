@@ -1,5 +1,6 @@
 import type {
   AgentConfig,
+  CliPermissionTier,
   ModelOption,
   ReasoningOption,
   ToolActivity,
@@ -46,6 +47,7 @@ export interface AdapterTurnRequest {
   sessionId?: string;
   model?: string;
   reasoningEffort?: string;
+  permission?: CliPermissionTier;
 }
 
 export interface AdapterTurnResult {
