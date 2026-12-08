@@ -1,0 +1,283 @@
+import { randomBytes } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import type { AgentConfig, ModelOption, ReasoningOption } from '../shared/types.js';
+import { BUILTIN_AGENT_PRESETS } from '../server/config/presets.js';
+import { AgentConfigSchema } from '../server/config/store.js';
+
+export const COMPANION_MOD_ID = 'agy-powertools-mods-agent-commander';
+export const COMPANION_ADAPTER_ID = 'agent-commander';
+export const PROBE_CACHE_TTL_MS = 10 * 60_000;
+export const MAX_SAVED_SESSIONS = 128;
+
+const AGENT_PRIORITY = new Map<string, number>([
+  ['dsh', 0],
+  ['qoder-desktop', 1],
+  ['qoder-cli', 2],
+  ['opencode-acp', 3],
+  ['gemini-cli', 4],
+  ['claude-acp', 6],
+  ['codex-acp', 7],
+  ['dsh-headless', 8],
+]);
+
+function readCleanDirEnv(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.includes('${')) return undefined;
+  return trimmed;
+}
+
+export function resolveCompanionModDataDir(
+  env: NodeJS.ProcessEnv = process.env,
+  homeDir: string = os.homedir(),
+): string {
+  const override = readCleanDirEnv(env.AGY_MOD_AGENT_COMMANDER_DATA_DIR);
+  if (override) {
+    return path.resolve(override);
+  }
+  return path.join(homeDir, '.gemini', 'antigravity', 'plugin_data', COMPANION_MOD_ID);
+}
+
+export function resolveReadOnlyCommanderDataDir(
+  env: NodeJS.ProcessEnv = process.env,
+  homeDir: string = os.homedir(),
+): string {
+  const explicit = readCleanDirEnv(env.AGENT_COMMANDER_DATA_DIR);
+  if (explicit) {
+    return path.resolve(explicit);
+  }
+  return path.join(homeDir, '.gemini', 'config', 'plugin-data', 'agent-commander');
+}
+
+function clonePreset(preset: AgentConfig): AgentConfig {
+  return {
+    ...preset,
+    args: [...preset.args],
+    ...(preset.env ? { env: { ...preset.env } } : {}),
+    ...(preset.cliOptions
+      ? {
+          cliOptions: {
+            ...preset.cliOptions,
+            argsTemplate: [...preset.cliOptions.argsTemplate],
+            ...(preset.cliOptions.resumeArgsTemplate
+              ? { resumeArgsTemplate: [...preset.cliOptions.resumeArgsTemplate] }
+              : {}),
+          },
+        }
+      : {}),
+  };
+}
+
+function mergeAgentsWithBuiltins(savedAgents: AgentConfig[]): AgentConfig[] {
+  const byId = new Map<string, AgentConfig>();
+  for (const preset of BUILTIN_AGENT_PRESETS) {
+    byId.set(preset.id, clonePreset(preset));
+  }
+  for (const saved of savedAgents) {
+    const existing = byId.get(saved.id);
+    if (existing?.builtin) {
+      byId.set(saved.id, {
+        ...existing,
+        ...saved,
+        builtin: true,
+        args: saved.args.length > 0 ? [...saved.args] : [...existing.args],
+      });
+    } else {
+      byId.set(saved.id, clonePreset(saved));
+    }
+  }
+  return [...byId.values()];
+}
+
+export function sortAgentsByCompanionPriority(agents: AgentConfig[]): AgentConfig[] {
+  return [...agents].sort((a, b) => {
+    const rankA = AGENT_PRIORITY.get(a.id) ?? (a.builtin ? 9 : 5);
+    const rankB = AGENT_PRIORITY.get(b.id) ?? (b.builtin ? 9 : 5);
+    if (rankA !== rankB) return rankA - rankB;
+    return a.id.localeCompare(b.id);
+  });
+}
+
+export interface LoadedAgentCatalog {
+  agents: AgentConfig[];
+  defaultAgentId: string;
+}
+
+export function loadReadOnlyAgentConfigs(options?: {
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+  agentCommanderDataDir?: string;
+}): LoadedAgentCatalog {
+  const dataDir =
+    options?.agentCommanderDataDir ??
+    resolveReadOnlyCommanderDataDir(options?.env, options?.homeDir);
+  const settingsFile = path.join(dataDir, 'settings.json');
+
+  const fallbackAgents = sortAgentsByCompanionPriority(BUILTIN_AGENT_PRESETS.map(clonePreset));
+  if (!existsSync(settingsFile)) {
+    return {
+      agents: fallbackAgents,
+      defaultAgentId: 'dsh',
+    };
+  }
+
+  try {
+    const raw = JSON.parse(readFileSync(settingsFile, 'utf8')) as {
+      defaultAgentId?: unknown;
+      agents?: unknown;
+    };
+    const parsedAgents: AgentConfig[] = [];
+    if (Array.isArray(raw?.agents)) {
+      for (const item of raw.agents) {
+        const res = AgentConfigSchema.safeParse(item);
+        if (res.success) {
+          parsedAgents.push(res.data);
+        }
+      }
+    }
+    const merged = sortAgentsByCompanionPriority(mergeAgentsWithBuiltins(parsedAgents));
+    const defaultAgentId =
+      typeof raw?.defaultAgentId === 'string' && merged.some((a) => a.id === raw.defaultAgentId)
+        ? raw.defaultAgentId
+        : 'dsh';
+    return { agents: merged, defaultAgentId };
+  } catch {
+    return {
+      agents: fallbackAgents,
+      defaultAgentId: 'dsh',
+    };
+  }
+}
+
+async function atomicWriteJson(filePath: string, data: unknown): Promise<void> {
+  await mkdir(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
+  await writeFile(tmpPath, JSON.stringify(data, null, 2), 'utf8');
+  await rename(tmpPath, filePath);
+}
+
+export interface CachedProbeEntry {
+  agentId: string;
+  installed: boolean;
+  resolvedExecutable?: string;
+  models: ModelOption[];
+  currentModel?: string;
+  reasoningOptions: ReasoningOption[];
+  currentReasoningEffort?: string;
+  error?: string;
+  probedAt: number;
+}
+
+export class ProbeCacheStore {
+  readonly filePath: string;
+  private readonly ttlMs: number;
+
+  constructor(dataDir: string, ttlMs = PROBE_CACHE_TTL_MS) {
+    this.filePath = path.join(dataDir, 'probe-cache.json');
+    this.ttlMs = ttlMs;
+  }
+
+  private async readMap(): Promise<Record<string, CachedProbeEntry>> {
+    try {
+      const raw = await readFile(this.filePath, 'utf8');
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, CachedProbeEntry>;
+      }
+    } catch {
+      // Ignore missing or corrupt cache
+    }
+    return {};
+  }
+
+  async getFresh(agentId: string, now = Date.now()): Promise<CachedProbeEntry | undefined> {
+    const map = await this.readMap();
+    const entry = map[agentId];
+    if (!entry || typeof entry.probedAt !== 'number') return undefined;
+    if (now - entry.probedAt > this.ttlMs) return undefined;
+    return entry;
+  }
+
+  async getAllFresh(now = Date.now()): Promise<Map<string, CachedProbeEntry>> {
+    const map = await this.readMap();
+    const result = new Map<string, CachedProbeEntry>();
+    for (const [id, entry] of Object.entries(map)) {
+      if (entry && typeof entry.probedAt === 'number' && now - entry.probedAt <= this.ttlMs) {
+        result.set(id, entry);
+      }
+    }
+    return result;
+  }
+
+  async setMany(entries: CachedProbeEntry[]): Promise<void> {
+    if (entries.length === 0) return;
+    const map = await this.readMap();
+    for (const entry of entries) {
+      map[entry.agentId] = entry;
+    }
+    await atomicWriteJson(this.filePath, map);
+  }
+}
+
+export interface CompanionSessionRecord {
+  sessionId: string;
+  agentId: string;
+  rawSessionId: string;
+  model?: string;
+  cwd: string;
+  updatedAt: number;
+}
+
+export class CompanionSessionStore {
+  readonly filePath: string;
+
+  constructor(dataDir: string) {
+    this.filePath = path.join(dataDir, 'sessions.json');
+  }
+
+  static generateSessionId(): string {
+    return `ac_${randomBytes(8).toString('hex')}`;
+  }
+
+  private async readMap(): Promise<Record<string, CompanionSessionRecord>> {
+    try {
+      const raw = await readFile(this.filePath, 'utf8');
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, CompanionSessionRecord>;
+      }
+    } catch {
+      // Ignore missing or corrupt store
+    }
+    return {};
+  }
+
+  async get(sessionId: string): Promise<CompanionSessionRecord | undefined> {
+    const map = await this.readMap();
+    const rec = map[sessionId];
+    if (!rec || typeof rec.rawSessionId !== 'string' || typeof rec.agentId !== 'string') {
+      return undefined;
+    }
+    return rec;
+  }
+
+  async save(record: CompanionSessionRecord, options?: { ephemeral?: boolean }): Promise<void> {
+    if (options?.ephemeral) {
+      return;
+    }
+    const map = await this.readMap();
+    map[record.sessionId] = record;
+
+    const sorted = Object.values(map)
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, MAX_SAVED_SESSIONS);
+    const pruned: Record<string, CompanionSessionRecord> = {};
+    for (const item of sorted) {
+      pruned[item.sessionId] = item;
+    }
+    await atomicWriteJson(this.filePath, pruned);
+  }
+}

@@ -8,6 +8,7 @@ const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const distDir = path.join(rootDir, 'dist');
 const serverOut = path.join(distDir, 'server', 'index.mjs');
 const uiOut = path.join(distDir, 'ui', 'commander.html');
+const powertoolsAdapterOut = path.join(distDir, 'powertools-mod-bundle', 'adapter.mjs');
 
 async function main() {
   if (existsSync(distDir)) {
@@ -15,6 +16,7 @@ async function main() {
   }
   await mkdir(path.dirname(serverOut), { recursive: true });
   await mkdir(path.dirname(uiOut), { recursive: true });
+  await mkdir(path.dirname(powertoolsAdapterOut), { recursive: true });
 
   // 1. Bundle Node MCP server
   await esbuild.build({
@@ -64,6 +66,23 @@ async function main() {
   await writeFile(uiOut, finalHtml, 'utf8');
   console.log(`Built server bundle: ${serverOut}`);
   console.log(`Built single-file UI: ${uiOut} (${(bytes / 1024).toFixed(1)} KiB)`);
+
+  // 3. Bundle standalone Node entrypoint for Agy Powertools Companion Mod
+  await esbuild.build({
+    entryPoints: [path.join(rootDir, 'src', 'powertools-mod', 'adapter-entry.ts')],
+    outfile: powertoolsAdapterOut,
+    bundle: true,
+    platform: 'node',
+    target: 'node22',
+    format: 'esm',
+    minify: false,
+    sourcemap: false,
+    logLevel: 'info',
+    banner: {
+      js: "import { createRequire as __createRequire } from 'node:module'; const require = __createRequire(import.meta.url);",
+    },
+  });
+  console.log(`Built Powertools companion adapter: ${powertoolsAdapterOut}`);
 }
 
 main().catch((err) => {

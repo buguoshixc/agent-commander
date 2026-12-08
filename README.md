@@ -93,7 +93,29 @@ qoder plugins install ./dist/qoder-plugin
 qoderclicn plugins install ./dist/qoder-plugin
 ```
 
-Then run `/plugins reload` in the Qoder CLI (or start a new session / restart Qoder) and use `/commander`, or open the panel from **More → Agent Commander** (left sidebar) or **+ → Apps → Agent Commander** (session right sidebar). See [`qoder-plugin/README.md`](./qoder-plugin/README.md) for the Chinese-first guide.
+Subsequently run `/plugins reload` in the Qoder CLI (or start a new session / restart Qoder) and use `/commander`, or open the panel from **More → Agent Commander** (left sidebar) or **+ → Apps → Agent Commander** (session right sidebar). See [`qoder-plugin/README.md`](./qoder-plugin/README.md) for the Chinese-first guide.
+
+### Install as an Agy Powertools Companion Mod
+
+If you use [Agy Powertools](https://github.com/WhiteBr1ck/agy-powertools) (`v2.20.0-beta+`), you can install the standalone companion adapter (`agy-powertools-mods-agent-commander`) side-by-side in `~/.gemini/config/plugins/` to route `mod:agent-commander::*` calls (DSH, Qoder Desktop/CLI, OpenCode, Gemini CLI) directly through Powertools' native Subagents UI and official MCP:
+
+```bash
+npm install
+npm run install:powertools   # Builds dist/agy-powertools-mods-agent-commander/ and installs to ~/.gemini/config/plugins/
+```
+
+Or copy this prompt to an Agent to build & install the companion mod automatically:
+
+```text
+Please install the Agent Commander companion mod (agy-powertools-mods-agent-commander) from https://github.com/buguoshixc/agent-commander.git side-by-side with Agy Powertools:
+1. Verify `git`, `node` (22+), and `npm` are available.
+2. Clone https://github.com/buguoshixc/agent-commander.git to a temporary folder, run `npm install` and `npm run install:powertools` to install `~/.gemini/config/plugins/agy-powertools-mods-agent-commander/` (do NOT modify `agy-powertools/`, `app.asar`, or `~/.gemini/config/config.json`), then clean up the temporary clone.
+3. Verify `plugin.json`, `subagent-adapter.json`, `LICENSE`, and `dist/adapter.mjs` exist inside `~/.gemini/config/plugins/agy-powertools-mods-agent-commander/`, and run `npm run smoke:powertools` before cleanup if needed.
+4. Guide me to open Antigravity -> Powertools -> Settings -> Advanced -> Companion Plugins and toggle "Enable as Subagent Backend" on Agent Commander ACP Bridge.
+```
+
+- **Coexistence**: Runs independently from both `agy-powertools` and full `agent-commander`. Contains no `rules/AGENTS.md` and never touches Powertools files or OS keyrings.
+- **Paths & Uninstall**: Reads `~/.gemini/config/plugin-data/agent-commander/settings.json` (read-only, optional) and stores its own cache/session mapping in `~/.gemini/antigravity/plugin_data/agy-powertools-mods-agent-commander/`. Run `npm run uninstall:powertools` or delete those folders to uninstall cleanly. See [`powertools-mod/README.md`](./powertools-mod/README.md).
 
 ### Optional End-to-End Verification
 
@@ -189,14 +211,23 @@ In the control panel header and tabs:
 │   ├── commands/commander.md
 │   ├── skills/agent-commander/SKILL.md
 │   └── README.md
+├── powertools-mod/          # Agy Powertools Companion Mod sources (plugin.json, subagent-adapter.json)
+│   ├── plugin.json
+│   ├── subagent-adapter.json
+│   └── README.md
+├── docs/upstream/           # Upstream RFCs, registry submission draft, and zero-dep ESM prototype
 ├── scripts/                 # Build, plugin install, and ACP smoke test scripts
 │   ├── build.mjs
+│   ├── build-powertools-mod.mjs
 │   ├── build-qoder-plugin.mjs
 │   ├── install-plugin.mjs
+│   ├── install-powertools-mod.mjs
 │   ├── install-qoder-plugin.mjs
 │   ├── smoke-dsh.mjs
+│   ├── smoke-powertools.mjs
 │   └── smoke-qoder.mjs
 ├── src/
+│   ├── powertools-mod/      # Companion Subagent Adapter Protocol v1 implementation
 │   ├── server/              # MCP server, ACP/CLI adapters, config store & presets, DSH overlay, Git worktree, policy, task manager
 │   ├── shared/              # Shared TypeScript types
 │   └── ui/                  # Control panel frontend (HTML, CSS, TS)
@@ -212,12 +243,16 @@ In the control panel header and tabs:
 npm install
 npm run typecheck         # Run TypeScript type checks (tsc --noEmit)
 npm test                  # Run unit tests (vitest run)
-npm run build             # Build dist/server/index.mjs and single-file dist/ui/commander.html
+npm run build             # Build dist/server/index.mjs, dist/ui/commander.html, and Powertools adapter bundle
 npm run build:qoder       # Assemble + validate dist/qoder-plugin/ and the Qoder ZIP archive
+npm run build:powertools  # Assemble + validate dist/agy-powertools-mods-agent-commander/ and ZIP archive
 npm run install:plugin    # Build and install the Antigravity plugin to ~/.gemini/config/plugins/agent-commander
 npm run install:qoder     # Build and install the Qoder plugin (auto-detected config dir)
 npm run install:qoder:cn  # Install into Qoder CN (~/.qoder-cn)
 npm run install:qoder:global  # Install into Qoder (~/.qoder)
+npm run install:powertools    # Build and install Agy Powertools Companion Mod (~/.gemini/config/plugins/)
+npm run uninstall:powertools  # Remove installed Agy Powertools Companion Mod
 npm run smoke:dsh         # Run end-to-end ACP smoke test against a local dsh installation
 npm run smoke:qoder       # Run the Qoder MCP Apps protocol smoke test against dist/qoder-plugin/
+npm run smoke:powertools  # Run the Powertools Companion Adapter v1 smoke test
 ```

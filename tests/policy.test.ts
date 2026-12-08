@@ -1,7 +1,12 @@
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { evaluatePermission, isPathInsideRoot } from '../src/server/permissions/policy.js';
+import {
+  evaluateCompanionPermission,
+  evaluatePermission,
+  isCompanionSensitivePath,
+  isPathInsideRoot,
+} from '../src/server/permissions/policy.js';
 
 const WORKSPACE = process.platform === 'win32' ? 'D:\\Projects\\DemoApp' : '/tmp/demo-app';
 
@@ -170,5 +175,161 @@ describe('evaluatePermission', () => {
         expect(res.riskLevel).toBe('high');
       }
     }
+  });
+});
+
+describe('evaluateCompanionPermission', () => {
+  it('enforces strict read-only boundaries including out-of-workspace reads and sensitive paths', () => {
+    expect(
+      evaluateCompanionPermission({
+        tier: 'read-only',
+        workspaceRoot: WORKSPACE,
+        toolName: 'read_file',
+        rawInput: { path: path.join(WORKSPACE, 'src', 'app.ts') },
+      }).action,
+    ).toBe('allow');
+
+    expect(
+      evaluateCompanionPermission({
+        tier: 'read-only',
+        workspaceRoot: WORKSPACE,
+        toolName: 'read_file',
+        rawInput: { path: path.join(WORKSPACE, '..', 'OtherRepo', 'secret.txt') },
+      }).action,
+    ).toBe('ask');
+
+    expect(
+      evaluateCompanionPermission({
+        tier: 'read-only',
+        workspaceRoot: WORKSPACE,
+        toolName: 'bash',
+        rawInput: { command: 'git status && git diff --stat' },
+      }).action,
+    ).toBe('allow');
+
+    expect(
+      evaluateCompanionPermission({
+        tier: 'read-only',
+        workspaceRoot: WORKSPACE,
+        toolName: 'bash',
+        rawInput: { command: 'npm test' },
+      }).action,
+    ).toBe('ask');
+
+    expect(
+      evaluateCompanionPermission({
+        tier: 'read-only',
+        workspaceRoot: WORKSPACE,
+        toolName: 'write_file',
+        rawInput: { path: path.join(WORKSPACE, 'src', 'a.ts') },
+      }).action,
+    ).toBe('ask');
+  });
+
+  it('allows workspace writes in workspace-write while rejecting non-read-only commands and sensitive files', () => {
+    expect(
+      evaluateCompanionPermission({
+        tier: 'workspace-write',
+        workspaceRoot: WORKSPACE,
+        toolName: 'edit_file',
+        rawInput: { path: path.join(WORKSPACE, 'src', 'index.ts') },
+      }).action,
+    ).toBe('allow');
+
+    expect(
+      evaluateCompanionPermission({
+        tier: 'workspace-write',
+        workspaceRoot: WORKSPACE,
+        toolName: 'bash',
+        rawInput: { command: 'git status' },
+      }).action,
+    ).toBe('allow');
+
+    expect(
+      evaluateCompanionPermission({
+        tier: 'workspace-write',
+        workspaceRoot: WORKSPACE,
+        toolName: 'bash',
+        rawInput: { command: 'npm test' },
+      }).action,
+    ).toBe('ask');
+
+    expect(
+      evaluateCompanionPermission({
+        tier: 'workspace-write',
+        workspaceRoot: WORKSPACE,
+        toolName: 'write_file',
+        rawInput: { path: path.join(WORKSPACE, '.env.local') },
+      }).action,
+    ).toBe('ask');
+
+    expect(
+      evaluateCompanionPermission({
+        tier: 'workspace-write',
+        workspaceRoot: WORKSPACE,
+        toolName: 'write_file',
+        rawInput: { path: path.join(WORKSPACE, '..', 'outside.txt') },
+      }).action,
+    ).toBe('ask');
+
+    expect(
+      evaluateCompanionPermission({
+        tier: 'workspace-write',
+        workspaceRoot: WORKSPACE,
+        toolName: 'custom_unknown_tool',
+        rawInput: {},
+      }).action,
+    ).toBe('ask');
+  });
+
+  it('allows workspace commands in workspace-exec while still blocking high-risk commands and sensitive paths', () => {
+    expect(
+      evaluateCompanionPermission({
+        tier: 'workspace-exec',
+        workspaceRoot: WORKSPACE,
+        toolName: 'bash',
+        rawInput: { command: 'npm run build && npm test' },
+      }).action,
+    ).toBe('allow');
+
+    expect(
+      evaluateCompanionPermission({
+        tier: 'workspace-exec',
+        workspaceRoot: WORKSPACE,
+        toolName: 'bash',
+        rawInput: { command: 'git push origin main' },
+      }).action,
+    ).toBe('ask');
+
+    const antigravityData = path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-powertools', 'settings.json');
+    expect(isCompanionSensitivePath(WORKSPACE, antigravityData)).toBeTruthy();
+    expect(
+      evaluateCompanionPermission({
+        tier: 'workspace-exec',
+        workspaceRoot: WORKSPACE,
+        toolName: 'read_file',
+        rawInput: { path: antigravityData },
+      }).action,
+    ).toBe('ask');
+
+    expect(
+      evaluateCompanionPermission({
+        tier: 'workspace-exec',
+        workspaceRoot: WORKSPACE,
+        toolName: 'bash',
+        rawInput: { command: 'cat .env' },
+      }).action,
+    ).toBe('ask');
+  });
+
+  it('allows tools under full-access', () => {
+    expect(
+      evaluateCompanionPermission({
+        tier: 'full-access',
+        workspaceRoot: WORKSPACE,
+        toolName: 'custom_unknown_tool',
+        rawInput: { command: 'npm test', path: path.join(WORKSPACE, '..', 'outside.txt') },
+      }),
+    ).toMatchObject({ action: 'allow', riskLevel: 'medium' });
   });
 });

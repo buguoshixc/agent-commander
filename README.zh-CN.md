@@ -95,6 +95,28 @@ qoderclicn plugins install ./dist/qoder-plugin
 
 随后在 Qoder CLI 中执行 `/plugins reload`（或新建会话 / 重启 Qoder），即可使用 `/commander`，或从左侧边栏 **More → Agent Commander**、会话右侧边栏 **+ → Apps → Agent Commander** 打开面板。以中文为主的完整说明见 [`qoder-plugin/README.md`](./qoder-plugin/README.md)。
 
+### 作为 Agy Powertools 伴生插件安装
+
+如果你已安装 [Agy Powertools](https://github.com/WhiteBr1ck/agy-powertools)（`v2.20.0-beta+`），可以将本仓库提供的独立伴生适配器（`agy-powertools-mods-agent-commander`）并排安装到 `~/.gemini/config/plugins/`，直接在 Powertools 原生子智能体模型选择器与官方 MCP 中调用本机的 **DSH、Qoder Desktop/CLI、OpenCode、Gemini CLI**（`mod:agent-commander::*`）：
+
+```bash
+npm install
+npm run install:powertools   # 构建并安装到 ~/.gemini/config/plugins/agy-powertools-mods-agent-commander/
+```
+
+或把下面这段 Prompt 发给 Agent 自动构建安装：
+
+```text
+请帮我安装 Agent Commander 的 Agy Powertools 伴生插件（agy-powertools-mods-agent-commander，仓库：https://github.com/buguoshixc/agent-commander.git）：
+1. 检查本机 `git`、`node`（22+）与 `npm` 是否可用。
+2. 将 https://github.com/buguoshixc/agent-commander.git 克隆到临时目录，执行 `npm install`、`npm run install:powertools` 与 `npm run smoke:powertools`，将伴生插件并排安装到 `~/.gemini/config/plugins/agy-powertools-mods-agent-commander/`（绝不修改 `agy-powertools/`、`app.asar` 或 `~/.gemini/config/config.json`），随后清理临时目录。
+3. 核对目标目录中已生成 `plugin.json`、`subagent-adapter.json`、`LICENSE` 与 `dist/adapter.mjs`。
+4. 引导我打开 Antigravity -> Powertools -> 设置 -> 高级功能 -> 插件的插件，在 Agent Commander ACP Bridge 中开启「启用为子智能体后端」。
+```
+
+- **和平共存**：与 `agy-powertools` 及完整版 `agent-commander` 互不覆盖；伴生包内不含 `rules/AGENTS.md`，不触碰 Powertools 本体或系统钥匙串。
+- **路径与卸载**：仅可选只读 `~/.gemini/config/plugin-data/agent-commander/settings.json`，私有缓存与会话映射存放在 `~/.gemini/antigravity/plugin_data/agy-powertools-mods-agent-commander/`；运行 `npm run uninstall:powertools` 或直接删除目录即可彻底卸载，详情见 [`powertools-mod/README.md`](./powertools-mod/README.md)。
+
 ### 可选：端到端冒烟验证
 
 如果本地已安装 `dsh`，可在本地克隆的仓库目录中运行冒烟测试脚本，验证 ACP 探测、Worktree 隔离执行、Diff 检查及合并流程：
@@ -189,14 +211,23 @@ npm run smoke:qoder
 │   ├── commands/commander.md
 │   ├── skills/agent-commander/SKILL.md
 │   └── README.md
+├── powertools-mod/          # Agy Powertools 伴生插件源码（plugin.json、subagent-adapter.json）
+│   ├── plugin.json
+│   ├── subagent-adapter.json
+│   └── README.md
+├── docs/upstream/           # 上游 RFC 提案、registry 收录草案与零依赖 ESM 原型
 ├── scripts/                 # 构建、插件安装与 ACP 冒烟测试脚本
 │   ├── build.mjs
+│   ├── build-powertools-mod.mjs
 │   ├── build-qoder-plugin.mjs
 │   ├── install-plugin.mjs
+│   ├── install-powertools-mod.mjs
 │   ├── install-qoder-plugin.mjs
 │   ├── smoke-dsh.mjs
+│   ├── smoke-powertools.mjs
 │   └── smoke-qoder.mjs
 ├── src/
+│   ├── powertools-mod/      # Companion Subagent Adapter Protocol v1 适配器实现
 │   ├── server/              # MCP 服务端、ACP/CLI 适配器、配置存储与预设、DSH 覆盖配置、Git Worktree、权限策略与任务管理器
 │   ├── shared/              # 前后端共享 TypeScript 类型定义
 │   └── ui/                  # 控制面板前端源码（HTML、CSS、TypeScript）
@@ -212,12 +243,16 @@ npm run smoke:qoder
 npm install
 npm run typecheck            # TypeScript 类型检查（tsc --noEmit）
 npm test                     # 运行单元测试（vitest run）
-npm run build                # 构建 dist/server/index.mjs 与单文件 dist/ui/commander.html
+npm run build                # 构建 dist/server/index.mjs、单文件 dist/ui/commander.html 与 Powertools 适配器包
 npm run build:qoder          # 组装并校验 dist/qoder-plugin/ 与 Qoder ZIP 包
+npm run build:powertools     # 组装并校验 dist/agy-powertools-mods-agent-commander/ 与 ZIP 包
 npm run install:plugin       # 构建并安装 Antigravity 插件到 ~/.gemini/config/plugins/agent-commander
 npm run install:qoder        # 构建并安装 Qoder 插件（自动探测配置目录）
 npm run install:qoder:cn     # 安装到 Qoder CN（~/.qoder-cn）
 npm run install:qoder:global # 安装到 Qoder（~/.qoder）
+npm run install:powertools   # 构建并安装 Agy Powertools 伴生插件（~/.gemini/config/plugins/）
+npm run uninstall:powertools # 卸载已安装的 Agy Powertools 伴生插件
 npm run smoke:dsh            # 针对本地 dsh 运行端到端 ACP 冒烟测试
 npm run smoke:qoder          # 针对 dist/qoder-plugin/ 运行 Qoder MCP Apps 协议冒烟测试
+npm run smoke:powertools     # 针对伴生适配器包运行 Companion Protocol v1 冒烟测试
 ```

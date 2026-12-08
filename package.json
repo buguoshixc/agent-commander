@@ -8,12 +8,16 @@
     "test": "vitest run",
     "build": "node scripts/build.mjs",
     "build:qoder": "node scripts/build.mjs && node scripts/build-qoder-plugin.mjs",
+    "build:powertools": "node scripts/build.mjs && node scripts/build-powertools-mod.mjs",
     "install:plugin": "node scripts/build.mjs && node scripts/install-plugin.mjs",
     "install:qoder": "node scripts/build.mjs && node scripts/build-qoder-plugin.mjs && node scripts/install-qoder-plugin.mjs",
     "install:qoder:cn": "node scripts/build.mjs && node scripts/build-qoder-plugin.mjs && node scripts/install-qoder-plugin.mjs --edition cn",
     "install:qoder:global": "node scripts/build.mjs && node scripts/build-qoder-plugin.mjs && node scripts/install-qoder-plugin.mjs --edition global",
+    "install:powertools": "node scripts/build.mjs && node scripts/build-powertools-mod.mjs && node scripts/install-powertools-mod.mjs",
+    "uninstall:powertools": "node scripts/install-powertools-mod.mjs --uninstall",
     "smoke:dsh": "tsx scripts/smoke-dsh.mjs",
-    "smoke:qoder": "node scripts/smoke-qoder.mjs"
+    "smoke:qoder": "node scripts/smoke-qoder.mjs",
+    "smoke:powertools": "node scripts/smoke-powertools.mjs"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "1.4.0",
