@@ -2,7 +2,7 @@
 
 English | [简体中文](./README.zh-CN.md)
 
-An Antigravity plugin and MCP server/app that orchestrates external coding agents (starting with DeepSeek Harness / DSH over persistent ACP) from Antigravity as commander, with tiered permissions, Git worktree isolation, and a unified control panel.
+An MCP server/app shipped as an **Antigravity plugin** and a **Qoder / Qoder CN plugin**. It orchestrates external coding agents (DeepSeek Harness / DSH, Qoder Desktop, Qoder CLI, Claude Code, Codex, OpenCode, Gemini CLI) from the host agent as commander, with tiered permissions, Git worktree isolation, and a unified control panel.
 
 ## Key Features
 
@@ -10,6 +10,8 @@ An Antigravity plugin and MCP server/app that orchestrates external coding agent
 - **Built-in Agent Presets**:
   - `dsh` — DeepSeek Harness over persistent ACP (`dsh --profile acp`, default)
   - `dsh-headless` — DeepSeek Harness one-shot CLI fallback (`--profile headless --json`)
+  - `qoder-desktop` — Qoder Desktop / Qoder CN Desktop bundled ACP runtime (`--acp`)
+  - `qoder-cli` — Qoder CLI / Qoder CN CLI (`qodercli --acp`, `qoderclicn --acp`)
   - `claude-acp` — Claude Code ACP (`claude-code-acp`)
   - `codex-acp` — OpenAI Codex ACP (`codex-acp`)
   - `opencode-acp` — OpenCode ACP (`opencode acp`)
@@ -25,8 +27,8 @@ An Antigravity plugin and MCP server/app that orchestrates external coding agent
 
 - **Node.js 22+** and **npm**
 - **Git** (required for automatic worktree isolation, diff inspection, and merge workflows)
-- **Antigravity** (as the host IDE/runtime)
-- At least one external coding agent available on `PATH` (for example DeepSeek Harness `dsh`, `claude-code-acp`, `codex-acp`, `opencode`, or `gemini`)
+- **Antigravity** and/or **Qoder / Qoder CN** (as the host IDE/runtime)
+- At least one external coding agent available on `PATH` (for example DeepSeek Harness `dsh`, `qodercli`, `claude-code-acp`, `codex-acp`, `opencode`, or `gemini`)
 
 ### Option 1: Install via Antigravity Agent (Recommended)
 
@@ -59,12 +61,53 @@ npm run install:plugin
 1. Open Antigravity's **Customizations / Plugins** page (or run `/plugin` in chat).
 2. Locate **Agent Commander** (`agent-commander`) and ensure it is enabled. Plugin activation takes effect live without restarting.
 
+### Install as a Qoder / Qoder CN Plugin
+
+The repository ships a native Qoder plugin package in `qoder-plugin/` — manifest at `.qoder-plugin/plugin.json`, bundled MCP server declared in `.mcp.json` (`${QODER_PLUGIN_ROOT}/dist/server/index.mjs --host=qoder`), a `commander` skill, and a `/commander` command.
+
+```bash
+npm install
+npm run install:qoder      # build + package + install (auto-detects the Qoder config dir)
+npm run install:qoder:cn   # Qoder CN -> ~/.qoder-cn
+npm run install:qoder:global
+```
+
+To only produce the package and archive, run `npm run build && npm run build:qoder`, which writes `dist/qoder-plugin/` and `dist/agent-commander-qoder-<version>.zip`.
+
+The installer copies the package into `<config>/plugins/cache/local/agent-commander/<version>/`, registers `agent-commander@local` in `<config>/plugins/installed_plugins_v2.json` (keeping `version: 2` and every existing plugin), and sets `enabledPlugins["agent-commander@local"] = true` in `<config>/settings.json` (keeping every other key). It never writes `<config>/plugins/data/`, so task and config state survives upgrades.
+
+```bash
+node scripts/install-qoder-plugin.mjs --edition cn|global
+node scripts/install-qoder-plugin.mjs --config-dir "/path/to/.qoder"
+node scripts/install-qoder-plugin.mjs --dry-run
+```
+
+Config-directory precedence: `--config-dir` → `--edition cn` (`QODERCN_CONFIG_DIR` or `~/.qoder-cn`) / `--edition global` (`QODER_CONFIG_DIR` or `~/.qoder`) → auto-detect (`QODER_CONFIG_DIR` → `QODERCN_CONFIG_DIR` → `~/.qoder-cn` when it exists → `~/.qoder`).
+
+Alternatively let the Qoder CLI install the built directory, or an unzipped release archive whose root contains `.qoder-plugin/plugin.json`:
+
+```bash
+npm run build && npm run build:qoder
+qoder plugins install ./dist/qoder-plugin
+# Qoder CN CLI:
+qoderclicn plugins install ./dist/qoder-plugin
+```
+
+Then run `/plugins reload` in the Qoder CLI (or start a new session / restart Qoder) and use `/commander`, or open the panel from **More → Agent Commander** (left sidebar) or **+ → Apps → Agent Commander** (session right sidebar). See [`qoder-plugin/README.md`](./qoder-plugin/README.md) for the Chinese-first guide.
+
 ### Optional End-to-End Verification
 
 If you have `dsh` installed locally, you can run the ACP smoke test from a local clone of this repository to verify probing, isolated worktree execution, diff inspection, and merging:
 
 ```bash
 npm run smoke:dsh
+```
+
+The Qoder protocol surface (panel tool metadata, the `app_commander_settings` entrypoint, the self-contained MCP App resource, and the `qoder-desktop` / `qoder-cli` presets) is covered by a hermetic smoke test that spawns the packaged server against a temporary data directory:
+
+```bash
+npm run build && npm run build:qoder
+npm run smoke:qoder
 ```
 
 ### Updating & Uninstalling
@@ -86,6 +129,8 @@ You can open **Agent Commander** in any of three ways:
 - Click **Agent Commander** in Antigravity's global sidebar.
 - Add **Agent Commander** from the side-pane `+` menu (`aux_pane`).
 - Ask Antigravity directly in chat (for example, `"Open Agent Commander panel and check installed external agents"`), which calls `open_commander_panel`.
+
+In **Qoder / Qoder CN** the same MCP App is available through `/commander`, through **More → Agent Commander** in the left sidebar, or through **+ → Apps → Agent Commander** in the session right sidebar.
 
 ### 2. Configure Commander Mode, Permissions & Models
 
@@ -137,10 +182,20 @@ In the control panel header and tabs:
 │   ├── plugin.json
 │   ├── rules/AGENTS.md
 │   └── skills/agent-commander/SKILL.md
-├── scripts/                 # Build, plugin install, and DSH ACP smoke test scripts
+├── qoder-plugin/            # Qoder / Qoder CN plugin sources (.qoder-plugin/plugin.json, .mcp.json, skill, command)
+│   ├── .qoder-plugin/plugin.json
+│   ├── .mcp.json
+│   ├── assets/logo.svg
+│   ├── commands/commander.md
+│   ├── skills/agent-commander/SKILL.md
+│   └── README.md
+├── scripts/                 # Build, plugin install, and ACP smoke test scripts
 │   ├── build.mjs
+│   ├── build-qoder-plugin.mjs
 │   ├── install-plugin.mjs
-│   └── smoke-dsh.mjs
+│   ├── install-qoder-plugin.mjs
+│   ├── smoke-dsh.mjs
+│   └── smoke-qoder.mjs
 ├── src/
 │   ├── server/              # MCP server, ACP/CLI adapters, config store & presets, DSH overlay, Git worktree, policy, task manager
 │   ├── shared/              # Shared TypeScript types
@@ -155,9 +210,14 @@ In the control panel header and tabs:
 
 ```bash
 npm install
-npm run typecheck       # Run TypeScript type checks (tsc --noEmit)
-npm test                # Run unit tests (vitest run)
-npm run build           # Build dist/server/index.mjs and single-file dist/ui/commander.html
-npm run install:plugin  # Build and install plugin to ~/.gemini/config/plugins/agent-commander
-npm run smoke:dsh       # Run end-to-end ACP smoke test against a local dsh installation
+npm run typecheck         # Run TypeScript type checks (tsc --noEmit)
+npm test                  # Run unit tests (vitest run)
+npm run build             # Build dist/server/index.mjs and single-file dist/ui/commander.html
+npm run build:qoder       # Assemble + validate dist/qoder-plugin/ and the Qoder ZIP archive
+npm run install:plugin    # Build and install the Antigravity plugin to ~/.gemini/config/plugins/agent-commander
+npm run install:qoder     # Build and install the Qoder plugin (auto-detected config dir)
+npm run install:qoder:cn  # Install into Qoder CN (~/.qoder-cn)
+npm run install:qoder:global  # Install into Qoder (~/.qoder)
+npm run smoke:dsh         # Run end-to-end ACP smoke test against a local dsh installation
+npm run smoke:qoder       # Run the Qoder MCP Apps protocol smoke test against dist/qoder-plugin/
 ```

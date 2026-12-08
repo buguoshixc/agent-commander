@@ -1,5 +1,123 @@
+/*
+ * Antigravity injects `--color-*` variables via applyHostStyleVariables.
+ * Qoder's MCP Apps host does not inject variables; it only sends hostContext.theme,
+ * so every token below carries a literal fallback and dark mode is driven by
+ * [data-theme="dark"] (plus prefers-color-scheme before the host reports a theme).
+ */
 :root {
-  color-scheme: light dark;
+  color-scheme: light;
+
+  --ac-bg: var(--color-background-primary, #ffffff);
+  --ac-bg-secondary: var(--color-background-secondary, #f6f8fa);
+  --ac-bg-tertiary: var(--color-background-tertiary, #eef2f6);
+  --ac-text: var(--color-text-primary, #1b1f24);
+  --ac-text-secondary: var(--color-text-secondary, #57606a);
+  --ac-text-tertiary: var(--color-text-tertiary, #8c959f);
+  --ac-border: var(--color-border-primary, #d0d7de);
+  --ac-border-secondary: var(--color-border-secondary, #d8dee4);
+
+  --ac-info: var(--color-text-info, #0969da);
+  --ac-info-bg: var(--color-background-info, rgba(9, 105, 218, 0.12));
+  --ac-info-border: var(--color-border-info, rgba(9, 105, 218, 0.35));
+  --ac-success: var(--color-text-success, #1a7f37);
+  --ac-success-bg: var(--color-background-success, rgba(26, 127, 55, 0.12));
+  --ac-success-border: var(--color-border-success, rgba(26, 127, 55, 0.35));
+  --ac-warning: var(--color-text-warning, #9a6700);
+  --ac-warning-bg: var(--color-background-warning, rgba(154, 103, 0, 0.14));
+  --ac-warning-border: var(--color-border-warning, rgba(154, 103, 0, 0.4));
+  --ac-danger: var(--color-text-danger, #cf222e);
+  --ac-danger-bg: var(--color-background-danger, rgba(207, 34, 46, 0.12));
+  --ac-danger-border: var(--color-border-danger, rgba(207, 34, 46, 0.35));
+
+  /*
+   * Accent and solid-button colors are pinned per theme instead of following
+   * `--color-background-info`: hosts may report a translucent background token,
+   * which would break white-on-accent contrast.
+   */
+  --ac-accent: #0969da;
+  --ac-accent-hover: #0757ba;
+  --ac-solid-success: #1a7f37;
+  --ac-solid-warning: #9a6700;
+  --ac-solid-danger: #cf222e;
+  --ac-on-solid: #ffffff;
+
+  --ac-overlay: rgba(0, 0, 0, 0.52);
+  --ac-shadow: var(--shadow-sm, 0 1px 2px rgba(0, 0, 0, 0.08));
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --ac-bg: var(--color-background-primary, #0d1117);
+  --ac-bg-secondary: var(--color-background-secondary, #161b22);
+  --ac-bg-tertiary: var(--color-background-tertiary, #21262d);
+  --ac-text: var(--color-text-primary, #e6edf3);
+  --ac-text-secondary: var(--color-text-secondary, #8b949e);
+  --ac-text-tertiary: var(--color-text-tertiary, #6e7681);
+  --ac-border: var(--color-border-primary, #30363d);
+  --ac-border-secondary: var(--color-border-secondary, #262c36);
+
+  --ac-info: var(--color-text-info, #58a6ff);
+  --ac-info-bg: var(--color-background-info, rgba(56, 139, 253, 0.15));
+  --ac-info-border: var(--color-border-info, rgba(56, 139, 253, 0.4));
+  --ac-success: var(--color-text-success, #3fb950);
+  --ac-success-bg: var(--color-background-success, rgba(63, 185, 80, 0.15));
+  --ac-success-border: var(--color-border-success, rgba(63, 185, 80, 0.4));
+  --ac-warning: var(--color-text-warning, #d29922);
+  --ac-warning-bg: var(--color-background-warning, rgba(210, 153, 34, 0.15));
+  --ac-warning-border: var(--color-border-warning, rgba(210, 153, 34, 0.4));
+  --ac-danger: var(--color-text-danger, #f85149);
+  --ac-danger-bg: var(--color-background-danger, rgba(248, 81, 73, 0.15));
+  --ac-danger-border: var(--color-border-danger, rgba(248, 81, 73, 0.4));
+
+  --ac-accent: #2f81f7;
+  --ac-accent-hover: #1f6feb;
+  --ac-solid-success: #238636;
+  --ac-solid-warning: #9e6a03;
+  --ac-solid-danger: #da3633;
+  --ac-on-solid: #ffffff;
+
+  --ac-overlay: rgba(1, 4, 9, 0.7);
+  --ac-shadow: var(--shadow-sm, 0 1px 2px rgba(1, 4, 9, 0.5));
+}
+
+/* Fallback while the host has not reported a theme yet (Qoder sends it via hostContext). */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+
+    --ac-bg: var(--color-background-primary, #0d1117);
+    --ac-bg-secondary: var(--color-background-secondary, #161b22);
+    --ac-bg-tertiary: var(--color-background-tertiary, #21262d);
+    --ac-text: var(--color-text-primary, #e6edf3);
+    --ac-text-secondary: var(--color-text-secondary, #8b949e);
+    --ac-text-tertiary: var(--color-text-tertiary, #6e7681);
+    --ac-border: var(--color-border-primary, #30363d);
+    --ac-border-secondary: var(--color-border-secondary, #262c36);
+
+    --ac-info: var(--color-text-info, #58a6ff);
+    --ac-info-bg: var(--color-background-info, rgba(56, 139, 253, 0.15));
+    --ac-info-border: var(--color-border-info, rgba(56, 139, 253, 0.4));
+    --ac-success: var(--color-text-success, #3fb950);
+    --ac-success-bg: var(--color-background-success, rgba(63, 185, 80, 0.15));
+    --ac-success-border: var(--color-border-success, rgba(63, 185, 80, 0.4));
+    --ac-warning: var(--color-text-warning, #d29922);
+    --ac-warning-bg: var(--color-background-warning, rgba(210, 153, 34, 0.15));
+    --ac-warning-border: var(--color-border-warning, rgba(210, 153, 34, 0.4));
+    --ac-danger: var(--color-text-danger, #f85149);
+    --ac-danger-bg: var(--color-background-danger, rgba(248, 81, 73, 0.15));
+    --ac-danger-border: var(--color-border-danger, rgba(248, 81, 73, 0.4));
+
+    --ac-accent: #2f81f7;
+    --ac-accent-hover: #1f6feb;
+    --ac-solid-success: #238636;
+    --ac-solid-warning: #9e6a03;
+    --ac-solid-danger: #da3633;
+    --ac-on-solid: #ffffff;
+
+    --ac-overlay: rgba(1, 4, 9, 0.7);
+    --ac-shadow: var(--shadow-sm, 0 1px 2px rgba(1, 4, 9, 0.5));
+  }
 }
 
 * {
@@ -9,8 +127,8 @@
 body {
   margin: 0;
   padding: 0;
-  background: var(--color-background-primary, #ffffff);
-  color: var(--color-text-primary, #1b1f24);
+  background: var(--ac-bg);
+  color: var(--ac-text);
   font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
   font-size: 13px;
   line-height: 1.45;
@@ -23,6 +141,9 @@ body {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  /* Hosts may cap the inline card height (Qoder reports containerDimensions.maxHeight). */
+  max-height: var(--app-max-height, none);
+  overflow-y: auto;
 }
 
 .ac-header {
@@ -31,8 +152,8 @@ body {
   gap: 10px;
   padding: 12px;
   border-radius: 10px;
-  background: var(--color-background-secondary, #f6f8fa);
-  border: 1px solid var(--color-border-primary, #d0d7de);
+  background: var(--ac-bg-secondary);
+  border: 1px solid var(--ac-border);
 }
 
 .ac-header-top {
@@ -63,33 +184,33 @@ body {
   border-radius: 999px;
   font-size: 11px;
   font-weight: 600;
-  border: 1px solid var(--color-border-secondary, #d8dee4);
-  background: var(--color-background-tertiary, #eef2f6);
-  color: var(--color-text-secondary, #57606a);
+  border: 1px solid var(--ac-border-secondary);
+  background: var(--ac-bg-tertiary);
+  color: var(--ac-text-secondary);
 }
 
 .ac-badge--ok {
-  background: var(--color-background-success, rgba(26, 127, 55, 0.12));
-  color: var(--color-text-success, #1a7f37);
-  border-color: var(--color-border-success, rgba(26, 127, 55, 0.35));
+  background: var(--ac-success-bg);
+  color: var(--ac-success);
+  border-color: var(--ac-success-border);
 }
 
 .ac-badge--warn {
-  background: var(--color-background-warning, rgba(154, 103, 0, 0.14));
-  color: var(--color-text-warning, #9a6700);
-  border-color: var(--color-border-warning, rgba(154, 103, 0, 0.4));
+  background: var(--ac-warning-bg);
+  color: var(--ac-warning);
+  border-color: var(--ac-warning-border);
 }
 
 .ac-badge--danger {
-  background: var(--color-background-danger, rgba(207, 34, 46, 0.12));
-  color: var(--color-text-danger, #cf222e);
-  border-color: var(--color-border-danger, rgba(207, 34, 46, 0.35));
+  background: var(--ac-danger-bg);
+  color: var(--ac-danger);
+  border-color: var(--ac-danger-border);
 }
 
 .ac-badge--info {
-  background: var(--color-background-info, rgba(9, 105, 218, 0.12));
-  color: var(--color-text-info, #0969da);
-  border-color: var(--color-border-info, rgba(9, 105, 218, 0.35));
+  background: var(--ac-info-bg);
+  color: var(--ac-info);
+  border-color: var(--ac-info-border);
 }
 
 .ac-controls {
@@ -109,21 +230,21 @@ body {
 .ac-label {
   font-size: 11px;
   font-weight: 600;
-  color: var(--color-text-secondary, #57606a);
+  color: var(--ac-text-secondary);
 }
 
 .ac-segmented {
   display: inline-flex;
   border-radius: 8px;
   padding: 2px;
-  background: var(--color-background-tertiary, #e9eef3);
-  border: 1px solid var(--color-border-primary, #d0d7de);
+  background: var(--ac-bg-tertiary);
+  border: 1px solid var(--ac-border);
 }
 
 .ac-seg-btn {
   border: none;
   background: transparent;
-  color: var(--color-text-secondary, #57606a);
+  color: var(--ac-text-secondary);
   font-family: inherit;
   font-size: 12px;
   font-weight: 600;
@@ -134,23 +255,23 @@ body {
 }
 
 .ac-seg-btn:hover {
-  color: var(--color-text-primary, #1b1f24);
+  color: var(--ac-text);
 }
 
 .ac-seg-btn.is-active {
-  background: var(--color-background-primary, #ffffff);
-  color: var(--color-text-primary, #1b1f24);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  background: var(--ac-bg);
+  color: var(--ac-text);
+  box-shadow: var(--ac-shadow);
 }
 
 .ac-seg-btn[data-tier="full-access"].is-active {
-  color: var(--color-text-warning, #9a6700);
+  color: var(--ac-warning);
 }
 
 .ac-btn {
-  border: 1px solid var(--color-border-primary, #d0d7de);
-  background: var(--color-background-primary, #ffffff);
-  color: var(--color-text-primary, #1b1f24);
+  border: 1px solid var(--ac-border);
+  background: var(--ac-bg);
+  color: var(--ac-text);
   font-family: inherit;
   font-size: 12px;
   font-weight: 600;
@@ -163,7 +284,7 @@ body {
 }
 
 .ac-btn:hover:not(:disabled) {
-  background: var(--color-background-tertiary, #eef2f6);
+  background: var(--ac-bg-tertiary);
 }
 
 .ac-btn:disabled {
@@ -172,25 +293,24 @@ body {
 }
 
 .ac-btn--primary {
-  background: var(--color-background-info, #0969da);
-  color: #ffffff;
+  background: var(--ac-accent);
+  color: var(--ac-on-solid);
   border-color: transparent;
 }
 
 .ac-btn--primary:hover:not(:disabled) {
-  filter: brightness(0.95);
-  background: var(--color-background-info, #0969da);
+  background: var(--ac-accent-hover);
 }
 
 .ac-btn--success {
-  background: var(--color-text-success, #1a7f37);
-  color: #ffffff;
+  background: var(--ac-solid-success);
+  color: var(--ac-on-solid);
   border-color: transparent;
 }
 
 .ac-btn--danger {
-  background: var(--color-text-danger, #cf222e);
-  color: #ffffff;
+  background: var(--ac-solid-danger);
+  color: var(--ac-on-solid);
   border-color: transparent;
 }
 
@@ -205,9 +325,9 @@ body {
   gap: 6px;
   padding: 4px 10px;
   border-radius: 8px;
-  border: 1px solid var(--color-border-primary, #d0d7de);
-  background: var(--color-background-primary, #ffffff);
-  color: var(--color-text-primary, #1b1f24);
+  border: 1px solid var(--ac-border);
+  background: var(--ac-bg);
+  color: var(--ac-text);
   font-family: inherit;
   font-size: 12px;
   font-weight: 600;
@@ -218,29 +338,30 @@ body {
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: var(--color-text-tertiary, #8c959f);
+  background: var(--ac-text-tertiary);
 }
 
 .ac-dot--on {
-  background: var(--color-text-success, #1a7f37);
+  background: var(--ac-success);
 }
 
 .ac-toast {
   padding: 8px 12px;
   border-radius: 8px;
   font-size: 12px;
-  border: 1px solid var(--color-border-info, rgba(9, 105, 218, 0.35));
-  background: var(--color-background-info, rgba(9, 105, 218, 0.1));
-  color: var(--color-text-primary, #1b1f24);
+  border: 1px solid var(--ac-info-border);
+  background: var(--ac-info-bg);
+  color: var(--ac-text);
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
 }
 
 .ac-toast--error {
-  border-color: var(--color-border-danger, rgba(207, 34, 46, 0.4));
-  background: var(--color-background-danger, rgba(207, 34, 46, 0.12));
-  color: var(--color-text-danger, #cf222e);
+  border-color: var(--ac-danger-border);
+  background: var(--ac-danger-bg);
+  color: var(--ac-danger);
 }
 
 .ac-approvals {
@@ -252,8 +373,8 @@ body {
 .ac-approval-card {
   padding: 10px 12px;
   border-radius: 10px;
-  border: 1px solid var(--color-border-warning, #bf8700);
-  background: var(--color-background-warning, rgba(154, 103, 0, 0.1));
+  border: 1px solid var(--ac-warning-border);
+  background: var(--ac-warning-bg);
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -270,24 +391,26 @@ body {
 .ac-tabs {
   display: flex;
   gap: 4px;
-  border-bottom: 1px solid var(--color-border-primary, #d0d7de);
+  border-bottom: 1px solid var(--ac-border);
+  overflow-x: auto;
 }
 
 .ac-tab {
   border: none;
   background: transparent;
-  color: var(--color-text-secondary, #57606a);
+  color: var(--ac-text-secondary);
   font-family: inherit;
   font-size: 13px;
   font-weight: 600;
   padding: 7px 12px;
   border-bottom: 2px solid transparent;
   cursor: pointer;
+  white-space: nowrap;
 }
 
 .ac-tab.is-active {
-  color: var(--color-text-primary, #1b1f24);
-  border-bottom-color: var(--color-text-info, #0969da);
+  color: var(--ac-text);
+  border-bottom-color: var(--ac-accent);
 }
 
 .ac-list {
@@ -299,8 +422,8 @@ body {
 .ac-card {
   padding: 11px 12px;
   border-radius: 10px;
-  background: var(--color-background-secondary, #f6f8fa);
-  border: 1px solid var(--color-border-primary, #d0d7de);
+  background: var(--ac-bg-secondary);
+  border: 1px solid var(--ac-border);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -320,21 +443,23 @@ body {
 }
 
 .ac-muted {
-  color: var(--color-text-secondary, #57606a);
+  color: var(--ac-text-secondary);
   font-size: 12px;
 }
 
 .ac-mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 11.5px;
+  overflow-wrap: anywhere;
 }
 
 .ac-pre {
   margin: 0;
   padding: 8px 10px;
   border-radius: 7px;
-  background: var(--color-background-primary, #ffffff);
-  border: 1px solid var(--color-border-secondary, #d8dee4);
+  background: var(--ac-bg);
+  border: 1px solid var(--ac-border-secondary);
+  color: var(--ac-text);
   overflow-x: auto;
   max-height: 200px;
   white-space: pre-wrap;
@@ -350,18 +475,21 @@ body {
 }
 
 .ac-file-chip {
-  border: 1px solid var(--color-border-secondary, #d8dee4);
-  background: var(--color-background-primary, #ffffff);
-  color: var(--color-text-primary, #1b1f24);
+  border: 1px solid var(--ac-border-secondary);
+  background: var(--ac-bg);
+  color: var(--ac-text);
   border-radius: 6px;
   padding: 2px 7px;
   font-size: 11px;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   cursor: pointer;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .ac-file-chip:hover {
-  border-color: var(--color-text-info, #0969da);
+  border-color: var(--ac-accent);
+  color: var(--ac-accent);
 }
 
 .ac-tools-list {
@@ -378,7 +506,7 @@ body {
   font-size: 11.5px;
   padding: 3px 6px;
   border-radius: 5px;
-  background: var(--color-background-primary, #ffffff);
+  background: var(--ac-bg);
 }
 
 .ac-grid {
@@ -399,11 +527,12 @@ body {
   width: 100%;
   padding: 6px 8px;
   border-radius: 7px;
-  border: 1px solid var(--color-border-primary, #d0d7de);
-  background: var(--color-background-primary, #ffffff);
-  color: var(--color-text-primary, #1b1f24);
+  border: 1px solid var(--ac-border);
+  background: var(--ac-bg);
+  color: var(--ac-text);
   font-family: inherit;
   font-size: 12.5px;
+  accent-color: var(--ac-accent);
 }
 
 .ac-textarea {
@@ -416,14 +545,14 @@ body {
   padding: 24px 12px;
   text-align: center;
   border-radius: 10px;
-  border: 1px dashed var(--color-border-primary, #d0d7de);
-  color: var(--color-text-secondary, #57606a);
+  border: 1px dashed var(--ac-border);
+  color: var(--ac-text-secondary);
 }
 
 .ac-modal-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.52);
+  background: var(--ac-overlay);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -434,9 +563,9 @@ body {
 .ac-modal {
   width: min(860px, 100%);
   max-height: 85vh;
-  background: var(--color-background-primary, #ffffff);
-  color: var(--color-text-primary, #1b1f24);
-  border: 1px solid var(--color-border-primary, #d0d7de);
+  background: var(--ac-bg);
+  color: var(--ac-text);
+  border: 1px solid var(--ac-border);
   border-radius: 12px;
   padding: 14px;
   display: flex;
@@ -447,4 +576,39 @@ body {
 .ac-modal-body {
   overflow: auto;
   flex: 1;
+}
+
+/* Keyboard accessibility across both hosts (inline cards and fullscreen views). */
+.ac-btn:focus-visible,
+.ac-toggle:focus-visible,
+.ac-seg-btn:focus-visible,
+.ac-tab:focus-visible,
+.ac-file-chip:focus-visible,
+.ac-input:focus-visible,
+.ac-select:focus-visible,
+.ac-textarea:focus-visible {
+  outline: 2px solid var(--ac-accent);
+  outline-offset: 2px;
+}
+
+/* Narrow inline cards: stack fields instead of squeezing them. */
+@media (max-width: 560px) {
+  .ac-shell {
+    padding: 10px 10px 22px;
+  }
+
+  .ac-header-top {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .ac-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .ac-modal {
+    width: 100%;
+    max-height: 92vh;
+    padding: 12px;
+  }
 }

@@ -2,15 +2,15 @@
 name: agent-commander
 description: >-
   Orchestrate and delegate coding, refactoring, debugging, and command execution tasks from
-  Antigravity to external agent products such as DeepSeek Harness (DSH) via the
-  agent-commander_commander MCP server. Use whenever planning or delegating implementation work
-  to external workers, monitoring parallel worktree tasks, resolving high-risk permission
-  approvals, or inspecting and merging external agent diffs.
+  Antigravity to external agent products such as DeepSeek Harness (DSH), Qoder Desktop, and
+  Qoder CLI via the agent-commander_commander MCP server. Use whenever planning or delegating
+  implementation work to external workers, monitoring parallel worktree tasks, resolving
+  high-risk permission approvals, or inspecting and merging external agent diffs.
 ---
 
 # Agent Commander Runbook
 
-Use `call_mcp_tool` against server `agent-commander_commander` to dispatch work to DSH and other configured ACP/CLI agents while keeping Antigravity focused on orchestration, review, and verification.
+Use `call_mcp_tool` against server `agent-commander_commander` to dispatch work to DSH, Qoder Desktop / Qoder CLI, and other configured ACP/CLI agents while keeping Antigravity focused on orchestration, review, and verification.
 
 ## 1. Inspect Capabilities & Default Routing
 1. Call `list_agents` (optionally passing the workspace `cwd`) to read:
@@ -18,7 +18,8 @@ Use `call_mcp_tool` against server `agent-commander_commander` to dispatch work 
    - `defaultAgentId`, `defaultModel`, `defaultReasoningEffort`, and `autoWorktree`
    - Installed external agents with live `models` and `reasoningOptions`
    - Any currently active tasks or `pendingApprovals`
-2. Choose models appropriately:
+2. Built-in presets to route between: `dsh`, `qoder-desktop`, `qoder-cli`, `claude-acp`, `codex-acp`, `opencode-acp`, and `gemini-cli`. Prefer one whose `installed` and `connected` are both `true`.
+3. Choose models appropriately:
    - Leave `model` / `reasoningEffort` omitted to use the console's configured default.
    - Override `model` or `reasoningEffort` for a task when complexity warrants a stronger or faster model from the probed `models` list, or when the user specifies one.
 

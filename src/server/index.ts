@@ -1,25 +1,43 @@
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { AdapterRegistry } from './adapters/registry.js';
-import { ConfigStore } from './config/store.js';
+import { ConfigStore, resolveDefaultDataDir } from './config/store.js';
 import { createCommanderMcpServer } from './mcp/server.js';
 import { TaskManager } from './tasks/manager.js';
 
-function parseDataDirArg(argv: string[]): string | undefined {
+/**
+ * Hosts (notably Antigravity and Qoder) hand MCP servers unexpanded
+ * `${VAR}` templates when a plugin variable is not set. Treat those as absent
+ * so the resolver can fall back to a host-appropriate directory.
+ */
+function normalizeArgValue(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes('${')) return undefined;
+  return trimmed;
+}
+
+function parseArgValue(argv: string[], flagName: string): string | undefined {
+  const inlinePrefix = `${flagName}=`;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (!arg) continue;
-    if (arg.startsWith('--data-dir=')) {
-      return arg.slice('--data-dir='.length);
+    if (arg.startsWith(inlinePrefix)) {
+      const value = normalizeArgValue(arg.slice(inlinePrefix.length));
+      if (value) return value;
+      continue;
     }
-    if (arg === '--data-dir' && argv[i + 1]) {
-      return argv[i + 1];
+    if (arg === flagName) {
+      const value = normalizeArgValue(argv[i + 1]);
+      if (value) return value;
     }
   }
   return undefined;
 }
 
 async function main(): Promise<void> {
-  const dataDir = parseDataDirArg(process.argv.slice(2));
+  const argv = process.argv.slice(2);
+  const hostHint = parseArgValue(argv, '--host');
+  const dataDir = parseArgValue(argv, '--data-dir') ?? resolveDefaultDataDir({ hostHint });
   const configStore = new ConfigStore(dataDir);
   await configStore.load();
 
@@ -49,7 +67,9 @@ async function main(): Promise<void> {
   process.stdin.on('close', () => void shutdown());
 
   await mcpServer.connect(transport);
-  process.stderr.write(`[agent-commander] MCP server connected (dataDir=${configStore.dataDir})\n`);
+  process.stderr.write(
+    `[agent-commander] MCP server connected (host=${hostHint ?? 'auto'} dataDir=${configStore.dataDir})\n`,
+  );
 }
 
 main().catch((err) => {

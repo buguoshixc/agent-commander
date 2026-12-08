@@ -3,6 +3,7 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
+import type { McpUiHostContext } from '@modelcontextprotocol/ext-apps';
 import { z } from 'zod';
 import type {
   AgentConfig,
@@ -15,18 +16,39 @@ import type {
 } from '../shared/types.js';
 
 const ToggleAuxPaneSchema = z.object({ isError: z.boolean().optional() }).passthrough();
+const EmptyOrErrorSchema = z.object({ isError: z.boolean().optional() }).passthrough();
 
-const app = new App({ name: 'Agent Commander', version: '0.1.0' });
+// autoResize must stay off: Qoder only wants explicit size-changed notifications while inline.
+const app = new App(
+  { name: 'Agent Commander', version: '0.1.0' },
+  { availableDisplayModes: ['inline', 'fullscreen'] },
+  { autoResize: false },
+);
 
 let currentState: DashboardState | undefined;
 let activeTab: 'workers' | 'agents' = 'workers';
 let busyAction = false;
 let inFlightPoll = false;
 let pollTimer: number | undefined;
+let toastTimer: number | undefined;
 let toastMessage: { text: string; isError?: boolean } | undefined;
 let diffModal: { taskId: string; diff: DiffSummary; worktreePath?: string } | undefined;
 let showAgentForm = false;
 let editingAgentId: string | undefined;
+let hostContext: McpUiHostContext | undefined;
+let closed = false;
+
+function toFileUri(filePath: string): string {
+  const normalized = filePath.replace(/\\/g, '/');
+  if (/^[a-zA-Z]:\//.test(normalized)) {
+    return `file:///${normalized}`;
+  }
+  return `file://${normalized.startsWith('/') ? '' : '/'}${normalized}`;
+}
+
+function normalizeFsPath(filePath: string): string {
+  return /^[a-zA-Z]:\\/.test(filePath) ? filePath.replace(/\\/g, '/') : filePath;
+}
 
 function escapeHtml(text: string): string {
   return text
@@ -35,14 +57,6 @@ function escapeHtml(text: string): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
-}
-
-function toFileUri(filePath: string): string {
-  const normalized = filePath.replace(/\\/g, '/');
-  if (/^[a-zA-Z]:\//.test(normalized)) {
-    return `file:///${normalized}`;
-  }
-  return `file://${normalized.startsWith('/') ? '' : '/'}${normalized}`;
 }
 
 function formatDuration(ms: number): string {
@@ -80,9 +94,14 @@ function statusLabel(status: TaskRecord['status']): string {
 }
 
 function setToast(text: string, isError = false): void {
+  if (closed) return;
   toastMessage = { text, isError };
   render();
-  window.setTimeout(() => {
+  if (toastTimer !== undefined) {
+    window.clearTimeout(toastTimer);
+  }
+  toastTimer = window.setTimeout(() => {
+    toastTimer = undefined;
     if (toastMessage?.text === text) {
       toastMessage = undefined;
       render();
@@ -91,6 +110,7 @@ function setToast(text: string, isError = false): void {
 }
 
 function applyPayload(structured: unknown): void {
+  if (closed) return;
   if (!structured || typeof structured !== 'object') return;
   const obj = structured as Record<string, unknown>;
   if (obj.state && typeof obj.state === 'object') {
@@ -106,6 +126,7 @@ function applyPayload(structured: unknown): void {
 }
 
 function schedulePolling(): void {
+  if (closed) return;
   if (pollTimer !== undefined) {
     window.clearTimeout(pollTimer);
     pollTimer = undefined;
@@ -116,11 +137,13 @@ function schedulePolling(): void {
   if (!hasActive) return;
 
   pollTimer = window.setTimeout(() => {
+    pollTimer = undefined;
     void refreshState(false);
   }, 2000);
 }
 
 async function callServer(name: string, args: Record<string, unknown>): Promise<Record<string, unknown> | undefined> {
+  if (closed) return undefined;
   const caps = app.getHostCapabilities();
   if (!caps?.serverTools) {
     setToast('当前视图不支持服务端工具调用。', true);
@@ -139,7 +162,7 @@ async function callServer(name: string, args: Record<string, unknown>): Promise<
 }
 
 async function refreshState(forceProbe = false): Promise<void> {
-  if (inFlightPoll) return;
+  if (closed || inFlightPoll) return;
   if (!forceProbe && (busyAction || showAgentForm || diffModal)) {
     schedulePolling();
     return;
@@ -159,7 +182,7 @@ async function refreshState(forceProbe = false): Promise<void> {
 }
 
 async function runAction(fn: () => Promise<void>): Promise<void> {
-  if (busyAction) return;
+  if (closed || busyAction) return;
   busyAction = true;
   render();
   try {
@@ -173,17 +196,41 @@ async function runAction(fn: () => Promise<void>): Promise<void> {
 }
 
 async function openFileInPane(absPath: string): Promise<void> {
+  if (closed) return;
+
+  // Qoder exposes its local-file bridge through host capabilities.
+  const caps = app.getHostCapabilities() as unknown as Record<string, unknown> | undefined;
+  const exp = caps?.experimental as Record<string, unknown> | undefined;
+
+  if (exp?.['qoder/files']) {
+    try {
+      const res = await app.request(
+        {
+          method: 'qoder/files/open',
+          params: { path: normalizeFsPath(absPath) },
+        } as unknown as Parameters<typeof app.request>[0],
+        EmptyOrErrorSchema,
+      );
+      if (!res?.isError) return;
+    } catch {
+      // Older Qoder builds may not route the bridge yet; try Antigravity below.
+    }
+  }
+
   try {
-    await app.request(
+    const res = await app.request(
       {
         method: 'com.google.antigravity/toggle-aux-pane',
         params: { tabType: 'fileView', uri: toFileUri(absPath) },
       } as unknown as Parameters<typeof app.request>[0],
       ToggleAuxPaneSchema,
     );
+    if (!res?.isError) return;
   } catch {
     // Global view or unsupported host returns -32601 / isError
   }
+
+  setToast('当前宿主不支持在本次会话中打开本地文件，请在编辑器中直接打开该路径。');
 }
 
 function renderApprovals(approvals: PendingApproval[]): string {
@@ -275,7 +322,7 @@ function renderTaskCard(task: TaskRecord, now: number): string {
                 ${changed
                   .slice(0, 12)
                   .map(
-                    (f) => `<button class="ac-file-chip" data-action="open-file" data-path="${escapeHtml(`${basePath.replace(/[\\/]$/, '')}/${f.path}`)}" title="在辅助面板打开文件">${escapeHtml(f.status[0]?.toUpperCase() ?? 'M')} ${escapeHtml(f.path)}</button>`,
+                    (f) => `<button class="ac-file-chip" data-action="open-file" data-path="${escapeHtml(`${basePath.replace(/[\\/]$/, '')}/${f.path}`)}" title="打开文件">${escapeHtml(f.status[0]?.toUpperCase() ?? 'M')} ${escapeHtml(f.path)}</button>`,
                   )
                   .join('')}
               </div>
@@ -283,7 +330,7 @@ function renderTaskCard(task: TaskRecord, now: number): string {
           : ''
       }
 
-      ${task.error ? `<pre class="ac-pre" style="color:var(--color-text-danger,#cf222e);">${escapeHtml(task.error)}</pre>` : ''}
+      ${task.error ? `<pre class="ac-pre" style="color:var(--ac-danger);">${escapeHtml(task.error)}</pre>` : ''}
 
       ${
         task.outputText
@@ -306,7 +353,7 @@ function renderTaskCard(task: TaskRecord, now: number): string {
 
 function renderWorkersTab(state: DashboardState): string {
   if (state.tasks.length === 0) {
-    return `<div class="ac-empty">暂无外部派发任务。在 Antigravity 对话中提出编码、重构或测试需求后，外部 Worker 的运行状态、工具流与 Diff 将在此处实时展示。</div>`;
+    return `<div class="ac-empty">暂无外部派发任务。在主对话中提出编码、重构或测试需求后，外部 Worker 的运行状态、工具流与 Diff 将在此处实时展示。</div>`;
   }
   return `<div class="ac-list">${state.tasks.map((t) => renderTaskCard(t, state.serverTime)).join('')}</div>`;
 }
@@ -320,7 +367,7 @@ function renderAgentForm(editing?: AgentConfig): string {
   const outputFormat = editing?.cliOptions?.outputFormat ?? 'text';
 
   return `
-    <div class="ac-card" style="border-color: var(--color-text-info, #0969da);">
+    <div class="ac-card" style="border-color: var(--ac-accent);">
       <div class="ac-card-row">
         <strong>${isEdit ? `编辑 Agent: ${escapeHtml(editing!.id)}` : '注册自定义外部 Agent'}</strong>
         <button class="ac-btn ac-btn--sm" data-action="close-agent-form">取消</button>
@@ -488,7 +535,9 @@ function renderAgentsTab(state: DashboardState): string {
             </div>
             ${a.description ? `<div class="ac-muted">${escapeHtml(a.description)}</div>` : ''}
             ${a.id === 'dsh' ? `<div class="ac-muted">ⓘ 自动同步 DSH Web/Desktop 的第三方 API 配置；在 DSH 新增接口后点击「刷新探测」即可加载。</div>` : ''}
-            ${a.probeError ? `<div class="ac-muted" style="color:var(--color-text-danger,#cf222e);">探测错误: ${escapeHtml(a.probeError)}</div>` : ''}
+            ${a.id === 'qoder-desktop' ? `<div class="ac-muted">ⓘ 自动发现本机 Qoder / Qoder CN 桌面端内置 ACP 运行时；首次使用需完成 Qoder CLI 登录或配置 QODER_PERSONAL_ACCESS_TOKEN。</div>` : ''}
+            ${a.id === 'qoder-cli' ? `<div class="ac-muted">ⓘ 自动匹配系统 PATH 中的 qodercli / qoderclicn（--acp 模式）。</div>` : ''}
+            ${a.probeError ? `<div class="ac-muted" style="color:var(--ac-danger);">探测错误: ${escapeHtml(a.probeError)}</div>` : ''}
           </div>
         `;
         })
@@ -518,12 +567,29 @@ function renderDiffModal(): string {
   `;
 }
 
+function measureContentHeight(): number {
+  const root = document.getElementById('app');
+  const target = root?.firstElementChild ?? root;
+  if (!target) return 0;
+  return Math.ceil(target.getBoundingClientRect().height);
+}
+
+function reportInlineSize(): void {
+  // Hosts only accept inline height notifications; fullscreen/independent views
+  // own their viewport and must never be resized from inside the app.
+  if (closed || hostContext?.displayMode !== 'inline') return;
+  const height = measureContentHeight();
+  if (height <= 0) return;
+  void app.sendSizeChanged({ height }).catch(() => undefined);
+}
+
 function render(): void {
   const root = document.getElementById('app');
   if (!root) return;
 
   if (!currentState) {
     root.innerHTML = `<div class="ac-shell"><div class="ac-empty">正在连接 Agent Commander 服务...</div></div>`;
+    reportInlineSize();
     return;
   }
 
@@ -592,6 +658,7 @@ function render(): void {
     </div>
     ${renderDiffModal()}
   `;
+  reportInlineSize();
 }
 
 document.addEventListener('click', (event) => {
@@ -869,6 +936,75 @@ document.addEventListener('submit', (event) => {
   });
 });
 
+function handleWindowResize(): void {
+  if (closed || hostContext?.displayMode !== 'inline') return;
+  reportInlineSize();
+}
+
+function dispose(): void {
+  if (closed) return;
+  closed = true;
+  if (pollTimer !== undefined) {
+    window.clearTimeout(pollTimer);
+    pollTimer = undefined;
+  }
+  if (toastTimer !== undefined) {
+    window.clearTimeout(toastTimer);
+    toastTimer = undefined;
+  }
+  window.removeEventListener('resize', handleWindowResize);
+}
+
+function applyHostContext(ctx: McpUiHostContext | undefined): void {
+  if (!ctx || closed) return;
+  hostContext = { ...hostContext, ...ctx };
+
+  if (ctx.theme === 'light' || ctx.theme === 'dark') {
+    // Qoder only sends hostContext.theme; set the attribute ourselves so the
+    // [data-theme="dark"] token set applies even if applyDocumentTheme changes.
+    document.documentElement.dataset.theme = ctx.theme;
+    applyDocumentTheme(ctx.theme);
+  }
+
+  if (ctx.styles?.variables) {
+    applyHostStyleVariables(ctx.styles.variables);
+  }
+
+  const dimensions = ctx.containerDimensions as unknown as
+    | Record<string, number | undefined>
+    | undefined;
+  if (dimensions && 'maxHeight' in dimensions) {
+    const maxHeight = dimensions['maxHeight'];
+    if (typeof maxHeight === 'number' && maxHeight > 0) {
+      document.documentElement.style.setProperty('--app-max-height', `${maxHeight}px`);
+    }
+  }
+
+  const deepLink = (ctx as Record<string, unknown>)['qoder/deepLink'] as
+    | { url?: string }
+    | undefined;
+  const deepLinkUrl = deepLink?.url;
+  if (deepLinkUrl) {
+    if (deepLinkUrl.startsWith('/agents') || deepLinkUrl.startsWith('/settings')) {
+      activeTab = 'agents';
+      render();
+    } else if (deepLinkUrl.startsWith('/workers')) {
+      activeTab = 'workers';
+      render();
+    }
+  }
+}
+
+function renderStandalonePreview(): void {
+  const root = document.getElementById('app');
+  if (!root) return;
+  root.innerHTML = `
+    <div class="ac-shell">
+      <div class="ac-empty">请在 Antigravity 或 Qoder 中通过 Agent Commander 插件打开此面板。</div>
+    </div>
+  `;
+}
+
 // Register handlers BEFORE connect()
 app.ontoolinput = () => {
   render();
@@ -885,19 +1021,39 @@ app.ontoolcancelled = () => {
 };
 
 app.onhostcontextchanged = (ctx) => {
-  if (ctx.theme) applyDocumentTheme(ctx.theme);
-  if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+  applyHostContext(ctx);
 };
 
+app.onteardown = async () => {
+  dispose();
+  return {};
+};
+
+window.addEventListener('resize', handleWindowResize);
+window.addEventListener('pagehide', dispose);
+
 async function boot(): Promise<void> {
+  // Standalone browser preview has no host transport: show guidance instead of
+  // waiting forever for a ui/initialize handshake that will never arrive.
+  if (window.parent === window) {
+    renderStandalonePreview();
+    return;
+  }
+
   render();
-  await app.connect();
-  const ctx = app.getHostContext();
-  if (ctx?.theme) applyDocumentTheme(ctx.theme);
-  if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+  try {
+    await app.connect();
+  } catch (err) {
+    setToast(err instanceof Error ? err.message : String(err), true);
+    return;
+  }
+
+  applyHostContext(app.getHostContext());
   if (!currentState) {
     await refreshState(false);
   }
+  render();
+  reportInlineSize();
 }
 
 void boot();

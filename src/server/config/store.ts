@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import type { AgentConfig, CommanderSettings, PermissionTier } from '../../shared/types.js';
 import { BUILTIN_AGENT_PRESETS } from './presets.js';
@@ -38,11 +39,79 @@ const CommanderSettingsSchema = z.object({
   agents: z.array(AgentConfigSchema).default([]),
 });
 
-export function resolveDefaultDataDir(): string {
-  if (process.env.PLUGIN_DATA && process.env.PLUGIN_DATA.trim()) {
-    return path.resolve(process.env.PLUGIN_DATA.trim());
+export interface ResolveDefaultDataDirOptions {
+  hostHint?: string;
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+  moduleDir?: string;
+}
+
+/** Matches `<qoderRoot>/plugins/cache/...` where qoderRoot ends in `.qoder` or `.qoder-cn`. */
+const QODER_CACHE_PATH_PATTERN = /^(.*[\\/]\.qoder(?:-cn)?)[\\/]plugins[\\/]cache[\\/]/i;
+
+/**
+ * Hosts may pass unexpanded `${VAR}` templates through `--data-dir` / env (for
+ * example `${PLUGIN_DATA}` from mcp_config.json). Those must be treated as unset
+ * instead of being written to a literal `${...}` directory.
+ */
+function readDirSetting(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.includes('${')) return undefined;
+  return trimmed;
+}
+
+function hasEnvValue(value: string | undefined): boolean {
+  return Boolean(value && value.trim());
+}
+
+/**
+ * Resolve the persistent data directory for Agent Commander.
+ *
+ * Order: explicit Agent Commander override, host-injected plugin data
+ * (Antigravity `${PLUGIN_DATA}`, Qoder `${QODER_PLUGIN_DATA}`), Qoder config
+ * root when running inside Qoder, then the Antigravity plugin-data default.
+ */
+export function resolveDefaultDataDir(options: ResolveDefaultDataDirOptions = {}): string {
+  const env = options.env ?? process.env;
+  const homeDir = options.homeDir ?? os.homedir();
+  const moduleDir = options.moduleDir ?? path.dirname(fileURLToPath(import.meta.url));
+
+  const explicitDir =
+    readDirSetting(env.AGENT_COMMANDER_DATA_DIR) ??
+    readDirSetting(env.PLUGIN_DATA) ??
+    readDirSetting(env.QODER_PLUGIN_DATA);
+  if (explicitDir) {
+    return path.resolve(explicitDir);
   }
-  return path.join(os.homedir(), '.gemini', 'config', 'plugin-data', 'agent-commander');
+
+  const hostHint = options.hostHint?.trim().toLowerCase();
+  const moduleDirQoderRoot = QODER_CACHE_PATH_PATTERN.exec(moduleDir)?.[1];
+  const isQoderHost =
+    hostHint === 'qoder' ||
+    hasEnvValue(env.QODER_CONFIG_DIR) ||
+    hasEnvValue(env.QODERCN_CONFIG_DIR) ||
+    hasEnvValue(env.QODER_HOME) ||
+    hasEnvValue(env.QODER_PLUGIN_ROOT) ||
+    Boolean(moduleDirQoderRoot);
+
+  if (isQoderHost) {
+    const cliHome = readDirSetting(env.QODER_CLI_HOME);
+    const cliDirName = readDirSetting(env.QODER_CONFIG_DIR_NAME);
+    const qoderConfigRoot =
+      readDirSetting(env.QODER_CONFIG_DIR) ??
+      readDirSetting(env.QODERCN_CONFIG_DIR) ??
+      readDirSetting(env.QODER_HOME) ??
+      (cliHome && cliDirName ? path.join(cliHome, cliDirName) : undefined) ??
+      moduleDirQoderRoot ??
+      (existsSync(path.join(homeDir, '.qoder-cn')) && !existsSync(path.join(homeDir, '.qoder'))
+        ? path.join(homeDir, '.qoder-cn')
+        : path.join(homeDir, '.qoder'));
+
+    return path.join(qoderConfigRoot, 'plugins', 'data', 'agent-commander');
+  }
+
+  return path.join(homeDir, '.gemini', 'config', 'plugin-data', 'agent-commander');
 }
 
 export function createDefaultSettings(): CommanderSettings {

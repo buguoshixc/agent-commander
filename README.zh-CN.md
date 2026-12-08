@@ -2,7 +2,7 @@
 
 [English](./README.md) | 简体中文
 
-这是一个用于 Antigravity 的插件及 MCP 服务/应用：以 Antigravity 作为**总指挥官（Commander）**，统筹并调度外部编码 Agent（优先支持通过持久化 ACP 协议接入 DeepSeek Harness / DSH），提供分级权限管控、Git Worktree 隔离以及统一的可视化控制面板。
+这是一个同时以 **Antigravity 插件**和 **Qoder / Qoder CN 插件**形式分发的 MCP 服务/应用：以宿主 Agent 作为**总指挥官（Commander）**，统筹并调度外部编码 Agent（DSH、Qoder 桌面端、Qoder CLI、Claude Code、Codex、OpenCode、Gemini CLI），提供分级权限管控、Git Worktree 隔离以及统一的可视化控制面板。
 
 ## 核心特性
 
@@ -10,6 +10,8 @@
 - **内置外部 Agent 预设**：
   - `dsh` — 通过持久化 ACP 运行 DeepSeek Harness（`dsh --profile acp`，默认）
   - `dsh-headless` — DeepSeek Harness 单次无头 CLI 模式（`--profile headless --json`）
+  - `qoder-desktop` — Qoder 桌面端 / Qoder CN 桌面端内置 ACP 运行时（`--acp`）
+  - `qoder-cli` — Qoder CLI / Qoder CN CLI（`qodercli --acp`、`qoderclicn --acp`）
   - `claude-acp` — Claude Code ACP 适配器（`claude-code-acp`）
   - `codex-acp` — OpenAI Codex ACP 适配器（`codex-acp`）
   - `opencode-acp` — OpenCode ACP 模式（`opencode acp`）
@@ -25,8 +27,8 @@
 
 - **Node.js 22+** 与 **npm**
 - **Git**（用于自动 Worktree 隔离、Diff 检查与合并工作流）
-- **Antigravity**（插件宿主环境）
-- 系统 `PATH` 中至少安装了一个外部编码 Agent（例如 DeepSeek Harness `dsh`、`claude-code-acp`、`codex-acp`、`opencode` 或 `gemini`）
+- **Antigravity** 和/或 **Qoder / Qoder CN**（插件宿主环境）
+- 系统 `PATH` 中至少安装了一个外部编码 Agent（例如 DeepSeek Harness `dsh`、`qodercli`、`claude-code-acp`、`codex-acp`、`opencode` 或 `gemini`）
 
 ### 方式一：让 Agent 一键安装（推荐）
 
@@ -59,12 +61,53 @@ npm run install:plugin
 1. 打开 Antigravity 的 **Customizations / Plugins（自定义与插件）** 页面（或在对话中输入 `/plugin`）。
 2. 找到 **Agent Commander**（`agent-commander`）并确认其处于启用状态；启用或停用均实时生效，无需重启。
 
+### 安装为 Qoder / Qoder CN 插件
+
+仓库自带原生 Qoder 插件包 `qoder-plugin/`：清单在 `.qoder-plugin/plugin.json`，MCP 服务在 `.mcp.json` 中声明（`${QODER_PLUGIN_ROOT}/dist/server/index.mjs --host=qoder`），并附带 `commander` 技能与 `/commander` 命令。
+
+```bash
+npm install
+npm run install:qoder      # 构建 + 打包 + 安装（自动探测 Qoder 配置目录，默认 ~/.qoder）
+npm run install:qoder:cn   # 安装到 Qoder CN：~/.qoder-cn
+npm run install:qoder:global
+```
+
+只打包、不安装时可执行 `npm run build && npm run build:qoder`，产物为 `dist/qoder-plugin/` 与 `dist/agent-commander-qoder-<version>.zip`。
+
+安装脚本会把插件复制到 `<配置目录>/plugins/cache/local/agent-commander/<version>/`，在 `<配置目录>/plugins/installed_plugins_v2.json` 中注册 `agent-commander@local`（保留 `version: 2` 及所有已有插件），并在 `<配置目录>/settings.json` 中设置 `enabledPlugins["agent-commander@local"] = true`（保留其它全部键）。它不会写入 `<配置目录>/plugins/data/`，升级不会丢失任务与配置状态。
+
+```bash
+node scripts/install-qoder-plugin.mjs --edition cn|global
+node scripts/install-qoder-plugin.mjs --config-dir "/path/to/.qoder"
+node scripts/install-qoder-plugin.mjs --dry-run
+```
+
+配置目录解析优先级：`--config-dir` → `--edition cn`（`QODERCN_CONFIG_DIR` 或 `~/.qoder-cn`）/ `--edition global`（`QODER_CONFIG_DIR` 或 `~/.qoder`）→ 自动探测（`QODER_CONFIG_DIR` → `QODERCN_CONFIG_DIR` → 存在 `~/.qoder-cn` 则用它 → 否则 `~/.qoder`）。
+
+也可以直接交给 Qoder CLI 安装构建目录，或解压发布 ZIP 后安装（压缩包根目录即含 `.qoder-plugin/plugin.json`）：
+
+```bash
+npm run build && npm run build:qoder
+qoder plugins install ./dist/qoder-plugin
+# Qoder CN CLI：
+qoderclicn plugins install ./dist/qoder-plugin
+```
+
+随后在 Qoder CLI 中执行 `/plugins reload`（或新建会话 / 重启 Qoder），即可使用 `/commander`，或从左侧边栏 **More → Agent Commander**、会话右侧边栏 **+ → Apps → Agent Commander** 打开面板。以中文为主的完整说明见 [`qoder-plugin/README.md`](./qoder-plugin/README.md)。
+
 ### 可选：端到端冒烟验证
 
 如果本地已安装 `dsh`，可在本地克隆的仓库目录中运行冒烟测试脚本，验证 ACP 探测、Worktree 隔离执行、Diff 检查及合并流程：
 
 ```bash
 npm run smoke:dsh
+```
+
+Qoder 侧协议面（面板工具元数据、`app_commander_settings` 设置入口、自包含 MCP App 资源，以及 `qoder-desktop` / `qoder-cli` 预设）由独立的冒烟脚本覆盖，会在临时数据目录中启动打包后的服务端：
+
+```bash
+npm run build && npm run build:qoder
+npm run smoke:qoder
 ```
 
 ### 更新与卸载
@@ -86,6 +129,8 @@ npm run smoke:dsh
 - 在 Antigravity 全局侧边栏点击 **Agent Commander** 入口。
 - 在辅助面板右上角 `+` 菜单中选择 **Agent Commander**（`aux_pane`）。
 - 直接在对话中要求 Antigravity 打开（例如输入 `打开 Agent Commander 面板并检查已安装的外部 Agent`），Antigravity 将调用 `open_commander_panel`。
+
+在 **Qoder / Qoder CN** 中，同一个 MCP App 可通过 `/commander`、左侧边栏 **More → Agent Commander** 或会话右侧边栏 **+ → Apps → Agent Commander** 打开。
 
 ### 2. 配置指挥模式、权限与模型
 
@@ -137,10 +182,20 @@ npm run smoke:dsh
 │   ├── plugin.json
 │   ├── rules/AGENTS.md
 │   └── skills/agent-commander/SKILL.md
-├── scripts/                 # 构建、插件安装与 DSH ACP 冒烟测试脚本
+├── qoder-plugin/            # Qoder / Qoder CN 插件源码（.qoder-plugin/plugin.json、.mcp.json、技能与命令）
+│   ├── .qoder-plugin/plugin.json
+│   ├── .mcp.json
+│   ├── assets/logo.svg
+│   ├── commands/commander.md
+│   ├── skills/agent-commander/SKILL.md
+│   └── README.md
+├── scripts/                 # 构建、插件安装与 ACP 冒烟测试脚本
 │   ├── build.mjs
+│   ├── build-qoder-plugin.mjs
 │   ├── install-plugin.mjs
-│   └── smoke-dsh.mjs
+│   ├── install-qoder-plugin.mjs
+│   ├── smoke-dsh.mjs
+│   └── smoke-qoder.mjs
 ├── src/
 │   ├── server/              # MCP 服务端、ACP/CLI 适配器、配置存储与预设、DSH 覆盖配置、Git Worktree、权限策略与任务管理器
 │   ├── shared/              # 前后端共享 TypeScript 类型定义
@@ -155,9 +210,14 @@ npm run smoke:dsh
 
 ```bash
 npm install
-npm run typecheck       # TypeScript 类型检查（tsc --noEmit）
-npm test                # 运行单元测试（vitest run）
-npm run build           # 构建 dist/server/index.mjs 与单文件 dist/ui/commander.html
-npm run install:plugin  # 构建并安装插件到 ~/.gemini/config/plugins/agent-commander
-npm run smoke:dsh       # 针对本地 dsh 运行端到端 ACP 冒烟测试
+npm run typecheck            # TypeScript 类型检查（tsc --noEmit）
+npm test                     # 运行单元测试（vitest run）
+npm run build                # 构建 dist/server/index.mjs 与单文件 dist/ui/commander.html
+npm run build:qoder          # 组装并校验 dist/qoder-plugin/ 与 Qoder ZIP 包
+npm run install:plugin       # 构建并安装 Antigravity 插件到 ~/.gemini/config/plugins/agent-commander
+npm run install:qoder        # 构建并安装 Qoder 插件（自动探测配置目录）
+npm run install:qoder:cn     # 安装到 Qoder CN（~/.qoder-cn）
+npm run install:qoder:global # 安装到 Qoder（~/.qoder）
+npm run smoke:dsh            # 针对本地 dsh 运行端到端 ACP 冒烟测试
+npm run smoke:qoder          # 针对 dist/qoder-plugin/ 运行 Qoder MCP Apps 协议冒烟测试
 ```

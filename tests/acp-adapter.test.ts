@@ -3,6 +3,8 @@ import {
   agent as createAcpAgentApp,
   methods,
   PROTOCOL_VERSION,
+  RequestError,
+  type NewSessionResponse,
   type SessionConfigOption,
 } from '@agentclientprotocol/sdk';
 import { describe, expect, it } from 'vitest';
@@ -205,12 +207,82 @@ function createMockDshLikeAgent() {
   return { app, closedSessions, configCalls, promptsReceived };
 }
 
+function createMockLegacyQoderAgent(options?: { requireAuth?: boolean }) {
+  const setModelCalls: Array<{ sessionId: string; modelId: string }> = [];
+  const configOptionCalls: Array<{ sessionId: string; configId: string; value: unknown }> = [];
+  const closedSessions: string[] = [];
+
+  const app = createAcpAgentApp({ name: 'mock-qoder-legacy' })
+    .onRequest(methods.agent.initialize, async () => ({
+      protocolVersion: PROTOCOL_VERSION,
+      agentInfo: { name: 'Qoder CLI CN', version: '1.1.86-hotfix.4' },
+      agentCapabilities: {
+        sessionCapabilities: { close: {}, resume: {} },
+      },
+      authMethods: options?.requireAuth
+        ? [{ id: 'qoder-login', name: 'Qoder login', description: 'Log in to Qoder' }]
+        : [],
+    }))
+    .onRequest(methods.agent.session.new, async () => {
+      if (options?.requireAuth) {
+        throw RequestError.authRequired();
+      }
+      return {
+        sessionId: 'ses_legacy',
+        models: {
+          availableModels: [
+            { modelId: 'qwen3-coder-plus', name: 'Qwen3 Coder Plus' },
+            {
+              modelId: 'qwen3-coder-flash',
+              name: 'Qwen3 Coder Flash',
+              description: 'Fast model',
+            },
+          ],
+          currentModelId: 'qwen3-coder-plus',
+        },
+      } as unknown as NewSessionResponse;
+    })
+    .onRequest(methods.agent.session.setConfigOption, async ({ params }) => {
+      configOptionCalls.push({
+        sessionId: params.sessionId,
+        configId: params.configId,
+        value: 'value' in params ? params.value : undefined,
+      });
+      throw new Error('session/set_config_option is not supported by this mock');
+    })
+    .onRequest(
+      'session/set_model',
+      (params) => params as { sessionId: string; modelId: string },
+      async ({ params }) => {
+        setModelCalls.push(params);
+        return {};
+      },
+    )
+    .onRequest(methods.agent.session.close, async ({ params }) => {
+      closedSessions.push(params.sessionId);
+      return {};
+    })
+    .onRequest(methods.agent.session.prompt, async () => ({ stopReason: 'end_turn' }));
+
+  return { app, setModelCalls, configOptionCalls, closedSessions };
+}
+
 const MOCK_CFG: AgentConfig = {
   id: 'dsh',
   name: 'Mock DSH',
   protocol: 'acp',
   command: 'dsh',
   args: ['--profile', 'acp'],
+  enabled: true,
+  builtin: true,
+};
+
+const QODER_CFG: AgentConfig = {
+  id: 'qoder-cli',
+  name: 'Qoder CLI (ACP)',
+  protocol: 'acp',
+  command: 'qodercli',
+  args: ['--acp'],
   enabled: true,
   builtin: true,
 };
@@ -304,5 +376,59 @@ describe('AcpAdapter', () => {
     expect(resumedRes.sessionId).toBe(createdId);
     expect(resumedRes.outputText).toContain('Done');
     await adapter2.dispose();
+  });
+
+  it('parses legacy models and falls back to session/set_model when config options are unsupported', async () => {
+    const mock = createMockLegacyQoderAgent();
+    const adapter = new AcpAdapter(QODER_CFG, async () => ({ agentApp: mock.app }));
+
+    const probe = await adapter.probe(path.resolve('.'), true);
+    expect(probe.installed).toBe(true);
+    expect(probe.connected).toBe(true);
+    expect(probe.models).toEqual([
+      { value: 'qwen3-coder-plus', name: 'Qwen3 Coder Plus' },
+      {
+        value: 'qwen3-coder-flash',
+        name: 'Qwen3 Coder Flash',
+        description: 'Fast model',
+      },
+    ]);
+    expect(probe.currentModel).toBe('qwen3-coder-plus');
+
+    const result = await adapter.runTurn(
+      {
+        cwd: path.resolve('.'),
+        prompt: 'switch model',
+        model: 'qwen3-coder-flash',
+      },
+      { onPermissionRequest: async () => 'allow' },
+    );
+
+    expect(mock.configOptionCalls).toEqual([
+      { sessionId: 'ses_legacy', configId: 'model', value: 'qwen3-coder-flash' },
+    ]);
+    expect(mock.setModelCalls).toEqual([
+      { sessionId: 'ses_legacy', modelId: 'qwen3-coder-flash' },
+    ]);
+    expect(result.currentModel).toBe('qwen3-coder-flash');
+    expect(result.models).toHaveLength(2);
+
+    await adapter.dispose();
+  });
+
+  it('returns a friendly authentication probe error while keeping the connection state', async () => {
+    const mock = createMockLegacyQoderAgent({ requireAuth: true });
+    const adapter = new AcpAdapter(QODER_CFG, async () => ({ agentApp: mock.app }));
+
+    const probe = await adapter.probe(path.resolve('.'), true);
+    expect(probe.installed).toBe(true);
+    expect(probe.connected).toBe(true);
+    expect(probe.models).toEqual([]);
+    expect(probe.error).toContain('Authentication required');
+    expect(probe.error).toContain('Qoder CLI CN 1.1.86-hotfix.4');
+    expect(probe.error).toContain('qodercli login');
+    expect(probe.error).toContain('QODER_PERSONAL_ACCESS_TOKEN');
+
+    await adapter.dispose();
   });
 });

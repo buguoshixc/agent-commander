@@ -53,59 +53,83 @@ export interface ParsedConfigOptions {
   currentReasoningEffort?: string;
 }
 
-export function parseAcpConfigOptions(options?: SessionConfigOption[] | null): ParsedConfigOptions {
+export interface LegacyAcpSessionModels {
+  availableModels?: Array<{
+    modelId: string;
+    name?: string;
+    description?: string | null;
+  }>;
+  currentModelId?: string;
+}
+
+export function parseAcpConfigOptions(
+  options?: SessionConfigOption[] | null,
+  legacyModels?: LegacyAcpSessionModels | null,
+): ParsedConfigOptions {
   const models: ModelOption[] = [];
   const reasoningOptions: ReasoningOption[] = [];
   let currentModel: string | undefined;
   let currentReasoningEffort: string | undefined;
 
-  if (!options) {
-    return { models, reasoningOptions };
-  }
+  if (options) {
+    for (const opt of options) {
+      if (opt.type !== 'select') continue;
 
-  for (const opt of options) {
-    if (opt.type !== 'select') continue;
-
-    if (opt.id === 'model' || opt.category === 'model') {
-      currentModel = opt.currentValue;
-      for (const item of opt.options) {
-        if ('group' in item) {
-          for (const entry of item.options) {
+      if (opt.id === 'model' || opt.category === 'model') {
+        currentModel = opt.currentValue;
+        for (const item of opt.options) {
+          if ('group' in item) {
+            for (const entry of item.options) {
+              models.push({
+                value: entry.value,
+                name: entry.name,
+                provider: item.group,
+                ...(entry.description ? { description: entry.description } : {}),
+              });
+            }
+          } else {
             models.push({
-              value: entry.value,
-              name: entry.name,
-              provider: item.group,
-              ...(entry.description ? { description: entry.description } : {}),
+              value: item.value,
+              name: item.name,
+              ...(item.description ? { description: item.description } : {}),
             });
           }
-        } else {
-          models.push({
-            value: item.value,
-            name: item.name,
-            ...(item.description ? { description: item.description } : {}),
-          });
         }
-      }
-    } else if (opt.id === 'reasoning_effort' || opt.category === 'thought_level') {
-      currentReasoningEffort = opt.currentValue;
-      for (const item of opt.options) {
-        if ('group' in item) {
-          for (const entry of item.options) {
+      } else if (opt.id === 'reasoning_effort' || opt.category === 'thought_level') {
+        currentReasoningEffort = opt.currentValue;
+        for (const item of opt.options) {
+          if ('group' in item) {
+            for (const entry of item.options) {
+              reasoningOptions.push({
+                value: entry.value,
+                name: entry.name,
+                ...(entry.description ? { description: entry.description } : {}),
+              });
+            }
+          } else {
             reasoningOptions.push({
-              value: entry.value,
-              name: entry.name,
-              ...(entry.description ? { description: entry.description } : {}),
+              value: item.value,
+              name: item.name,
+              ...(item.description ? { description: item.description } : {}),
             });
           }
-        } else {
-          reasoningOptions.push({
-            value: item.value,
-            name: item.name,
-            ...(item.description ? { description: item.description } : {}),
-          });
         }
       }
     }
+  }
+
+  if (models.length === 0 && legacyModels?.availableModels?.length) {
+    for (const model of legacyModels.availableModels) {
+      if (!model || typeof model.modelId !== 'string' || !model.modelId) {
+        continue;
+      }
+      models.push({
+        value: model.modelId,
+        name: model.name || model.modelId,
+        ...(model.description ? { description: model.description } : {}),
+      });
+    }
+    currentModel = legacyModels.currentModelId;
   }
 
   return {

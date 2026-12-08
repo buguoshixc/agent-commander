@@ -1,11 +1,12 @@
 import os from 'node:os';
 import path from 'node:path';
-import { methods } from '@agentclientprotocol/sdk';
+import { type ClientContext, methods, type SessionConfigOption } from '@agentclientprotocol/sdk';
 import type { AgentConfig, ModelOption, ReasoningOption, UsageInfo } from '../../shared/types.js';
 import { detectCommand } from '../config/presets.js';
 import {
   AcpClientManager,
   type AcpTransportFactory,
+  type LegacyAcpSessionModels,
   type ParsedConfigOptions,
   parseAcpConfigOptions,
 } from './acp-client.js';
@@ -64,6 +65,83 @@ function matchReasoningChoice(options: ReasoningOption[], requested: string): st
   if (exact) return exact.value;
   const lower = needle.toLowerCase();
   return options.find((o) => o.name.toLowerCase() === lower || o.value.toLowerCase() === lower)?.value;
+}
+
+type SessionResponseWithLegacyModels = {
+  models?: LegacyAcpSessionModels | null;
+};
+
+function hasModelConfigOption(options?: SessionConfigOption[] | null): boolean {
+  return Boolean(options?.some((option) => option.id === 'model'));
+}
+
+function shouldUseLegacyModelFallback(
+  configOptions: SessionConfigOption[] | null | undefined,
+  legacyModels: LegacyAcpSessionModels | undefined,
+): boolean {
+  return !hasModelConfigOption(configOptions) && Boolean(legacyModels?.availableModels?.length);
+}
+
+async function requestLegacySetModel(
+  agent: ClientContext,
+  sessionId: string,
+  modelId: string,
+): Promise<void> {
+  const sessionMethods = methods.agent.session as typeof methods.agent.session & {
+    setModel?: string;
+  };
+  const method =
+    typeof sessionMethods.setModel === 'string' ? sessionMethods.setModel : 'session/set_model';
+  await agent.request<unknown, { sessionId: string; modelId: string }>(method, {
+    sessionId,
+    modelId,
+  });
+}
+
+async function applySessionModelChoice(
+  agent: ClientContext,
+  sessionId: string,
+  matchedModel: string,
+  parsed: ParsedConfigOptions,
+  configOptions: SessionConfigOption[] | null | undefined,
+  legacyModels: LegacyAcpSessionModels | undefined,
+): Promise<ParsedConfigOptions> {
+  try {
+    const updated = await agent.request(methods.agent.session.setConfigOption, {
+      sessionId,
+      configId: 'model',
+      value: matchedModel,
+    });
+    const next = parseAcpConfigOptions(updated.configOptions, legacyModels);
+    if (!updated.configOptions?.length && next.models.length > 0) {
+      next.currentModel = matchedModel;
+    }
+    return next;
+  } catch (error) {
+    if (!shouldUseLegacyModelFallback(configOptions, legacyModels)) {
+      throw error;
+    }
+    await requestLegacySetModel(agent, sessionId, matchedModel);
+    return { ...parsed, currentModel: matchedModel };
+  }
+}
+
+function isAuthenticationError(error: unknown): boolean {
+  const record =
+    error && typeof error === 'object'
+      ? (error as { message?: unknown; code?: unknown })
+      : undefined;
+  const message =
+    error instanceof Error
+      ? error.message
+      : typeof record?.message === 'string'
+        ? record.message
+        : String(error);
+  return (
+    /authentication required|auth(?:entication)?[_ ]required|not authenticated|未登录|鉴权/i.test(
+      message,
+    ) || record?.code === -32000
+  );
 }
 
 export class AcpAdapter implements ExternalAgentAdapter {
@@ -142,18 +220,21 @@ export class AcpAdapter implements ExternalAgentAdapter {
         cwd: probeCwd,
         mcpServers: [],
       });
-      let parsed = parseAcpConfigOptions(created.configOptions);
+      const legacyModels = (created as SessionResponseWithLegacyModels).models ?? undefined;
+      let parsed = parseAcpConfigOptions(created.configOptions, legacyModels);
 
       if (preferredModel && parsed.models.length > 0) {
         const matched = matchModelChoice(parsed.models, preferredModel);
         if (matched && matched !== parsed.currentModel) {
           try {
-            const updated = await agent.request(methods.agent.session.setConfigOption, {
-              sessionId: created.sessionId,
-              configId: 'model',
-              value: matched,
-            });
-            parsed = parseAcpConfigOptions(updated.configOptions);
+            parsed = await applySessionModelChoice(
+              agent,
+              created.sessionId,
+              matched,
+              parsed,
+              created.configOptions,
+              legacyModels,
+            );
           } catch {
             // Keep baseline options if setting preferredModel fails
           }
@@ -177,17 +258,34 @@ export class AcpAdapter implements ExternalAgentAdapter {
       };
       return this.cachedProbe;
     } catch (error) {
+      const authProbeError = this.formatAuthProbeError(error);
       this.cachedProbe = {
         installed: true,
         resolvedExecutable,
-        connected: this.isConnected(),
+        connected: authProbeError ? true : this.isConnected(),
         models: [],
         reasoningOptions: [],
-        error: error instanceof Error ? error.message : String(error),
+        error: authProbeError ?? (error instanceof Error ? error.message : String(error)),
         probedAt: Date.now(),
       };
       return this.cachedProbe;
     }
+  }
+
+  private formatAuthProbeError(error: unknown): string | undefined {
+    const init = this.client.getInitializeResponse();
+    if (!init?.authMethods?.length || !isAuthenticationError(error)) {
+      return undefined;
+    }
+
+    const agentName = init.agentInfo?.name ?? this.config.name;
+    const agentVersion = init.agentInfo?.version;
+    const agentLabel = agentVersion ? `${agentName} ${agentVersion}` : agentName;
+    const isQoder = /qoder/i.test(`${agentName} ${this.config.id} ${this.config.command}`);
+    const loginHint = isQoder
+      ? '请运行登录命令（如 qodercli login / qoderclicn login）或设置 QODER_PERSONAL_ACCESS_TOKEN 后刷新探测。'
+      : '请先完成该 Agent 的登录/授权后刷新探测。';
+    return `${isQoder ? 'Qoder ACP' : 'ACP'} 已连接 (${agentLabel})，但尚未完成登录鉴权 (Authentication required)。${loginHint}`;
   }
 
   async runTurn(
@@ -199,6 +297,8 @@ export class AcpAdapter implements ExternalAgentAdapter {
 
     let sessionId = request.sessionId;
     let parsedConfig: ParsedConfigOptions = { models: [], reasoningOptions: [] };
+    let sessionConfigOptions: SessionConfigOption[] | null | undefined;
+    let legacyModels: LegacyAcpSessionModels | undefined;
 
     if (!sessionId) {
       const created = await agent.request(methods.agent.session.new, {
@@ -207,7 +307,9 @@ export class AcpAdapter implements ExternalAgentAdapter {
       });
       sessionId = created.sessionId;
       this.client.markSessionActive(sessionId);
-      parsedConfig = parseAcpConfigOptions(created.configOptions);
+      sessionConfigOptions = created.configOptions;
+      legacyModels = (created as SessionResponseWithLegacyModels).models ?? undefined;
+      parsedConfig = parseAcpConfigOptions(sessionConfigOptions, legacyModels);
     } else if (!this.client.hasActiveSession(sessionId)) {
       const caps = this.client.getInitializeResponse()?.agentCapabilities?.sessionCapabilities;
       if (caps?.resume) {
@@ -217,7 +319,9 @@ export class AcpAdapter implements ExternalAgentAdapter {
           mcpServers: [],
         });
         this.client.markSessionActive(sessionId);
-        parsedConfig = parseAcpConfigOptions(resumed.configOptions);
+        sessionConfigOptions = resumed.configOptions;
+        legacyModels = (resumed as SessionResponseWithLegacyModels).models ?? undefined;
+        parsedConfig = parseAcpConfigOptions(sessionConfigOptions, legacyModels);
       } else {
         throw new Error(`ACP agent "${this.config.id}" does not support session/resume for ${sessionId}`);
       }
@@ -241,12 +345,14 @@ export class AcpAdapter implements ExternalAgentAdapter {
         );
       }
       if (matchedModel !== parsedConfig.currentModel) {
-        const updated = await agent.request(methods.agent.session.setConfigOption, {
+        parsedConfig = await applySessionModelChoice(
+          agent,
           sessionId,
-          configId: 'model',
-          value: matchedModel,
-        });
-        parsedConfig = parseAcpConfigOptions(updated.configOptions);
+          matchedModel,
+          parsedConfig,
+          sessionConfigOptions,
+          legacyModels,
+        );
       }
     }
 
@@ -268,7 +374,7 @@ export class AcpAdapter implements ExternalAgentAdapter {
             configId: 'reasoning_effort',
             value: matchedEffort,
           });
-          parsedConfig = parseAcpConfigOptions(updated.configOptions);
+          parsedConfig = parseAcpConfigOptions(updated.configOptions, legacyModels);
         }
       }
     }

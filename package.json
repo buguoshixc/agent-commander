@@ -7,8 +7,13 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "build": "node scripts/build.mjs",
+    "build:qoder": "node scripts/build.mjs && node scripts/build-qoder-plugin.mjs",
     "install:plugin": "node scripts/build.mjs && node scripts/install-plugin.mjs",
-    "smoke:dsh": "tsx scripts/smoke-dsh.mjs"
+    "install:qoder": "node scripts/build.mjs && node scripts/build-qoder-plugin.mjs && node scripts/install-qoder-plugin.mjs",
+    "install:qoder:cn": "node scripts/build.mjs && node scripts/build-qoder-plugin.mjs && node scripts/install-qoder-plugin.mjs --edition cn",
+    "install:qoder:global": "node scripts/build.mjs && node scripts/build-qoder-plugin.mjs && node scripts/install-qoder-plugin.mjs --edition global",
+    "smoke:dsh": "tsx scripts/smoke-dsh.mjs",
+    "smoke:qoder": "node scripts/smoke-qoder.mjs"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "1.4.0",

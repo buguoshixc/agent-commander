@@ -107,6 +107,47 @@ describe('evaluatePermission', () => {
     expect(gitHookWrite.riskLevel).toBe('high');
   });
 
+  it('classifies Qoder and Claude style PascalCase/camelCase tool names', () => {
+    const readTools = ['ReadFile', 'WebSearch', 'WebFetch', 'ListDirectory', 'ViewFile'];
+    for (const toolName of readTools) {
+      const res = evaluatePermission({
+        tier: 'workspace-write',
+        workspaceRoot: WORKSPACE,
+        toolName,
+        rawInput:
+          toolName === 'WebSearch' || toolName === 'WebFetch'
+            ? { query: 'qoder' }
+            : { path: path.join(WORKSPACE, 'README.md') },
+      });
+      expect(res.action).toBe('allow');
+      expect(res.reason).toContain('只读工具自动放行');
+    }
+
+    const writeTools = ['MultiEdit', 'NotebookEdit', 'ApplyPatch', 'WriteFile', 'DeleteFile'];
+    for (const toolName of writeTools) {
+      const res = evaluatePermission({
+        tier: 'workspace-write',
+        workspaceRoot: WORKSPACE,
+        toolName,
+        rawInput: { path: path.join(WORKSPACE, 'src', 'feature.ts') },
+      });
+      expect(res.action).toBe('allow');
+      expect(res.reason).toContain('文件修改自动放行');
+    }
+
+    const execTools = ['RunShell', 'run_shell', 'ExecuteCommand'];
+    for (const toolName of execTools) {
+      const res = evaluatePermission({
+        tier: 'workspace-write',
+        workspaceRoot: WORKSPACE,
+        toolName,
+        rawInput: { command: 'npm test' },
+      });
+      expect(res.action).toBe('allow');
+      expect(res.reason).toContain('自动放行常规命令');
+    }
+  });
+
   it('flags high-risk shell commands for confirmation across ALL tiers including full-access', () => {
     const dangerousCommands = [
       'rm -rf ./dist',

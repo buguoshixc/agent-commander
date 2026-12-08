@@ -1,0 +1,99 @@
+# Agent Commander（Qoder / Qoder CN 插件）
+
+以总指挥官模式调度外部编码 Agent：Qoder 负责需求澄清、只读探索、任务拆解、Diff 审查与最终汇报，具体的编码、重构、调试、测试与命令执行通过 `commander` MCP 服务派发给 DSH、Qoder 桌面端、Qoder CLI、Claude Code、Codex、OpenCode、Gemini CLI 等 Worker；配合分级权限审批与 Git Worktree 隔离，避免多个 Worker 互相覆盖工作区。
+
+## 前置条件
+
+- **Node.js 22+**：Qoder 通过 `node` 启动包内的 MCP 服务（`dist/server/index.mjs`）。
+- **Git**：Worktree 隔离、Diff 审查与合并需要。
+- **Qoder 或 Qoder CN**（桌面端 / CLI 均可）。
+- 至少一个可用 Worker。没有外部 Agent 时可关闭指挥模式，由 Qoder 自己完成工作。
+
+## 安装
+
+### 方式一：仓库内构建并本地安装（推荐）
+
+```bash
+npm install
+npm run install:qoder      # 构建 + 打包 + 安装（自动选择配置目录，默认 ~/.qoder）
+npm run install:qoder:cn   # 安装到 Qoder CN：~/.qoder-cn
+npm run install:qoder:global
+```
+
+只打包、不安装时可执行 `npm run build && npm run build:qoder`，产物为 `dist/qoder-plugin/` 与 `dist/agent-commander-qoder-<version>.zip`。
+
+`install:qoder*` 会完成三件事，且只写这三处：
+
+1. 复制插件到 `<配置目录>/plugins/cache/local/agent-commander/<version>/`；
+2. 在 `<配置目录>/plugins/installed_plugins_v2.json` 中注册 `agent-commander@local`（保留 `version: 2` 与所有已有插件）；
+3. 在 `<配置目录>/settings.json` 中设置 `enabledPlugins["agent-commander@local"] = true`（保留其它全部配置、providers 与已启用插件）。
+
+`<配置目录>/plugins/data/` 不会被改动，升级不会丢失任务与配置状态。
+
+可选参数：
+
+```bash
+node scripts/install-qoder-plugin.mjs --edition cn|global
+node scripts/install-qoder-plugin.mjs --config-dir "/path/to/.qoder"
+node scripts/install-qoder-plugin.mjs --dry-run   # 只打印将要写入的路径与 JSON，不落盘
+```
+
+配置目录解析优先级：`--config-dir` → `--edition cn`（`QODERCN_CONFIG_DIR` 或 `~/.qoder-cn`）/ `--edition global`（`QODER_CONFIG_DIR` 或 `~/.qoder`）→ 自动探测（`QODER_CONFIG_DIR` → `QODERCN_CONFIG_DIR` → 存在 `~/.qoder-cn` 则用它 → 否则 `~/.qoder`）。
+
+### 方式二：交给 Qoder CLI 安装打包目录
+
+```bash
+npm run build && npm run build:qoder
+qoder plugins install ./dist/qoder-plugin
+# Qoder CN CLI：
+qoderclicn plugins install ./dist/qoder-plugin
+```
+
+看到 `Plugin "agent-commander@local" installed successfully. Run /plugins reload to apply.` 即安装成功。
+
+### 方式三：离线 ZIP 分发
+
+`npm run build && npm run build:qoder` 会产出 `dist/agent-commander-qoder-<version>.zip`。压缩包内 `.qoder-plugin/plugin.json`、`.mcp.json`、`dist/server/index.mjs`、`dist/ui/commander.html` 均直接位于根目录（没有外层包装目录），解压后即可用方式二安装。
+
+## 打开控制面板
+
+- 左侧边栏 **More → Agent Commander**
+- 会话右侧边栏 **+ → Apps → Agent Commander**
+- 对话中输入 `/commander`，或直接说“打开 Agent Commander 面板 / 检查已安装的外部 Agent”
+- 也可以让 Qoder 直接调用 `open_commander_panel` 工具
+
+> 安装或更新插件后，请**新建会话或重启 Qoder**（CLI 中可执行 `/plugins reload`）再打开面板。
+
+## 面板里能做什么
+
+- **指挥模式**（`commanderEnabled`）：开启后 Qoder 只做规划与审查，实现类工作交给 Worker。
+- **默认权限**：`read-only` / `workspace-write` / `full-access`；越界写入与高危命令会暂停为 `waiting_approval`，需要你确认“允许一次”或“拒绝”。
+- **Agent 与模型**：选择默认 Worker、模型与推理强度，刷新探测，或注册自定义 ACP（JSON-RPC stdio）/ CLI Agent。
+- **运行看板**：查看运行中的任务、变更文件、统一 Diff，并执行合并、同会话返工或丢弃。
+
+## 文件位置
+
+| 内容 | 路径 |
+| --- | --- |
+| 插件文件 | `<配置目录>/plugins/cache/local/agent-commander/<version>/` |
+| 安装注册表 | `<配置目录>/plugins/installed_plugins_v2.json` |
+| 启用开关 | `<配置目录>/settings.json` 的 `enabledPlugins` |
+| 持久化数据 | `<配置目录>/plugins/data/agent-commander/`（`QODER_PLUGIN_DATA` 优先） |
+
+Qoder 的配置目录是 `~/.qoder`，Qoder CN 是 `~/.qoder-cn`。
+
+## 卸载
+
+```bash
+qoder plugins uninstall agent-commander        # Qoder CN：qoderclicn plugins uninstall agent-commander
+```
+
+手动卸载时删除 `<配置目录>/plugins/cache/local/agent-commander/`，并移除 `installed_plugins_v2.json` 与 `settings.json` 中 `agent-commander@local` 的条目；`plugins/data/agent-commander/` 可按需保留或删除。
+
+## 验证与排错
+
+- 协议自检：`npm run build && npm run build:qoder && npm run smoke:qoder`（校验 MCP App 资源、面板入口、工具调用与 `qoder-desktop` / `qoder-cli` 预设）。
+- 面板没出现：先 `/plugins reload` 或重启；再执行 `qoder plugins list` 确认 `agent-commander@local` 已注册且启用。
+- 插件被“静默丢弃”：Qoder 对非法条目不会报错，只需确认两处 JSON 的键名都是 `agent-commander@local`（不是裸名）。
+- MCP 服务无法启动：手动执行 `node dist/qoder-plugin/dist/server/index.mjs --host=qoder --data-dir=<临时目录>` 查看报错，通常是 `node` 不在 PATH 或插件目录缺少 `dist/server/index.mjs`。
+- Qoder 日志：`~/.qoder/logs/`（Qoder CN：`~/.qoder-cn/logs/`）。

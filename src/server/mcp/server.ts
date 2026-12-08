@@ -31,6 +31,46 @@ import {
 
 export const PANEL_URI = 'ui://agent-commander/panel.html';
 
+/**
+ * Shared UI resource metadata. Qoder reads display-mode capabilities from
+ * `_meta["qoder/ui"]` on the resource *content* item, while Antigravity reads
+ * `_meta.ui` from the resource listing — both are declared here.
+ */
+const PANEL_RESOURCE_UI_META = {
+  ui: { prefersBorder: false },
+  'qoder/ui': {
+    availableDisplayModes: ['inline', 'fullscreen'],
+    preferredDisplayMode: 'fullscreen',
+  },
+};
+
+const OPEN_PANEL_TOOL_META = {
+  ui: {
+    resourceUri: PANEL_URI,
+  },
+  'com.google.antigravity/ui': {
+    entrypoints: [
+      { type: 'aux_pane', title: 'Agent Commander' },
+      { type: 'global', title: 'Agent Commander' },
+    ],
+  },
+  'qoder/ui': {
+    entrypoints: [{ type: 'global' }, { type: 'thread' }],
+  },
+};
+
+const SETTINGS_TOOL_META = {
+  ui: {
+    resourceUri: PANEL_URI,
+    visibility: ['app'] as Array<'app' | 'model'>,
+  },
+  'qoder/ui': {
+    entrypoints: [{ type: 'settings' }],
+  },
+};
+
+const READ_ONLY_ANNOTATIONS = { readOnlyHint: true };
+
 function compactTaskForModel(task: TaskRecord): Record<string, unknown> {
   return {
     taskId: task.taskId,
@@ -138,11 +178,7 @@ export function createCommanderMcpServer(deps: {
     PANEL_URI,
     {
       description: 'Unified Agent Commander side-pane and sidebar dashboard.',
-      _meta: {
-        ui: {
-          prefersBorder: false,
-        },
-      },
+      _meta: PANEL_RESOURCE_UI_META,
     },
     async () => ({
       contents: [
@@ -150,6 +186,8 @@ export function createCommanderMcpServer(deps: {
           uri: PANEL_URI,
           mimeType: RESOURCE_MIME_TYPE,
           text: await resolvePanelHtml(),
+          // Qoder placeholders/entrypoints read display modes from the resource content.
+          _meta: PANEL_RESOURCE_UI_META,
         },
       ],
     }),
@@ -161,8 +199,9 @@ export function createCommanderMcpServer(deps: {
     {
       title: 'List External Agents',
       description:
-        'Check commander mode status, default permission tier, installed external agents (DSH and others), live available models/reasoning options, and active tasks.',
+        'Check commander mode status, default permission tier, installed external agents (DSH, Qoder Desktop / Qoder CN, and other ACP or CLI agents), live available models/reasoning options, and active tasks.',
       inputSchema: ListAgentsInputSchema,
+      annotations: READ_ONLY_ANNOTATIONS,
     },
     async (args) => {
       const settings = configStore.getSettings();
@@ -211,7 +250,7 @@ export function createCommanderMcpServer(deps: {
     {
       title: 'Dispatch Task to External Agent',
       description:
-        'Delegate a coding, refactoring, debugging, or shell task to an external agent (such as DSH). Supports hybrid async wait (waitMs=0 for parallel fan-out), Git worktree isolation, model overrides, and multi-turn sessionId follow-ups.',
+        'Delegate a coding, refactoring, debugging, or shell task to an external agent (such as DSH, Qoder Desktop / Qoder CN, or another ACP or CLI worker). Supports hybrid async wait (waitMs=0 for parallel fan-out), Git worktree isolation, model overrides, and multi-turn sessionId follow-ups.',
       inputSchema: DispatchTaskInputSchema,
     },
     async (args) => {
@@ -247,6 +286,7 @@ export function createCommanderMcpServer(deps: {
       description:
         'Non-blocking status check for one task or all recent tasks and pending approvals.',
       inputSchema: GetTaskStatusInputSchema,
+      annotations: READ_ONLY_ANNOTATIONS,
     },
     async (args) => {
       if (args.taskId) {
@@ -323,6 +363,7 @@ export function createCommanderMcpServer(deps: {
       description:
         'Review changed files and unified git diff produced by an external agent task before merging or requesting rework.',
       inputSchema: InspectTaskDiffInputSchema,
+      annotations: READ_ONLY_ANNOTATIONS,
     },
     async (args) => {
       const res = await taskManager.inspectTaskDiff(args.taskId, {
@@ -389,17 +430,8 @@ export function createCommanderMcpServer(deps: {
       description:
         'Open the interactive Agent Commander control panel to switch permission tier, configure agents/models, monitor workers, and handle approvals.',
       inputSchema: OpenCommanderPanelInputSchema.shape,
-      _meta: {
-        ui: {
-          resourceUri: PANEL_URI,
-        },
-        'com.google.antigravity/ui': {
-          entrypoints: [
-            { type: 'aux_pane', title: 'Agent Commander' },
-            { type: 'global', title: 'Agent Commander' },
-          ],
-        },
-      },
+      annotations: READ_ONLY_ANNOTATIONS,
+      _meta: OPEN_PANEL_TOOL_META,
     },
     async (args) => {
       const state = await taskManager.getDashboardState({ cwd: args.cwd });
@@ -418,6 +450,36 @@ export function createCommanderMcpServer(deps: {
     },
   );
 
+  // Qoder plugin "Configure" entrypoint. Qoder requires an empty input schema and
+  // routes `_meta["qoder/ui"].entrypoints = [{ type: "settings" }]` here.
+  registerAppTool(
+    server,
+    'app_commander_settings',
+    {
+      title: 'Agent Commander Settings',
+      description:
+        'Open Agent Commander configuration view (agents, models, permissions, and worktree defaults).',
+      inputSchema: {},
+      annotations: READ_ONLY_ANNOTATIONS,
+      _meta: SETTINGS_TOOL_META,
+    },
+    async () => {
+      const state = await taskManager.getDashboardState();
+      const summary = [
+        `Agent Commander settings (defaultAgent=${state.settings.defaultAgentId}, defaultPermission=${state.settings.defaultPermission}, autoWorktree=${state.settings.autoWorktree})`,
+        `agents=${state.agents.length} tasks=${state.tasks.length} pendingApprovals=${state.pendingApprovals.length}`,
+        'Open the panel and switch to the "Agent 与模型" tab to edit agents, models, permissions, and worktree defaults.',
+      ].join('\n');
+      return {
+        content: [{ type: 'text', text: summary }],
+        structuredContent: {
+          ...state,
+          initialTab: 'agents',
+        } as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
   // 3. App-only tools (hidden from model, callable only by the UI iframe)
   const APP_ONLY_META = {
     ui: {
@@ -432,6 +494,7 @@ export function createCommanderMcpServer(deps: {
       title: 'App Get Dashboard State',
       description: 'Fetch latest commander settings, agents, tasks, and pending approvals.',
       inputSchema: AppGetStateInputSchema.shape,
+      annotations: READ_ONLY_ANNOTATIONS,
       _meta: APP_ONLY_META,
     },
     async (args) => {
@@ -620,6 +683,7 @@ export function createCommanderMcpServer(deps: {
       title: 'App Get Task Diff',
       description: 'Fetch detailed diff for a task inside the UI modal.',
       inputSchema: InspectTaskDiffInputSchema.shape,
+      annotations: READ_ONLY_ANNOTATIONS,
       _meta: APP_ONLY_META,
     },
     async (args) => {

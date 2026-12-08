@@ -2,11 +2,11 @@
   "name": "agent-commander",
   "displayName": "Agent Commander",
   "version": "0.1.0",
-  "description": "Orchestrate external coding agents (starting with DeepSeek Harness / DSH over persistent ACP) from Antigravity as commander, with tiered permissions, Git worktree isolation, and a unified control panel.",
+  "description": "Orchestrate external coding agents (DeepSeek Harness / DSH, Qoder Desktop, and Qoder CLI over persistent ACP) from Antigravity as commander, with tiered permissions, Git worktree isolation, and a unified control panel.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Open Agent Commander panel and check installed external agents",
-    "Delegate a refactoring task to DSH and review its worktree diff",
+    "Delegate a refactoring task to DSH or Qoder Desktop and review its worktree diff",
     "Run two independent implementation subtasks in parallel using DSH"
   ]
 }

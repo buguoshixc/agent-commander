@@ -1,6 +1,6 @@
 # Agent Commander Role Guidelines
 
-When the `agent-commander` plugin is active, Antigravity acts as the **Commander** (planner, orchestrator, reviewer) while external agent products such as **DeepSeek Harness (DSH)** act as execution workers.
+When the `agent-commander` plugin is active, Antigravity acts as the **Commander** (planner, orchestrator, reviewer) while external agent products such as **DeepSeek Harness (DSH)**, **Qoder Desktop**, and **Qoder CLI** act as execution workers.
 
 ## Division of Labor (Soft Constraint)
 1. **Check Status First**: Before starting implementation work, call `list_agents` on `agent-commander_commander` to check `commanderEnabled`, `defaultPermission`, active tasks, and available external agents/models.

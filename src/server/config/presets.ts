@@ -2,6 +2,10 @@ import { constants as fsConstants, existsSync } from 'node:fs';
 import { access, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { AgentConfig } from '../../shared/types.js';
+import {
+  discoverQoderDesktopRuntime,
+  isQoderDesktopCommand,
+} from './qoder-discovery.js';
 
 export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
   {
@@ -30,6 +34,26 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
       outputFormat: 'ndjson',
       sessionIdField: 'sessionId',
     },
+  },
+  {
+    id: 'qoder-desktop',
+    name: 'Qoder Desktop (ACP)',
+    description: 'Local Qoder / Qoder CN Desktop bundled runtime over persistent ACP (--acp).',
+    protocol: 'acp',
+    command: 'qoder-desktop',
+    args: ['--acp'],
+    enabled: true,
+    builtin: true,
+  },
+  {
+    id: 'qoder-cli',
+    name: 'Qoder CLI (ACP)',
+    description: 'Standalone Qoder CLI / Qoder CLI CN over persistent ACP (qodercli / qoderclicn --acp).',
+    protocol: 'acp',
+    command: 'qodercli',
+    args: ['--acp'],
+    enabled: true,
+    builtin: true,
   },
   {
     id: 'claude-acp',
@@ -181,39 +205,87 @@ export async function resolveNpmCmdShim(cmdPath: string): Promise<string | undef
   }
 }
 
+async function resolveQoderCliFallback(command: string): Promise<string | undefined> {
+  if (command.trim().toLowerCase() !== 'qodercli') {
+    return undefined;
+  }
+  return findExecutableOnPath('qoderclicn');
+}
+
 export async function detectCommand(command: string): Promise<CommandDetectionResult> {
   const found = await findExecutableOnPath(command);
-  if (!found) {
-    return { installed: false };
+  if (found) {
+    const shimEntry = await resolveNpmCmdShim(found);
+    return {
+      installed: true,
+      resolvedExecutable: shimEntry ?? found,
+    };
   }
-  const shimEntry = await resolveNpmCmdShim(found);
-  return {
-    installed: true,
-    resolvedExecutable: shimEntry ?? found,
-  };
+
+  if (isQoderDesktopCommand(command)) {
+    const discovered = await discoverQoderDesktopRuntime();
+    if (discovered) {
+      return {
+        installed: true,
+        resolvedExecutable: discovered.runtimePath,
+      };
+    }
+  }
+
+  const fallback = await resolveQoderCliFallback(command);
+  if (fallback) {
+    const shimEntry = await resolveNpmCmdShim(fallback);
+    return {
+      installed: true,
+      resolvedExecutable: shimEntry ?? fallback,
+    };
+  }
+
+  return { installed: false };
+}
+
+function hasConfigDirArg(args: string[]): boolean {
+  return args.some((arg) => arg === '--config-dir' || arg.startsWith('--config-dir='));
 }
 
 export async function resolveSpawnSpec(command: string, args: string[]): Promise<SpawnSpec> {
   const found = await findExecutableOnPath(command);
-  if (!found) {
+
+  if (!found && isQoderDesktopCommand(command)) {
+    const discovered = await discoverQoderDesktopRuntime();
+    if (discovered) {
+      const finalArgs = [...args];
+      if (discovered.configDir && !hasConfigDirArg(finalArgs)) {
+        finalArgs.push('--config-dir', discovered.configDir);
+      }
+      return {
+        executable: process.execPath,
+        args: [discovered.runtimePath, ...finalArgs],
+        resolvedFrom: discovered.source,
+      };
+    }
+  }
+
+  const resolved = found ?? (await resolveQoderCliFallback(command));
+  if (!resolved) {
     throw new Error(`Command not found on PATH: ${command}`);
   }
-  const shimEntry = await resolveNpmCmdShim(found);
+  const shimEntry = await resolveNpmCmdShim(resolved);
   if (shimEntry) {
     return {
       executable: process.execPath,
       args: [shimEntry, ...args],
-      resolvedFrom: found,
+      resolvedFrom: resolved,
     };
   }
-  if (/\.(?:mjs|cjs|js)$/i.test(found)) {
+  if (/\.(?:mjs|cjs|js)$/i.test(resolved)) {
     return {
       executable: process.execPath,
-      args: [found, ...args],
+      args: [resolved, ...args],
     };
   }
   return {
-    executable: found,
+    executable: resolved,
     args: [...args],
   };
 }

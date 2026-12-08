@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "commander": {
+      "command": "node",
+      "args": [
+        "${QODER_PLUGIN_ROOT}/dist/server/index.mjs",
+        "--host=qoder"
+      ],
+      "env": {
+        "NODE_USE_ENV_PROXY": "0"
+      },
+      "timeout": 180000
+    }
+  }
+}
