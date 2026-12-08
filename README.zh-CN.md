@@ -97,21 +97,44 @@ qoderclicn plugins install ./dist/qoder-plugin
 
 ### 作为 Agy Powertools 伴生插件安装
 
-如果你已安装 [Agy Powertools](https://github.com/WhiteBr1ck/agy-powertools)（`v2.20.0-beta+`），可以将本仓库提供的独立伴生适配器（`agy-powertools-mods-agent-commander`）并排安装到 `~/.gemini/config/plugins/`，直接在 Powertools 原生子智能体模型选择器与官方 MCP 中调用本机的 **DSH、Qoder Desktop/CLI、OpenCode、Gemini CLI**（`mod:agent-commander::*`）：
+如果你已安装 [Agy Powertools](https://github.com/WhiteBr1ck/agy-powertools)（`v2.20.0-beta+`），可以将本仓库提供的独立伴生适配器（`agy-powertools-mods-agent-commander`）并排安装到 `~/.gemini/config/plugins/`，直接在 Powertools 原生子智能体模型选择器与官方 MCP 中调用本机的 **DSH、Qoder Desktop/CLI、OpenCode、Gemini CLI**（`mod:agent-commander::*`）。
+
+#### 方式一：下载预构建 Release ZIP（推荐，免 `npm install`）
+
+1. 前往 [GitHub Releases](https://github.com/buguoshixc/agent-commander/releases/latest) 下载 `agy-powertools-mods-agent-commander-<version>.zip` 与对应的 `agy-powertools-mods-agent-commander-<version>.zip.sha256`（例如 `0.1.0`）。
+2. 校验 SHA-256 指纹：
+   ```powershell
+   # Windows PowerShell
+   Get-FileHash -Algorithm SHA256 .\agy-powertools-mods-agent-commander-0.1.0.zip
+   Get-Content .\agy-powertools-mods-agent-commander-0.1.0.zip.sha256
+   ```
+   ```bash
+   # Linux / macOS
+   sha256sum -c agy-powertools-mods-agent-commander-0.1.0.zip.sha256
+   # macOS 也可用: shasum -a 256 -c agy-powertools-mods-agent-commander-0.1.0.zip.sha256
+   ```
+3. 该 ZIP 压缩包根目录直接包含 `plugin.json`、`subagent-adapter.json`、`LICENSE` 与 `dist/adapter.mjs`（扁平结构），请将压缩包内容直接解压**到** `~/.gemini/config/plugins/agy-powertools-mods-agent-commander/` 目录内（注意不要直接解压到 `~/.gemini/config/plugins/` 散落存放）。
+4. 可选：预热 ACP 模型列表缓存（将冷启动探测结果写入伴生插件私有缓存）：
+   ```bash
+   node ~/.gemini/config/plugins/agy-powertools-mods-agent-commander/dist/adapter.mjs warmup
+   ```
+
+或把下面这段 Prompt 发给 Agent 自动下载校验并安装：
+
+```text
+请帮我安装 Agent Commander 的 Agy Powertools 伴生插件（agy-powertools-mods-agent-commander，仓库：https://github.com/buguoshixc/agent-commander）：
+1. 检查本机 `node`（22+）是否可用，并优先从 https://github.com/buguoshixc/agent-commander/releases/latest 下载最新的 `agy-powertools-mods-agent-commander-*.zip` 与对应的 `*.zip.sha256` 文件。
+2. 校验 ZIP 文件的 SHA-256 摘要与 `.sha256` 文件完全一致后，将压缩包内容直接解压到 `~/.gemini/config/plugins/agy-powertools-mods-agent-commander/`（注意该 ZIP 根目录即为插件根目录；绝不修改 `agy-powertools/`、`app.asar` 或 `~/.gemini/config/config.json`）。仅当离线或 Release 下载失败时，才回退为克隆 https://github.com/buguoshixc/agent-commander.git 到临时目录并执行 `npm install`、`npm run install:powertools` 与 `npm run smoke:powertools`，随后清理临时目录。
+3. 核对 `~/.gemini/config/plugins/agy-powertools-mods-agent-commander/` 中存在 `plugin.json`、`subagent-adapter.json`、`LICENSE` 与 `dist/adapter.mjs`；可选执行 `node ~/.gemini/config/plugins/agy-powertools-mods-agent-commander/dist/adapter.mjs warmup` 预热模型缓存。
+4. 引导我打开 Antigravity -> Powertools -> 设置 -> 高级功能 -> 插件的插件，在 `Agent Commander ACP Bridge` 卡片中开启「启用为子智能体后端」。
+```
+
+#### 方式二：从源码构建安装（开发者）
 
 ```bash
 npm install
 npm run install:powertools   # 构建并安装到 ~/.gemini/config/plugins/agy-powertools-mods-agent-commander/
-```
-
-或把下面这段 Prompt 发给 Agent 自动构建安装：
-
-```text
-请帮我安装 Agent Commander 的 Agy Powertools 伴生插件（agy-powertools-mods-agent-commander，仓库：https://github.com/buguoshixc/agent-commander.git）：
-1. 检查本机 `git`、`node`（22+）与 `npm` 是否可用。
-2. 将 https://github.com/buguoshixc/agent-commander.git 克隆到临时目录，执行 `npm install`、`npm run install:powertools` 与 `npm run smoke:powertools`，将伴生插件并排安装到 `~/.gemini/config/plugins/agy-powertools-mods-agent-commander/`（绝不修改 `agy-powertools/`、`app.asar` 或 `~/.gemini/config/config.json`），随后清理临时目录。
-3. 核对目标目录中已生成 `plugin.json`、`subagent-adapter.json`、`LICENSE` 与 `dist/adapter.mjs`。
-4. 引导我打开 Antigravity -> Powertools -> 设置 -> 高级功能 -> 插件的插件，在 Agent Commander ACP Bridge 中开启「启用为子智能体后端」。
+npm run smoke:powertools     # 可选：运行 Companion Protocol v1 冒烟验证
 ```
 
 - **和平共存**：与 `agy-powertools` 及完整版 `agent-commander` 互不覆盖；伴生包内不含 `rules/AGENTS.md`，不触碰 Powertools 本体或系统钥匙串。

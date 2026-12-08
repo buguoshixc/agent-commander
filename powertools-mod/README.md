@@ -14,7 +14,7 @@
 
 ### 安装与启用
 
-1. 将发布包解压到 `~/.gemini/config/plugins/agy-powertools-mods-agent-commander/`（或在源码仓库执行 `npm run install:powertools`）。
+1. 从 [GitHub Releases](https://github.com/buguoshixc/agent-commander/releases/latest) 下载 `agy-powertools-mods-agent-commander-<version>.zip` 与对应的 `.sha256` 文件校验哈希后，将压缩包内容（扁平根目录，直接包含 `plugin.json` 与 `dist/adapter.mjs`）解压**到** `~/.gemini/config/plugins/agy-powertools-mods-agent-commander/`（或从源码仓库执行 `npm install` 后运行 `npm run install:powertools`）。
 2. 打开 Antigravity，进入 **Powertools -> 设置 -> 高级功能 -> 插件的插件**。
 3. 在 `Agent Commander ACP Bridge` 卡片弹窗中手动开启 **「启用为子智能体后端」**。
 4. 在子智能体模型选择器左侧栏即可看到 `Agent Commander (ACP)` 及本机已安装的 Agent 模型（如 `dsh/default`、`qoder-desktop/default`）。
@@ -48,10 +48,11 @@ It bridges locally installed **DeepSeek Harness (`dsh`)**, **Qoder Desktop / Qod
 
 ### Installation & Activation
 
-1. Extract the release archive into `~/.gemini/config/plugins/agy-powertools-mods-agent-commander/` (or run `npm run install:powertools` from source).
+1. Download `agy-powertools-mods-agent-commander-<version>.zip` and its `.sha256` checksum from [GitHub Releases](https://github.com/buguoshixc/agent-commander/releases/latest), verify the SHA-256 hash, and extract the flat archive contents directly **into** `~/.gemini/config/plugins/agy-powertools-mods-agent-commander/` (or run `npm install` and `npm run install:powertools` from source).
 2. In Antigravity, open **Powertools -> Settings -> Advanced -> Companion Plugins**.
 3. Open `Agent Commander ACP Bridge` and toggle **Enable as Subagent Backend**.
 4. Select `Agent Commander (ACP)` in the Subagent model picker.
+5. Optional: run `node ~/.gemini/config/plugins/agy-powertools-mods-agent-commander/dist/adapter.mjs warmup` in a terminal to pre-warm the ACP model list cache.
 
 ### Runtime & Security Disclosure
 

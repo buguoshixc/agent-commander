@@ -97,21 +97,44 @@ Subsequently run `/plugins reload` in the Qoder CLI (or start a new session / re
 
 ### Install as an Agy Powertools Companion Mod
 
-If you use [Agy Powertools](https://github.com/WhiteBr1ck/agy-powertools) (`v2.20.0-beta+`), you can install the standalone companion adapter (`agy-powertools-mods-agent-commander`) side-by-side in `~/.gemini/config/plugins/` to route `mod:agent-commander::*` calls (DSH, Qoder Desktop/CLI, OpenCode, Gemini CLI) directly through Powertools' native Subagents UI and official MCP:
+If you use [Agy Powertools](https://github.com/WhiteBr1ck/agy-powertools) (`v2.20.0-beta+`), you can install the standalone companion adapter (`agy-powertools-mods-agent-commander`) side-by-side in `~/.gemini/config/plugins/` to route `mod:agent-commander::*` calls (DSH, Qoder Desktop/CLI, OpenCode, Gemini CLI) directly through Powertools' native Subagents UI and official MCP.
+
+#### Option 1: Prebuilt Release ZIP (Recommended, zero `npm install`)
+
+1. Download `agy-powertools-mods-agent-commander-<version>.zip` and `agy-powertools-mods-agent-commander-<version>.zip.sha256` (e.g., `0.1.0`) from [GitHub Releases](https://github.com/buguoshixc/agent-commander/releases/latest).
+2. Verify the SHA-256 checksum:
+   ```powershell
+   # Windows PowerShell
+   Get-FileHash -Algorithm SHA256 .\agy-powertools-mods-agent-commander-0.1.0.zip
+   Get-Content .\agy-powertools-mods-agent-commander-0.1.0.zip.sha256
+   ```
+   ```bash
+   # Linux / macOS
+   sha256sum -c agy-powertools-mods-agent-commander-0.1.0.zip.sha256
+   # macOS fallback: shasum -a 256 -c agy-powertools-mods-agent-commander-0.1.0.zip.sha256
+   ```
+3. The archive has a **flat root** (it directly contains `plugin.json`, `subagent-adapter.json`, `LICENSE`, and `dist/adapter.mjs`), so extract its contents directly **into** `~/.gemini/config/plugins/agy-powertools-mods-agent-commander/` (not loosely into `~/.gemini/config/plugins/`).
+4. Optional: pre-warm the ACP model probe cache:
+   ```bash
+   node ~/.gemini/config/plugins/agy-powertools-mods-agent-commander/dist/adapter.mjs warmup
+   ```
+
+Or copy this prompt to an Agent to download, verify, and install the companion mod automatically:
+
+```text
+Please install the Agent Commander companion mod (agy-powertools-mods-agent-commander) from https://github.com/buguoshixc/agent-commander side-by-side with Agy Powertools:
+1. Verify `node` (v22+) is available, then prefer downloading the latest `agy-powertools-mods-agent-commander-*.zip` and matching `*.zip.sha256` from https://github.com/buguoshixc/agent-commander/releases/latest.
+2. Verify that the ZIP SHA-256 hash matches the `.sha256` file, then extract the archive directly into `~/.gemini/config/plugins/agy-powertools-mods-agent-commander/` (the ZIP root is the plugin root; do NOT modify `agy-powertools/`, `app.asar`, or `~/.gemini/config/config.json`). Only if the release download fails or the machine is offline, fall back to cloning https://github.com/buguoshixc/agent-commander.git to a temporary folder, running `npm install`, `npm run install:powertools`, and `npm run smoke:powertools`, then removing the temporary clone.
+3. Verify `plugin.json`, `subagent-adapter.json`, `LICENSE`, and `dist/adapter.mjs` exist inside `~/.gemini/config/plugins/agy-powertools-mods-agent-commander/`, and optionally run `node ~/.gemini/config/plugins/agy-powertools-mods-agent-commander/dist/adapter.mjs warmup`.
+4. Guide me to open Antigravity -> Powertools -> Settings -> Advanced -> Companion Plugins and toggle "Enable as Subagent Backend" on Agent Commander ACP Bridge.
+```
+
+#### Option 2: Build from Source
 
 ```bash
 npm install
 npm run install:powertools   # Builds dist/agy-powertools-mods-agent-commander/ and installs to ~/.gemini/config/plugins/
-```
-
-Or copy this prompt to an Agent to build & install the companion mod automatically:
-
-```text
-Please install the Agent Commander companion mod (agy-powertools-mods-agent-commander) from https://github.com/buguoshixc/agent-commander.git side-by-side with Agy Powertools:
-1. Verify `git`, `node` (22+), and `npm` are available.
-2. Clone https://github.com/buguoshixc/agent-commander.git to a temporary folder, run `npm install` and `npm run install:powertools` to install `~/.gemini/config/plugins/agy-powertools-mods-agent-commander/` (do NOT modify `agy-powertools/`, `app.asar`, or `~/.gemini/config/config.json`), then clean up the temporary clone.
-3. Verify `plugin.json`, `subagent-adapter.json`, `LICENSE`, and `dist/adapter.mjs` exist inside `~/.gemini/config/plugins/agy-powertools-mods-agent-commander/`, and run `npm run smoke:powertools` before cleanup if needed.
-4. Guide me to open Antigravity -> Powertools -> Settings -> Advanced -> Companion Plugins and toggle "Enable as Subagent Backend" on Agent Commander ACP Bridge.
+npm run smoke:powertools     # Optional: verify Companion Protocol v1 behavior
 ```
 
 - **Coexistence**: Runs independently from both `agy-powertools` and full `agent-commander`. Contains no `rules/AGENTS.md` and never touches Powertools files or OS keyrings.
