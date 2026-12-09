@@ -33,6 +33,17 @@
 
 ## 安装方法
 
+### 我该选哪个包？
+
+| 你的场景 | 应该选择 |
+| --- | --- |
+| **Antigravity + Agy Powertools 用户** | 从 [GitHub Releases](https://github.com/buguoshixc/agent-commander/releases/latest) 下载 `agy-powertools-mods-agent-commander-<version>.zip` 与对应的 `*.zip.sha256`（`.sha256` 仅为压缩包的完整性校验指纹文件，不是插件本体）。详见下方[作为 Agy Powertools 伴生插件安装](#作为-agy-powertools-伴生插件安装)。 |
+| **纯 Antigravity 用户**（未装 Powertools，或想要独立控制面板与完整 MCP 工具） | **无需下载任何 Release ZIP**；请直接使用下方[方式一：让 Agent 一键安装（推荐）](#方式一让-agent-一键安装推荐)的 Prompt，或通过源码运行 `npm run install:plugin`。 |
+| **Qoder / Qoder CN 宿主用户** | 从 [GitHub Releases](https://github.com/buguoshixc/agent-commander/releases/latest) 下载 `agent-commander-qoder-<version>.zip`，解压后执行 `qoder plugins install <解压目录>`（Qoder CN 执行 `qoderclicn plugins install <解压目录>`）。**注意：如果你是在 Antigravity 里调用 Qoder 当外部 Worker，不需要下载这个包。** 详见下方[安装为 Qoder / Qoder CN 插件](#安装为-qoder--qoder-cn-插件)。 |
+| `Source code (zip)` / `Source code (tar.gz)` | GitHub 自动生成的纯源码快照，**不包含**编译后的 `dist/` 产物，普通安装无需下载。 |
+
+> 简而言之：装 Powertools 伴生插件选第 1 行；独立使用 Antigravity 选第 2 行；把 Agent Commander 装进 Qoder 宿主选第 3 行；源码快照仅供自行构建，普通用户无需下载。
+
 ### 环境要求
 
 - **Node.js 22+** 与 **npm**
@@ -74,6 +85,16 @@ npm run install:plugin
 ### 安装为 Qoder / Qoder CN 插件
 
 仓库自带原生 Qoder 插件包 `qoder-plugin/`：清单在 `.qoder-plugin/plugin.json`，MCP 服务在 `.mcp.json` 中声明（`${QODER_PLUGIN_ROOT}/dist/server/index.mjs --host=qoder`），并附带 `commander` 技能与 `/commander` 命令。
+
+**预构建 Release ZIP 安装方式（免 `npm install`）**：从 [GitHub Releases](https://github.com/buguoshixc/agent-commander/releases/latest) 下载 `agent-commander-qoder-<version>.zip`（压缩包根目录直接包含 `.qoder-plugin/plugin.json`、`.mcp.json`、`dist/server/index.mjs`、`dist/ui/commander.html`），解压到本地目录后直接执行：
+
+```bash
+qoder plugins install <解压目录>
+# Qoder CN：
+qoderclicn plugins install <解压目录>
+```
+
+> 该包仅用于把 Agent Commander 作为插件安装到 **Qoder / Qoder CN 宿主**中；若你是在 Antigravity 中把 Qoder 当作外部子 Agent 调用，**不需要安装此包**。下面的源码构建方式仍适用于开发或自定义安装。
 
 ```bash
 npm install
