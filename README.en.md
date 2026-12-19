@@ -4,6 +4,8 @@ English | [简体中文](./README.md)
 
 An MCP server/app shipped as an **Antigravity plugin** and a **Qoder / Qoder CN plugin**. It orchestrates external coding agents (DeepSeek Harness / DSH, Qoder Desktop, Qoder CLI, Claude Code, Codex, Gemini CLI, CodeBuddy, Qwen Code, Kimi CLI, Cursor Agent, GitHub Copilot CLI, OpenCode, Kiro, Junie, Goose, Auggie, Mistral Vibe, Cline, Factory Droid, Amp, Devin, OpenHands, Aider, Continue, Crush, Trae Agent, and more — 43 built-in presets including ACP, CLI, and an internal host subagent) from the host agent as commander, with tiered permissions, Git worktree isolation, multi-node workflow orchestration, and a unified control panel.
 
+> **Recommended: install the full plugin for the best experience.** If you use [Agy Powertools](https://github.com/WhiteBr1ck/agy-powertools), the companion adapter (`agy-powertools-mods-agent-commander`) works standalone, but installing the **full Agent Commander plugin** (alone or side-by-side) unlocks the complete visual control panel, per-agent default model/reasoning and quota management, Git Worktree diff review and merge, interactive high-risk approvals, multi-task workflows, and the `antigravity-subagent` internal host subagent (Orchestrator mode).
+
 ## Key Features
 
 - **ACP & CLI Adapters**: Persistent Agent Client Protocol (ACP) JSON-RPC stdio sessions (with `session/resume` and `session/load` fallback) plus multi-dialect NDJSON (`dsh`, `claude`, `codex`, `gemini`, `opencode`, `generic`) headless CLI execution with tier-mapped CLI permission flags and `fallbackCommands` alias resolution.

@@ -4,6 +4,8 @@
 
 这是一个同时以 **Antigravity 插件**和 **Qoder / Qoder CN 插件**形式分发的 MCP 服务/应用：以宿主 Agent 作为**总指挥官（Commander）**，统筹并调度外部编码 Agent（DSH、Qoder 桌面端、Qoder CLI、Claude Code、Codex、Gemini CLI、CodeBuddy、Qwen Code、Kimi CLI、Cursor Agent、GitHub Copilot CLI、OpenCode、Kiro、Junie、Goose、Auggie、Mistral Vibe、Cline、Factory Droid、Amp、Devin、OpenHands、Aider、Continue、Crush、Trae Agent 等，内置 43 个 ACP / CLI / 宿主子代理预设），提供分级权限管控、Git Worktree 隔离、多节点工作流编排以及统一的可视化控制面板。
 
+> **建议安装完整版插件以获得最佳体验**：如果你也在使用 [Agy Powertools](https://github.com/WhiteBr1ck/agy-powertools)，虽然可以单独安装伴生适配器（`agy-powertools-mods-agent-commander`），但仍**强烈建议安装（或并排安装）完整版 Agent Commander 插件**，以解锁完整可视化控制面板、单 Agent 默认模型/推理强度与配额管理、Git Worktree Diff 审查与合并、交互式高危审批、多任务工作流，以及 `antigravity-subagent` 内部宿主子代理（Orchestrator 模式）。
+
 ## 核心特性
 
 - **ACP 与 CLI 双适配器**：支持基于 Agent Client Protocol（ACP）JSON-RPC stdio 的持久化会话（支持 `session/resume` 与 `session/load` 回退），并支持多方言 NDJSON（`dsh`、`claude`、`codex`、`gemini`、`opencode`、`generic`）无头 CLI、权限档位参数映射与 `fallbackCommands` 命令别名回退。
