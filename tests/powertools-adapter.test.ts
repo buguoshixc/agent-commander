@@ -1,7 +1,9 @@
-import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { CliAdapter } from '../src/server/adapters/cli-adapter.js';
 import type {
@@ -12,7 +14,11 @@ import type {
   ExternalAgentAdapter,
 } from '../src/server/adapters/types.js';
 import { BUILTIN_AGENT_PRESETS } from '../src/server/config/presets.js';
-import type { AgentConfig, UsageLedgerEntry } from '../src/shared/types.js';
+import type {
+  AgentConfig,
+  AgentQuotaConfig,
+  UsageLedgerEntry,
+} from '../src/shared/types.js';
 import {
   formatAgentShortLabel,
   type NdjsonEvent,
@@ -21,6 +27,7 @@ import {
   runExecAction,
   runExportAction,
   runProbeAction,
+  runQuotaAction,
   runResetUsageAction,
   runStatsAction,
   toCompanionUsage,
@@ -30,7 +37,74 @@ import {
   resolveReadOnlyCommanderDataDir,
   sortAgentsByCompanionPriority,
 } from '../src/powertools-mod/session-store.js';
-import { readFileSync } from 'node:fs';
+import type { QuotaResponse } from '../src/powertools-mod/adapter-protocol.js';
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const QUOTA_CONTROL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u;
+const QUOTA_FORBIDDEN_DOTS_RE = /[\u00b7\u2022\u2027\u30fb]/u;
+
+function makeQuotaEntry(
+  overrides: Partial<UsageLedgerEntry> & Pick<UsageLedgerEntry, 'id' | 'agentId' | 'timestamp'>,
+): UsageLedgerEntry {
+  return {
+    agentName: overrides.agentId,
+    status: 'completed',
+    startedAt: overrides.timestamp - 1000,
+    durationMs: 1000,
+    activeDurationMs: 1000,
+    approvalWaitMs: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    cachedInputTokens: 0,
+    cachedWriteTokens: 0,
+    thoughtTokens: 0,
+    totalTokens: 0,
+    outputChars: 0,
+    ...overrides,
+  };
+}
+
+function runAdapterEntryCli(
+  args: string[],
+  stdinText: string,
+  env: NodeJS.ProcessEnv,
+  timeoutMs = 30_000,
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(args[0]!, args.slice(1), {
+      cwd: REPO_ROOT,
+      env,
+      shell: false,
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // Ignore kill failures after timeout.
+      }
+      reject(new Error(`Adapter CLI timed out after ${timeoutMs}ms. stderr=${stderr}`));
+    }, timeoutMs);
+    child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
+      stderr += chunk;
+    });
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({ code: code ?? -1, stdout, stderr });
+    });
+    child.stdin.end(stdinText, 'utf8');
+  });
+}
 
 function makeAgent(id: string, name: string, protocol: 'acp' | 'cli' = 'acp'): AgentConfig {
   return {
@@ -56,7 +130,7 @@ function readLedgerEntries(dataDir: string): UsageLedgerEntry[] {
 
 async function writeLedgerLines(
   dataDir: string,
-  entries: Array<Record<string, unknown>>,
+  entries: Array<Record<string, unknown> | UsageLedgerEntry>,
 ): Promise<void> {
   await mkdir(dataDir, { recursive: true });
   await writeFile(
@@ -2040,5 +2114,1113 @@ console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 200,
 
     expect(resolveReadOnlyCommanderDataDir(env, homeDir)).toBe(path.resolve(explicitDir));
     expect(loadReadOnlyAgentConfigs({ env, homeDir }).defaultAgentId).toBe('gemini-acp');
+  });
+});
+
+describe('Powertools Companion Quota Protocol v1', () => {
+  let tempDir: string;
+
+  beforeEach(async () => {
+    tempDir = await mkdtemp(path.join(os.tmpdir(), 'ac-quota-test-'));
+  });
+
+  afterEach(async () => {
+    await rm(tempDir, { recursive: true, force: true });
+  });
+
+  it('declares capabilities.quota=true in subagent-adapter.json while preserving existing capabilities', () => {
+    const manifestPath = path.join(REPO_ROOT, 'powertools-mod', 'subagent-adapter.json');
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+      schemaVersion?: unknown;
+      id?: unknown;
+      capabilities?: Record<string, unknown>;
+    };
+    expect(manifest.schemaVersion).toBe(1);
+    expect(manifest.id).toBe('agent-commander');
+    const capabilities = manifest.capabilities ?? {};
+    expect(capabilities.quota).toBe(true);
+    expect(capabilities.streaming).toBe(true);
+    expect(capabilities.resume).toBe(true);
+    expect(capabilities.images).toBe(false);
+    expect(capabilities.efforts).toEqual([
+      'none',
+      'minimal',
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+    ]);
+    expect(capabilities.permissions).toEqual([
+      'read-only',
+      'workspace-write',
+      'workspace-exec',
+      'full-access',
+    ]);
+  });
+
+  it('returns { available: false } with zero disk writes and zero detection/adapter calls when quotas are absent or pricing-only', async () => {
+    const fixedNow = new Date(2025, 0, 15, 12, 0, 0).getTime();
+    let detectCalls = 0;
+    let adapterCalls = 0;
+    const spyDeps = {
+      detectCommandFn: async () => {
+        detectCalls += 1;
+        return { installed: true };
+      },
+      createAdapter: (cfg: AgentConfig) => {
+        adapterCalls += 1;
+        return new MockAdapter(cfg);
+      },
+      now: () => fixedNow,
+    };
+
+    // No quotas configured at all.
+    const noQuotaDataDir = path.join(tempDir, 'no-quota-mod');
+    const noQuotaCommanderDir = path.join(tempDir, 'no-quota-commander');
+    const noQuotaRes = await runQuotaAction(
+      {
+        protocolVersion: 1,
+        action: 'quota',
+        adapterId: 'agent-commander',
+        modId: 'agy-powertools-mods-agent-commander',
+      },
+      {
+        dataDir: noQuotaDataDir,
+        agentCommanderDataDir: noQuotaCommanderDir,
+        loadCatalog: () => ({
+          agents: [makeAgent('dsh', 'DSH')],
+          defaultAgentId: 'dsh',
+          quotas: {},
+        }),
+        ...spyDeps,
+      },
+    );
+    expect(noQuotaRes).toEqual({ available: false });
+    expect(existsSync(noQuotaDataDir)).toBe(false);
+    expect(existsSync(noQuotaCommanderDir)).toBe(false);
+    expect(detectCalls).toBe(0);
+    expect(adapterCalls).toBe(0);
+
+    // Only pricing configured (no numeric limits) in an existing config.json.
+    const pricingCommanderDir = path.join(tempDir, 'pricing-only-commander');
+    const pricingDataDir = path.join(tempDir, 'pricing-only-mod');
+    await mkdir(pricingCommanderDir, { recursive: true });
+    await writeFile(
+      path.join(pricingCommanderDir, 'config.json'),
+      JSON.stringify({
+        defaultAgentId: 'dsh',
+        agents: [],
+        quotas: {
+          dsh: {
+            agentId: 'dsh',
+            enforcement: 'warn',
+            pricing: { currency: 'USD', inputPerMillion: 1, outputPerMillion: 2 },
+          },
+        },
+      }),
+      'utf8',
+    );
+    const pricingRes = await runQuotaAction(
+      {
+        protocolVersion: 1,
+        action: 'quota',
+        adapterId: 'agent-commander',
+        modId: 'agy-powertools-mods-agent-commander',
+      },
+      {
+        dataDir: pricingDataDir,
+        agentCommanderDataDir: pricingCommanderDir,
+        ...spyDeps,
+      },
+    );
+    expect(pricingRes).toEqual({ available: false });
+    expect(existsSync(pricingDataDir)).toBe(false);
+    expect(await readdir(pricingCommanderDir)).toEqual(['config.json']);
+    expect(detectCalls).toBe(0);
+    expect(adapterCalls).toBe(0);
+  });
+
+  it('selects at most 4 pills across 5+ agents with critical > warning > ok and remainingFraction ascending, clamping fractions to [0,1]', async () => {
+    const fixedNow = new Date(2025, 0, 15, 12, 0, 0).getTime();
+    const entryTime = fixedNow - 5 * 60_000;
+    const dataDir = path.join(tempDir, 'quota-priority');
+    const expectedResetsAt = Math.floor(
+      new Date(2025, 0, 16, 0, 0, 0, 0).getTime() / 1000,
+    );
+    await writeLedgerLines(dataDir, [
+      makeQuotaEntry({ id: 'led_alpha', agentId: 'alpha', timestamp: entryTime, totalTokens: 100 }),
+      makeQuotaEntry({ id: 'led_beta', agentId: 'beta', timestamp: entryTime, totalTokens: 850 }),
+      makeQuotaEntry({ id: 'led_gamma', agentId: 'gamma', timestamp: entryTime, totalTokens: 1200 }),
+      makeQuotaEntry({ id: 'led_delta', agentId: 'delta', timestamp: entryTime, totalTokens: 500 }),
+      makeQuotaEntry({
+        id: 'led_epsilon',
+        agentId: 'epsilon',
+        timestamp: entryTime,
+        totalTokens: 925,
+      }),
+    ]);
+    const agents = [
+      makeAgent('alpha', 'Alpha'),
+      makeAgent('beta', 'Beta'),
+      makeAgent('gamma', 'Gamma'),
+      makeAgent('delta', 'Delta'),
+      makeAgent('epsilon', 'Epsilon'),
+    ];
+    const quotas: Record<string, AgentQuotaConfig> = {};
+    for (const agent of agents) {
+      quotas[agent.id] = {
+        agentId: agent.id,
+        dailyTokenLimit: 1000,
+        enforcement: 'warn',
+      };
+    }
+
+    const res = await runQuotaAction(
+      { protocolVersion: 1, action: 'quota' },
+      {
+        dataDir,
+        loadCatalog: () => ({ agents, defaultAgentId: 'alpha', quotas }),
+        now: () => fixedNow,
+      },
+    );
+
+    expect(res.available).toBe(true);
+    expect(res.label).toBe('Agent Commander');
+    expect(res.pills?.map((pill) => pill.id)).toEqual([
+      'gamma-daily',
+      'epsilon-daily',
+      'beta-daily',
+      'delta-daily',
+    ]);
+    expect(res.pills?.map((pill) => pill.tone)).toEqual([
+      'critical',
+      'warning',
+      'warning',
+      'ok',
+    ]);
+    expect(res.pills?.map((pill) => pill.remainingFraction)).toEqual([0, 0.075, 0.15, 0.5]);
+    expect(res.pills?.map((pill) => pill.usedCredits)).toEqual([1200, 925, 850, 500]);
+    expect(res.pills?.map((pill) => pill.totalCredits)).toEqual([1000, 1000, 1000, 1000]);
+    expect(res.pills?.map((pill) => pill.window)).toEqual([
+      'daily',
+      'daily',
+      'daily',
+      'daily',
+    ]);
+    expect(res.pills?.map((pill) => pill.resetsAt)).toEqual([
+      expectedResetsAt,
+      expectedResetsAt,
+      expectedResetsAt,
+      expectedResetsAt,
+    ]);
+    expect(res.pills?.[0]?.detail).toBe('Gamma 今日已用 1.2K / 1K tokens');
+    expect(res.pills?.[1]?.detail).toBe('Epsilon 今日已用 925 / 1K tokens');
+    expect(res.pills?.[2]?.detail).toBe('Beta 今日已用 850 / 1K tokens');
+    expect(res.pills?.[3]?.detail).toBe('Delta 今日已用 500 / 1K tokens');
+    expect(res.pills?.some((pill) => pill.id.startsWith('alpha'))).toBe(false);
+  });
+
+  it('gives each agent one primary slot before filling remaining slots with secondary windows and computes exact daily/monthly reset times', async () => {
+    const fixedNow = new Date(2025, 0, 15, 12, 0, 0).getTime();
+    const todayEntryTime = fixedNow - 1000;
+    const earlierMonthTime = new Date(2025, 0, 10, 12, 0, 0).getTime();
+    const dataDir = path.join(tempDir, 'quota-secondary');
+    const nextDayResetsAt = Math.floor(
+      new Date(2025, 0, 16, 0, 0, 0, 0).getTime() / 1000,
+    );
+    const nextMonthResetsAt = Math.floor(
+      new Date(2025, 1, 1, 0, 0, 0, 0).getTime() / 1000,
+    );
+    await writeLedgerLines(dataDir, [
+      makeQuotaEntry({
+        id: 'led_alpha_today',
+        agentId: 'alpha',
+        timestamp: todayEntryTime,
+        totalTokens: 100,
+        costAmount: 10,
+        costCurrency: 'USD',
+      }),
+      makeQuotaEntry({
+        id: 'led_alpha_month',
+        agentId: 'alpha',
+        timestamp: earlierMonthTime,
+        totalTokens: 900,
+        costAmount: 20,
+        costCurrency: 'USD',
+      }),
+      makeQuotaEntry({
+        id: 'led_beta_today',
+        agentId: 'beta',
+        timestamp: todayEntryTime,
+        totalTokens: 950,
+        costAmount: 50,
+        costCurrency: 'USD',
+      }),
+      makeQuotaEntry({
+        id: 'led_gamma_today',
+        agentId: 'gamma',
+        timestamp: todayEntryTime,
+        totalTokens: 700,
+      }),
+    ]);
+    const agents = [
+      makeAgent('alpha', 'Alpha'),
+      makeAgent('beta', 'Beta'),
+      makeAgent('gamma', 'Gamma'),
+    ];
+    const quotas: Record<string, AgentQuotaConfig> = {
+      alpha: {
+        agentId: 'alpha',
+        dailyTokenLimit: 1000,
+        dailyCostLimit: 100,
+        monthlyTokenLimit: 10000,
+        monthlyCostLimit: 1000,
+        rpmLimit: 10,
+        tpmLimit: 50000,
+        enforcement: 'warn',
+      },
+      beta: {
+        agentId: 'beta',
+        dailyTokenLimit: 1000,
+        dailyCostLimit: 100,
+        monthlyTokenLimit: 10000,
+        monthlyCostLimit: 40,
+        rpmLimit: 100,
+        tpmLimit: 50000,
+        enforcement: 'warn',
+      },
+      gamma: {
+        agentId: 'gamma',
+        dailyTokenLimit: 1000,
+        enforcement: 'warn',
+      },
+    };
+
+    const res = await runQuotaAction(
+      { protocolVersion: 1, action: 'quota' },
+      {
+        dataDir,
+        loadCatalog: () => ({ agents, defaultAgentId: 'alpha', quotas }),
+        now: () => fixedNow,
+      },
+    );
+
+    expect(res.available).toBe(true);
+    // Primaries: beta monthly-cost (critical), gamma daily (ok 0.3), alpha daily (ok 0.9).
+    // The single remaining slot goes to the best secondary, beta daily (warning 0.05),
+    // even though beta daily-cost (ok 0.5) has a better fraction than alpha's primary.
+    expect(res.pills?.map((pill) => pill.id)).toEqual([
+      'beta-monthly-cost',
+      'beta-daily',
+      'gamma-daily',
+      'alpha-daily',
+    ]);
+    expect(res.pills?.map((pill) => pill.window)).toEqual([
+      'monthly',
+      'daily',
+      'daily',
+      'daily',
+    ]);
+    expect(res.pills?.map((pill) => pill.tone)).toEqual([
+      'critical',
+      'warning',
+      'ok',
+      'ok',
+    ]);
+    expect(res.pills?.map((pill) => pill.remainingFraction)).toEqual([0, 0.05, 0.3, 0.9]);
+    const monthlyPill = res.pills?.[0];
+    expect(monthlyPill).toMatchObject({
+      id: 'beta-monthly-cost',
+      usedCredits: 50,
+      totalCredits: 40,
+      resetsAt: nextMonthResetsAt,
+      detail: 'Beta 本月费用 $50.00 / $40.00 | RPM 1 | TPM 950',
+    });
+    const betaDaily = res.pills?.[1];
+    expect(betaDaily).toMatchObject({
+      id: 'beta-daily',
+      usedCredits: 950,
+      totalCredits: 1000,
+      resetsAt: nextDayResetsAt,
+      detail: 'Beta 今日已用 950 / 1K tokens | 费用 $50.00 | RPM 1 | TPM 950',
+    });
+    expect(res.pills?.[2]).toMatchObject({
+      id: 'gamma-daily',
+      usedCredits: 700,
+      totalCredits: 1000,
+      resetsAt: nextDayResetsAt,
+      detail: 'Gamma 今日已用 700 / 1K tokens | RPM 1 | TPM 700',
+    });
+    expect(res.pills?.[3]).toMatchObject({
+      id: 'alpha-daily',
+      usedCredits: 100,
+      totalCredits: 1000,
+      resetsAt: nextDayResetsAt,
+      detail: 'Alpha 今日已用 100 / 1K tokens | 费用 $10.00 | RPM 1 | TPM 100',
+    });
+    expect(res.pills?.some((pill) => pill.id === 'beta-daily-cost')).toBe(false);
+
+    // Rolling RPM/TPM pills omit resetsAt and report remainingFraction=1 when unused.
+    const rollingRes = await runQuotaAction(
+      { protocolVersion: 1, action: 'quota' },
+      {
+        dataDir: path.join(tempDir, 'quota-rolling-unused'),
+        loadCatalog: () => ({
+          agents: [makeAgent('rolling', 'Rolling')],
+          defaultAgentId: 'rolling',
+          quotas: {
+            rolling: {
+              agentId: 'rolling',
+              rpmLimit: 10,
+              tpmLimit: 2000,
+              enforcement: 'warn',
+            },
+          },
+        }),
+        now: () => fixedNow,
+      },
+    );
+    expect(rollingRes.available).toBe(true);
+    expect(rollingRes.pills?.map((pill) => pill.id)).toEqual(['rolling-rpm', 'rolling-tpm']);
+    expect(rollingRes.pills?.[0]).toMatchObject({
+      id: 'rolling-rpm',
+      window: 'rpm',
+      remainingFraction: 1,
+      usedCredits: 0,
+      totalCredits: 10,
+      tone: 'ok',
+      detail: 'Rolling RPM 0 / 10',
+    });
+    expect('resetsAt' in (rollingRes.pills?.[0] ?? {})).toBe(false);
+    expect(rollingRes.pills?.[1]).toMatchObject({
+      id: 'rolling-tpm',
+      window: 'tpm',
+      remainingFraction: 1,
+      usedCredits: 0,
+      totalCredits: 2000,
+      tone: 'ok',
+      detail: 'Rolling TPM 0 / 2K',
+    });
+    expect('resetsAt' in (rollingRes.pills?.[1] ?? {})).toBe(false);
+  });
+
+  it('maps tones with custom warnThresholdPct', async () => {
+    const fixedNow = new Date(2025, 0, 15, 12, 0, 0).getTime();
+    const entryTime = fixedNow - 5 * 60_000;
+    const dataDir = path.join(tempDir, 'quota-custom-threshold');
+    await writeLedgerLines(dataDir, [
+      makeQuotaEntry({
+        id: 'led_warn',
+        agentId: 'custom-warn',
+        timestamp: entryTime,
+        totalTokens: 60,
+      }),
+      makeQuotaEntry({
+        id: 'led_ok',
+        agentId: 'custom-ok',
+        timestamp: entryTime,
+        totalTokens: 90,
+      }),
+      makeQuotaEntry({
+        id: 'led_edge',
+        agentId: 'custom-boundary',
+        timestamp: entryTime,
+        totalTokens: 50,
+      }),
+    ]);
+    const agents = [
+      makeAgent('custom-warn', 'Warn'),
+      makeAgent('custom-ok', 'Ok'),
+      makeAgent('custom-boundary', 'Edge'),
+    ];
+    const res = await runQuotaAction(
+      { protocolVersion: 1, action: 'quota' },
+      {
+        dataDir,
+        loadCatalog: () => ({
+          agents,
+          defaultAgentId: 'custom-warn',
+          quotas: {
+            'custom-warn': {
+              agentId: 'custom-warn',
+              dailyTokenLimit: 100,
+              warnThresholdPct: 50,
+              enforcement: 'warn',
+            },
+            'custom-ok': {
+              agentId: 'custom-ok',
+              dailyTokenLimit: 100,
+              warnThresholdPct: 95,
+              enforcement: 'warn',
+            },
+            'custom-boundary': {
+              agentId: 'custom-boundary',
+              dailyTokenLimit: 100,
+              warnThresholdPct: 50,
+              enforcement: 'warn',
+            },
+          },
+        }),
+        now: () => fixedNow,
+      },
+    );
+    expect(res.available).toBe(true);
+    expect(res.pills?.map((pill) => pill.id)).toEqual([
+      'custom-warn-daily',
+      'custom-boundary-daily',
+      'custom-ok-daily',
+    ]);
+    expect(res.pills?.map((pill) => pill.tone)).toEqual(['warning', 'warning', 'ok']);
+    expect(res.pills?.map((pill) => pill.remainingFraction)).toEqual([0.4, 0.5, 0.1]);
+    expect(res.pills?.map((pill) => pill.usedCredits)).toEqual([60, 50, 90]);
+  });
+
+  it('prefers today averages for monthly windows and falls back to current-month averages when today has none', async () => {
+    const fixedNow = new Date(2025, 0, 15, 12, 0, 0).getTime();
+    const earlierMonth = new Date(2025, 0, 10, 10, 0, 0).getTime();
+    const todayEarlier = fixedNow - 5 * 60_000;
+    const dataDir = path.join(tempDir, 'quota-monthly-averages');
+    await writeLedgerLines(dataDir, [
+      makeQuotaEntry({
+        id: 'led_fallback_month',
+        agentId: 'fallback',
+        timestamp: earlierMonth,
+        totalTokens: 1234,
+        costAmount: 0.56,
+        costCurrency: 'USD',
+        outputTokensPerSec: 50.5,
+        ttftMs: 1500,
+      }),
+      makeQuotaEntry({
+        id: 'led_today_month',
+        agentId: 'today-pref',
+        timestamp: earlierMonth,
+        totalTokens: 500,
+        outputTokensPerSec: 10,
+        ttftMs: 2000,
+      }),
+      makeQuotaEntry({
+        id: 'led_today_today',
+        agentId: 'today-pref',
+        timestamp: todayEarlier,
+        totalTokens: 500,
+        costAmount: 1.5,
+        costCurrency: 'CNY',
+        outputTokensPerSec: 20.2,
+        ttftMs: 250,
+      }),
+    ]);
+    const res = await runQuotaAction(
+      { protocolVersion: 1, action: 'quota' },
+      {
+        dataDir,
+        loadCatalog: () => ({
+          agents: [makeAgent('fallback', 'Fallback'), makeAgent('today-pref', 'TodayPref')],
+          defaultAgentId: 'fallback',
+          quotas: {
+            fallback: {
+              agentId: 'fallback',
+              monthlyTokenLimit: 10000,
+              enforcement: 'warn',
+            },
+            'today-pref': {
+              agentId: 'today-pref',
+              monthlyTokenLimit: 10000,
+              enforcement: 'warn',
+              pricing: { currency: 'CNY', inputPerMillion: 1, outputPerMillion: 1 },
+            },
+          },
+        }),
+        now: () => fixedNow,
+      },
+    );
+    expect(res.available).toBe(true);
+    expect(res.pills?.map((pill) => pill.id)).toEqual(['fallback-monthly', 'today-pref-monthly']);
+    expect(res.pills?.[0]).toMatchObject({
+      remainingFraction: 0.8766,
+      tone: 'ok',
+      window: 'monthly',
+      detail: 'Fallback 本月已用 1.2K / 10K tokens | 费用 $0.56 | 均速 50.5 tok/s | TTFT 1.5s',
+    });
+    expect(res.pills?.[1]).toMatchObject({
+      remainingFraction: 0.9,
+      tone: 'ok',
+      window: 'monthly',
+      detail: 'TodayPref 本月已用 1K / 10K tokens | 费用 ¥1.50 | 均速 20.2 tok/s | TTFT 250ms',
+    });
+  });
+
+  it('formats compact token counts and currency costs for all supported currencies', async () => {
+    const fixedNow = new Date(2025, 0, 15, 12, 0, 0).getTime();
+    const entryTime = fixedNow - 5 * 60_000;
+    const dataDir = path.join(tempDir, 'quota-cost-format');
+    await writeLedgerLines(dataDir, [
+      makeQuotaEntry({
+        id: 'led_usd',
+        agentId: 'cost-usd',
+        timestamp: entryTime,
+        totalTokens: 100,
+        costAmount: 1.24,
+        costCurrency: 'USD',
+      }),
+      makeQuotaEntry({
+        id: 'led_cny',
+        agentId: 'cost-cny',
+        timestamp: entryTime,
+        totalTokens: 100,
+        costAmount: 1.24,
+        costCurrency: 'CNY',
+      }),
+      makeQuotaEntry({
+        id: 'led_eur',
+        agentId: 'cost-eur',
+        timestamp: entryTime,
+        totalTokens: 100,
+        costAmount: 1.24,
+        costCurrency: 'EUR',
+      }),
+      makeQuotaEntry({
+        id: 'led_gbp',
+        agentId: 'cost-gbp',
+        timestamp: entryTime,
+        totalTokens: 100,
+        costAmount: 1.24,
+        costCurrency: 'GBP',
+      }),
+      makeQuotaEntry({
+        id: 'led_280k',
+        agentId: 'tokens-280k',
+        timestamp: entryTime,
+        totalTokens: 280000,
+      }),
+      makeQuotaEntry({
+        id: 'led_1m',
+        agentId: 'tokens-million',
+        timestamp: entryTime,
+        totalTokens: 1500000,
+      }),
+    ]);
+    const agents = [
+      makeAgent('cost-usd', 'Usd'),
+      makeAgent('cost-cny', 'Cny'),
+      makeAgent('cost-eur', 'Eur'),
+      makeAgent('cost-gbp', 'Gbp'),
+      makeAgent('tokens-280k', 'Tok280k'),
+      makeAgent('tokens-million', 'TokMillion'),
+    ];
+    const res = await runQuotaAction(
+      { protocolVersion: 1, action: 'quota' },
+      {
+        dataDir,
+        loadCatalog: () => ({
+          agents,
+          defaultAgentId: 'cost-usd',
+          quotas: {
+            'cost-usd': { agentId: 'cost-usd', dailyCostLimit: 5, enforcement: 'warn' },
+            'cost-cny': {
+              agentId: 'cost-cny',
+              dailyCostLimit: 5,
+              enforcement: 'warn',
+              pricing: { currency: 'CNY', inputPerMillion: 1, outputPerMillion: 1 },
+            },
+            'cost-eur': {
+              agentId: 'cost-eur',
+              dailyCostLimit: 5,
+              enforcement: 'warn',
+              pricing: { currency: 'EUR', inputPerMillion: 1, outputPerMillion: 1 },
+            },
+            'cost-gbp': {
+              agentId: 'cost-gbp',
+              dailyCostLimit: 5,
+              enforcement: 'warn',
+              pricing: { currency: 'GBP', inputPerMillion: 1, outputPerMillion: 1 },
+            },
+            'tokens-280k': {
+              agentId: 'tokens-280k',
+              dailyTokenLimit: 280000,
+              enforcement: 'warn',
+            },
+            'tokens-million': {
+              agentId: 'tokens-million',
+              dailyTokenLimit: 1000000,
+              enforcement: 'warn',
+            },
+          },
+        }),
+        now: () => fixedNow,
+      },
+    );
+    expect(res.available).toBe(true);
+    // 6 agents -> top 4 primaries selected. Costs are ok with remaining 0.752 while token
+    // quotas are critical (remaining 0), so both token pills plus the first two cost pills
+    // win (companion priority orders tied custom agent ids alphabetically).
+    expect(res.pills?.map((pill) => pill.id)).toEqual([
+      'tokens-280k-daily',
+      'tokens-million-daily',
+      'cost-cny-daily-cost',
+      'cost-eur-daily-cost',
+    ]);
+    expect(res.pills?.[0]?.detail).toBe('Tok280k 今日已用 280K / 280K tokens');
+    expect(res.pills?.[1]?.detail).toBe('TokMillion 今日已用 1.5M / 1M tokens');
+    expect(res.pills?.[2]?.detail).toBe('Cny 今日费用 ¥1.24 / ¥5.00');
+    expect(res.pills?.[3]?.detail).toBe('Eur 今日费用 €1.24 / €5.00');
+
+    const eurGbpRes = await runQuotaAction(
+      { protocolVersion: 1, action: 'quota' },
+      {
+        dataDir,
+        loadCatalog: () => ({
+          agents: [
+            makeAgent('cost-eur', 'Eur'),
+            makeAgent('cost-gbp', 'Gbp'),
+            makeAgent('cost-usd', 'Usd'),
+          ],
+          defaultAgentId: 'cost-eur',
+          quotas: {
+            'cost-eur': {
+              agentId: 'cost-eur',
+              dailyCostLimit: 5,
+              enforcement: 'warn',
+              pricing: { currency: 'EUR', inputPerMillion: 1, outputPerMillion: 1 },
+            },
+            'cost-gbp': {
+              agentId: 'cost-gbp',
+              dailyCostLimit: 5,
+              enforcement: 'warn',
+              pricing: { currency: 'GBP', inputPerMillion: 1, outputPerMillion: 1 },
+            },
+            'cost-usd': { agentId: 'cost-usd', dailyCostLimit: 5, enforcement: 'warn' },
+          },
+        }),
+        now: () => fixedNow,
+      },
+    );
+    expect(eurGbpRes.pills?.map((pill) => pill.id)).toEqual([
+      'cost-eur-daily-cost',
+      'cost-gbp-daily-cost',
+      'cost-usd-daily-cost',
+    ]);
+    expect(eurGbpRes.pills?.[0]?.detail).toBe('Eur 今日费用 €1.24 / €5.00');
+    expect(eurGbpRes.pills?.[1]?.detail).toBe('Gbp 今日费用 GBP 1.24 / GBP 5.00');
+    expect(eurGbpRes.pills?.[2]?.detail).toBe('Usd 今日费用 $1.24 / $5.00');
+  });
+
+  it('enforces strict protocol redlines on adversarial names, long ids, control chars, and forbidden middle dots', async () => {
+    const fixedNow = new Date(2025, 0, 15, 12, 0, 0).getTime();
+    const entryTime = fixedNow - 5 * 60_000;
+    const longId = `${'long-id-'.repeat(20)}\u0007\n·tail`;
+    const evilId = 'evil\n\r\t\u0007·•‧・-id';
+    const weirdCurrency = 'U\u0007SD·X';
+    const dataDir = path.join(tempDir, 'quota-redline');
+    await writeLedgerLines(dataDir, [
+      makeQuotaEntry({
+        id: 'led_long',
+        agentId: longId,
+        timestamp: entryTime,
+        totalTokens: 900,
+        costAmount: 4.5,
+        costCurrency: weirdCurrency,
+      }),
+      makeQuotaEntry({
+        id: 'led_evil',
+        agentId: evilId,
+        timestamp: entryTime,
+        totalTokens: 800,
+      }),
+    ]);
+    const evilName = 'Ad\u0007\n\r\t\u2028\u2029\u00b7\u2022\u2027\u30fbName';
+    const longEmojiName = `${'🚀'.repeat(40)}\u009f\u007f·•`;
+    const agents = [
+      makeAgent(longId, longEmojiName),
+      makeAgent(evilId, evilName),
+    ];
+    const allLimits = {
+      dailyTokenLimit: 1000,
+      monthlyTokenLimit: 10000,
+      dailyCostLimit: 5,
+      monthlyCostLimit: 50,
+      rpmLimit: 10,
+      tpmLimit: 2000,
+      enforcement: 'warn' as const,
+    };
+    const res = await runQuotaAction(
+      { protocolVersion: 1, action: 'quota' },
+      {
+        dataDir,
+        loadCatalog: () => ({
+          agents,
+          defaultAgentId: longId,
+          quotas: {
+            [longId]: {
+              ...allLimits,
+              agentId: longId,
+              pricing: { currency: weirdCurrency, inputPerMillion: 1, outputPerMillion: 1 },
+            },
+            [evilId]: { ...allLimits, agentId: evilId },
+          },
+        }),
+        now: () => fixedNow,
+      },
+    );
+
+    const serialized = JSON.stringify(res);
+    expect(serialized.split(/\r?\n/).length).toBe(1);
+    expect(serialized).not.toMatch(/[\u2028\u2029]/u);
+    expect(Buffer.byteLength(serialized, 'utf8')).toBeLessThanOrEqual(128 * 1024);
+    expect(res.available).toBe(true);
+    expect(typeof res.label).toBe('string');
+    expect((res.label ?? '').length).toBeGreaterThan(0);
+    expect((res.label ?? '').length).toBeLessThanOrEqual(40);
+    expect(res.pills?.length).toBeGreaterThan(0);
+    expect(res.pills?.length).toBeLessThanOrEqual(4);
+
+    const seenIds = new Set<string>();
+    for (const pill of res.pills ?? []) {
+      expect(pill.id.length).toBeGreaterThan(0);
+      expect(pill.id.length).toBeLessThanOrEqual(48);
+      expect(seenIds.has(pill.id)).toBe(false);
+      seenIds.add(pill.id);
+      expect(pill.window.length).toBeGreaterThan(0);
+      expect(pill.window.length).toBeLessThanOrEqual(16);
+      expect(pill.label.length).toBeGreaterThan(0);
+      expect(pill.label.length).toBeLessThanOrEqual(24);
+      expect(pill.labelEn.length).toBeGreaterThan(0);
+      expect(pill.labelEn.length).toBeLessThanOrEqual(24);
+      expect(pill.detail.length).toBeGreaterThan(0);
+      expect(pill.detail.length).toBeLessThanOrEqual(240);
+      expect(pill.remainingFraction).toBeGreaterThanOrEqual(0);
+      expect(pill.remainingFraction).toBeLessThanOrEqual(1);
+      expect(Number.isFinite(pill.usedCredits)).toBe(true);
+      expect(Number.isFinite(pill.totalCredits)).toBe(true);
+      expect(['ok', 'warning', 'critical']).toContain(pill.tone);
+      if (pill.resetsAt !== undefined) {
+        expect(Number.isInteger(pill.resetsAt)).toBe(true);
+      }
+      for (const text of [pill.id, pill.window, pill.label, pill.labelEn, pill.detail]) {
+        expect(text).not.toMatch(QUOTA_CONTROL_CHARS_RE);
+        expect(text).not.toMatch(QUOTA_FORBIDDEN_DOTS_RE);
+      }
+    }
+    // Truncated base ids collide for multiple windows of the long-id agent; uniqueness suffix applies.
+    expect(res.pills?.some((pill) => /_2$/.test(pill.id))).toBe(true);
+    expect(res.pills?.some((pill) => /_3$/.test(pill.id))).toBe(true);
+  });
+
+  it('end-to-end run -> quota reflects tokens, cost, speed, TTFT, RPM/TPM from the shared ledger without double-counting', async () => {
+    const fixedNow = new Date(2025, 0, 15, 12, 0, 0).getTime();
+    let clock = fixedNow;
+    const dataDir = path.join(tempDir, 'e2e-mod');
+    const commanderDir = path.join(tempDir, 'e2e-commander');
+    await mkdir(commanderDir, { recursive: true });
+    const quotaConfig: AgentQuotaConfig = {
+      agentId: 'dsh',
+      dailyTokenLimit: 3000,
+      monthlyTokenLimit: 10000,
+      dailyCostLimit: 5,
+      monthlyCostLimit: 50,
+      rpmLimit: 60,
+      tpmLimit: 50000,
+      warnThresholdPct: 80,
+      enforcement: 'warn',
+      pricing: {
+        currency: 'USD',
+        inputPerMillion: 1,
+        outputPerMillion: 2,
+        cachedInputPerMillion: 0.1,
+      },
+    };
+    await writeFile(
+      path.join(commanderDir, 'config.json'),
+      JSON.stringify({
+        defaultAgentId: 'dsh',
+        agents: [],
+        quotas: { dsh: quotaConfig },
+      }),
+      'utf8',
+    );
+
+    const events: NdjsonEvent[] = [];
+    const runRes = await runExecAction(
+      { action: 'run', prompt: 'measure quota', cwd: tempDir, permission: 'read-only' },
+      {
+        dataDir,
+        agentCommanderDataDir: commanderDir,
+        now: () => clock,
+        detectCommandFn: async () => ({
+          installed: true,
+          resolvedExecutable: '/mock/dsh',
+        }),
+        emit: (ev) => events.push(ev),
+        createAdapter: (cfg) =>
+          new MockAdapter(cfg, {
+            runTurn: async (_req, cb) => {
+              cb.onSessionCreated?.('raw-e2e-quota');
+              clock += 200;
+              cb.onText?.('Hello');
+              clock += 1000;
+              cb.onText?.(' world');
+              clock += 300;
+              return {
+                sessionId: 'raw-e2e-quota',
+                stopReason: 'end_turn',
+                outputText: 'Hello world',
+                usage: {
+                  used: 1200,
+                  size: 128000,
+                  totalTokens: 1500,
+                  inputTokens: 1000,
+                  outputTokens: 40,
+                  cachedInputTokens: 60,
+                  cost: { amount: 1.25, currency: 'USD' },
+                },
+                apiDurationMs: 900,
+              };
+            },
+          }),
+      },
+    );
+    expect(runRes).toEqual({ ok: true, exitCode: 0 });
+
+    const modEntries = readLedgerEntries(dataDir);
+    const commanderEntries = readLedgerEntries(commanderDir);
+    expect(modEntries).toHaveLength(1);
+    expect(commanderEntries).toHaveLength(1);
+    expect(modEntries[0]?.id).toBe(commanderEntries[0]?.id);
+    expect(modEntries[0]).toEqual(commanderEntries[0]);
+    expect(modEntries[0]).toMatchObject({
+      agentId: 'dsh',
+      totalTokens: 1500,
+      costAmount: 1.25,
+      costCurrency: 'USD',
+      outputTokensPerSec: 40,
+      ttftMs: 200,
+    });
+
+    const quotaNow = clock;
+    const quotaRes = await runQuotaAction(
+      {
+        protocolVersion: 1,
+        action: 'quota',
+        adapterId: 'agent-commander',
+        modId: 'agy-powertools-mods-agent-commander',
+      },
+      {
+        dataDir,
+        agentCommanderDataDir: commanderDir,
+        now: () => quotaNow,
+      },
+    );
+
+    expect(quotaRes.available).toBe(true);
+    expect(quotaRes.pills?.map((pill) => pill.id)).toEqual([
+      'dsh-daily',
+      'dsh-daily-cost',
+      'dsh-monthly',
+      'dsh-tpm',
+    ]);
+    const nextDayResetsAt = Math.floor(
+      new Date(2025, 0, 16, 0, 0, 0, 0).getTime() / 1000,
+    );
+    const nextMonthResetsAt = Math.floor(
+      new Date(2025, 1, 1, 0, 0, 0, 0).getTime() / 1000,
+    );
+    const [daily, dailyCost, monthly, tpm] = quotaRes.pills ?? [];
+    expect(daily).toMatchObject({
+      id: 'dsh-daily',
+      window: 'daily',
+      usedCredits: 1500,
+      totalCredits: 3000,
+      remainingFraction: 0.5,
+      tone: 'ok',
+      resetsAt: nextDayResetsAt,
+      detail:
+        'DSH 今日已用 1.5K / 3K tokens | 费用 $1.25 | 均速 40.0 tok/s | TTFT 200ms | RPM 1 | TPM 1.5K',
+    });
+    expect(dailyCost).toMatchObject({
+      id: 'dsh-daily-cost',
+      window: 'daily',
+      usedCredits: 1.25,
+      totalCredits: 5,
+      remainingFraction: 0.75,
+      tone: 'ok',
+      resetsAt: nextDayResetsAt,
+      detail:
+        'DSH 今日费用 $1.25 / $5.00 | 均速 40.0 tok/s | TTFT 200ms | RPM 1 | TPM 1.5K',
+    });
+    expect(monthly).toMatchObject({
+      id: 'dsh-monthly',
+      window: 'monthly',
+      usedCredits: 1500,
+      totalCredits: 10000,
+      remainingFraction: 0.85,
+      tone: 'ok',
+      resetsAt: nextMonthResetsAt,
+      detail:
+        'DSH 本月已用 1.5K / 10K tokens | 费用 $1.25 | 均速 40.0 tok/s | TTFT 200ms | RPM 1 | TPM 1.5K',
+    });
+    expect(tpm).toMatchObject({
+      id: 'dsh-tpm',
+      window: 'tpm',
+      usedCredits: 1500,
+      totalCredits: 50000,
+      remainingFraction: 0.97,
+      tone: 'ok',
+      detail: 'DSH TPM 1.5K / 50K | 费用 $1.25 | 均速 40.0 tok/s | TTFT 200ms | RPM 1',
+    });
+    expect('resetsAt' in (tpm ?? {})).toBe(false);
+    // RPM/TPM are 1 / 1500 (not 2 / 3000) even though both ledger files carry the same entry.id.
+    expect(daily?.detail).toContain('RPM 1 | TPM 1.5K');
+  });
+
+  it('writes zero files to both dataDir and agentCommanderDataDir for ephemeral runs even with quota configured', async () => {
+    const commandDir = path.join(tempDir, 'ephemeral-commander');
+    const dataDir = path.join(tempDir, 'ephemeral-mod');
+    await mkdir(commandDir, { recursive: true });
+    await mkdir(dataDir, { recursive: true });
+    const configPath = path.join(commandDir, 'config.json');
+    const configText = JSON.stringify({
+      defaultAgentId: 'dsh',
+      agents: [],
+      quotas: {
+        dsh: {
+          agentId: 'dsh',
+          dailyTokenLimit: 3000,
+          dailyCostLimit: 5,
+          rpmLimit: 60,
+          tpmLimit: 50000,
+          enforcement: 'warn',
+        },
+      },
+    });
+    await writeFile(configPath, configText, 'utf8');
+    const fixedNow = new Date(2025, 0, 15, 12, 0, 0).getTime();
+    const events: NdjsonEvent[] = [];
+    const res = await runExecAction(
+      { action: 'run', prompt: 'ephemeral quota', cwd: tempDir, ephemeral: true },
+      {
+        dataDir,
+        agentCommanderDataDir: commandDir,
+        now: () => fixedNow,
+        detectCommandFn: async () => ({ installed: true }),
+        emit: (ev) => events.push(ev),
+        createAdapter: (cfg) =>
+          new MockAdapter(cfg, {
+            runTurn: async (_req, cb) => {
+              cb.onSessionCreated?.('raw-ephemeral-quota');
+              cb.onText?.('ephemeral output');
+              return {
+                sessionId: 'raw-ephemeral-quota',
+                stopReason: 'end_turn',
+                outputText: 'ephemeral output',
+                models: [{ value: 'mock-model', name: 'Mock' }],
+                usage: {
+                  used: 100,
+                  size: 1000,
+                  totalTokens: 100,
+                  inputTokens: 80,
+                  outputTokens: 20,
+                  cost: { amount: 0.5, currency: 'USD' },
+                },
+              };
+            },
+          }),
+      },
+    );
+    expect(res).toEqual({ ok: true, exitCode: 0 });
+    expect(await readdir(dataDir)).toEqual([]);
+    expect(await readdir(commandDir)).toEqual(['config.json']);
+    expect(await readFile(configPath, 'utf8')).toBe(configText);
+    expect(existsSync(path.join(dataDir, 'usage-ledger.jsonl'))).toBe(false);
+    expect(existsSync(path.join(commandDir, 'usage-ledger.jsonl'))).toBe(false);
+    expect(existsSync(path.join(dataDir, 'sessions.json'))).toBe(false);
+    expect(existsSync(path.join(dataDir, 'probe-cache.json'))).toBe(false);
+
+    const quotaRes = await runQuotaAction(
+      { protocolVersion: 1, action: 'quota' },
+      {
+        dataDir,
+        agentCommanderDataDir: commandDir,
+        now: () => fixedNow + 1000,
+      },
+    );
+    expect(quotaRes.available).toBe(true);
+    expect(quotaRes.pills?.length).toBeGreaterThan(0);
+    for (const pill of quotaRes.pills ?? []) {
+      expect(pill.usedCredits).toBe(0);
+      expect(pill.remainingFraction).toBe(1);
+    }
+  });
+
+  it('runs the quota CLI via tsx adapter-entry with stdin JSON, exit 0, single-line JSON stdout, and zero extra logs', async () => {
+    const cliRoot = path.join(tempDir, 'cli-quota');
+    const cliHome = path.join(cliRoot, 'home');
+    const cliModDir = path.join(cliRoot, 'mod');
+    const cliCommanderDir = path.join(cliRoot, 'commander');
+    await mkdir(cliCommanderDir, { recursive: true });
+    await writeFile(
+      path.join(cliCommanderDir, 'config.json'),
+      JSON.stringify({
+        defaultAgentId: 'dsh',
+        agents: [],
+        quotas: {
+          dsh: {
+            agentId: 'dsh',
+            dailyTokenLimit: 1000,
+            dailyCostLimit: 5,
+            enforcement: 'warn',
+            pricing: { currency: 'USD', inputPerMillion: 1, outputPerMillion: 2 },
+          },
+        },
+      }),
+      'utf8',
+    );
+    const tsxCli = path.join(REPO_ROOT, 'node_modules', 'tsx', 'dist', 'cli.mjs');
+    const entryPath = path.join(REPO_ROOT, 'src', 'powertools-mod', 'adapter-entry.ts');
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      AGY_MOD_AGENT_COMMANDER_DATA_DIR: cliModDir,
+      AGENT_COMMANDER_DATA_DIR: cliCommanderDir,
+      HOME: cliHome,
+      USERPROFILE: cliHome,
+    };
+    const payload = {
+      protocolVersion: 1,
+      action: 'quota',
+      adapterId: 'agent-commander',
+      modId: 'agy-powertools-mods-agent-commander',
+    };
+    const result = await runAdapterEntryCli(
+      [process.execPath, tsxCli, entryPath, 'quota'],
+      `${JSON.stringify(payload)}\n`,
+      env,
+    );
+
+    expect(result.code).toBe(0);
+    expect(result.stderr).toBe('');
+    expect(result.stdout.endsWith('\n')).toBe(true);
+    const lines = result.stdout.replace(/\r\n/g, '\n').trimEnd().split('\n');
+    expect(lines).toHaveLength(1);
+    const parsed = JSON.parse(lines[0]!) as QuotaResponse;
+    expect(parsed.available).toBe(true);
+    expect(parsed.label).toBe('Agent Commander');
+    expect(parsed.pills?.map((pill) => pill.id)).toEqual(['dsh-daily', 'dsh-daily-cost']);
+    expect(parsed.pills?.[0]).toMatchObject({
+      window: 'daily',
+      usedCredits: 0,
+      totalCredits: 1000,
+      remainingFraction: 1,
+      tone: 'ok',
+      detail: 'DSH 今日已用 0 / 1K tokens',
+    });
+    expect(parsed.pills?.[1]).toMatchObject({
+      window: 'daily',
+      usedCredits: 0,
+      totalCredits: 5,
+      remainingFraction: 1,
+      tone: 'ok',
+      detail: 'DSH 今日费用 $0.00 / $5.00',
+    });
+    expect(existsSync(cliModDir)).toBe(false);
   });
 });

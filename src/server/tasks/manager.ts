@@ -669,6 +669,7 @@ export class TaskManager {
   }): Promise<{ removed: number; remaining: number }> {
     const result = await this.usageLedger.reset(options);
     this.touchState();
+    await this.configStore.touchCompanionQuotaSignal().catch(() => undefined);
     return result;
   }
 

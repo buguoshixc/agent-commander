@@ -13,6 +13,7 @@
     "streaming": true,
     "resume": true,
     "images": false,
+    "quota": true,
     "efforts": ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
     "permissions": ["read-only", "workspace-write", "workspace-exec", "full-access"]
   }

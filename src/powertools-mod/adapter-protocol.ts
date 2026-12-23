@@ -1,5 +1,10 @@
 import path from 'node:path';
-import type { AgentConfig, ModelOption, ReasoningOption } from '../shared/types.js';
+import type {
+  AgentConfig,
+  ModelOption,
+  QuotaAlertLevel,
+  ReasoningOption,
+} from '../shared/types.js';
 import { type CompanionPermissionTier, extractTargetPaths } from '../server/permissions/policy.js';
 
 export const COMPANION_PROTOCOL_VERSION = 1;
@@ -23,6 +28,7 @@ export type CompanionEffort = (typeof ALLOWED_COMPANION_EFFORTS)[number];
 const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u;
 const CONTROL_CHARS_GLOBAL_RE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/gu;
 const FORBIDDEN_DOT_RE = /\s*[\u00b7\u2022\u2027\u30fb]\s*/g;
+const QUOTA_FORBIDDEN_DOT_RE = /\s*[\u00b7\u2022\u2027\u30fb]+\s*/g;
 const COMPACT_SESSION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/;
 
 export interface ProbeRequest {
@@ -48,6 +54,34 @@ export interface ProbeResponse {
   defaultEffort?: string;
   models?: ProbeModelEntry[];
   error?: string;
+}
+
+export interface QuotaRequest {
+  protocolVersion?: number;
+  action?: string;
+  adapterId?: string;
+  modId?: string;
+}
+
+export type CompanionQuotaTone = 'ok' | 'warning' | 'critical';
+
+export interface CompanionQuotaPill {
+  id: string;
+  window: string;
+  label: string;
+  labelEn: string;
+  remainingFraction: number;
+  usedCredits: number;
+  totalCredits: number;
+  resetsAt?: number;
+  tone: CompanionQuotaTone;
+  detail: string;
+}
+
+export interface QuotaResponse {
+  available: boolean;
+  label?: string;
+  pills?: CompanionQuotaPill[];
 }
 
 export interface RunRequest {
@@ -134,6 +168,30 @@ export function sanitizeCompanionLabel(raw: string, maxLen = 160): string {
     .replace(/\s+/g, ' ')
     .trim();
   return clean.length > maxLen ? clean.slice(0, maxLen).trimEnd() : clean;
+}
+
+export function sanitizeQuotaText(raw: string, maxLen: number): string {
+  if (typeof raw !== 'string') return '';
+  const limit =
+    typeof maxLen === 'number' && Number.isFinite(maxLen) ? Math.floor(maxLen) : 0;
+  if (limit <= 0) return '';
+  const clean = raw
+    .replace(CONTROL_CHARS_GLOBAL_RE, ' ')
+    .replace(QUOTA_FORBIDDEN_DOT_RE, ' | ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (clean.length <= limit) return clean;
+  let cut = clean.slice(0, limit);
+  if (/[\ud800-\udbff]$/.test(cut)) {
+    cut = cut.slice(0, -1);
+  }
+  return cut.trimEnd();
+}
+
+export function mapQuotaLevelToTone(level: QuotaAlertLevel): CompanionQuotaTone {
+  if (level === 'exceeded') return 'critical';
+  if (level === 'warning') return 'warning';
+  return 'ok';
 }
 
 export function isValidCompanionModelSlug(slug: string): boolean {
@@ -258,6 +316,63 @@ export function formatAgentShortLabel(agent: Pick<AgentConfig, 'id' | 'name'>): 
     default:
       return sanitizeCompanionLabel(agent.name, 32) || agent.id;
   }
+}
+
+const QUOTA_AGENT_SHORT_LABELS: Record<string, string> = {
+  dsh: 'DSH',
+  'dsh-headless': 'DSH CLI',
+  'qoder-desktop': 'Qoder',
+  'qoder-cli': 'Qoder CLI',
+  'qoder-cli-headless': 'Qoder CLI',
+  'claude-acp': 'Claude',
+  'claude-cli': 'Claude CLI',
+  'codex-acp': 'Codex',
+  'codex-cli': 'Codex CLI',
+  'gemini-acp': 'Gemini',
+  'gemini-cli': 'Gemini CLI',
+  'codebuddy-acp': 'CodeBuddy',
+  'codebuddy-cli': 'CodeBuddy CLI',
+  'qwen-acp': 'Qwen',
+  'qwen-cli': 'Qwen CLI',
+  'kimi-acp': 'Kimi',
+  'kimi-cli': 'Kimi CLI',
+  'cursor-acp': 'Cursor',
+  'cursor-cli': 'Cursor CLI',
+  'copilot-acp': 'Copilot',
+  'copilot-cli': 'Copilot CLI',
+  'opencode-acp': 'OpenCode',
+  'opencode-cli': 'OpenCode CLI',
+  'kiro-acp': 'Kiro',
+  'junie-acp': 'Junie',
+  'goose-acp': 'Goose',
+  'auggie-acp': 'Auggie',
+  'vibe-acp': 'Vibe',
+  'cline-acp': 'Cline',
+  'droid-acp': 'Droid',
+  'droid-cli': 'Droid CLI',
+  'amp-acp': 'Amp',
+  'amp-cli': 'Amp CLI',
+  'devin-acp': 'Devin',
+  'openhands-acp': 'OpenHands',
+  'openhands-cli': 'OpenHands CLI',
+  'aider-cli': 'Aider CLI',
+  'continue-cli': 'Continue CLI',
+  'crush-cli': 'Crush CLI',
+  'trae-cli': 'Trae CLI',
+  'antigravity-subagent': 'Antigravity',
+  'antigravity-acp': 'Antigravity',
+  'antigravity-cli': 'Antigravity',
+};
+
+export function formatQuotaAgentLabel(agent: Pick<AgentConfig, 'id' | 'name'>): string {
+  const mapped = QUOTA_AGENT_SHORT_LABELS[agent.id];
+  const raw =
+    mapped ??
+    (typeof agent.name === 'string' && agent.name.trim() ? agent.name : agent.id);
+  const cleaned = sanitizeQuotaText(raw ?? '', 14);
+  if (cleaned) return cleaned;
+  const fallback = sanitizeQuotaText(agent.id ?? '', 14);
+  return fallback || 'Agent';
 }
 
 export function encodeAgentDefaultSlug(agentId: string): string {

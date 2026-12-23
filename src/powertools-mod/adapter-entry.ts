@@ -6,10 +6,12 @@ import {
   runExecAction,
   runExportAction,
   runProbeAction,
+  runQuotaAction,
   runResetUsageAction,
   runStatsAction,
   runWarmupAction,
 } from './adapter-runner.js';
+import type { QuotaRequest } from './adapter-protocol.js';
 
 const USAGE_RANGES: readonly UsageTimeRange[] = ['today', '7d', '30d', 'all'];
 
@@ -157,6 +159,24 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (cliAction === 'quota') {
+    const rawStdin = await readStdinText();
+    let req: QuotaRequest = {};
+    if (rawStdin) {
+      try {
+        const parsed = JSON.parse(rawStdin) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          req = parsed as QuotaRequest;
+        }
+      } catch {
+        // Quota checks degrade gracefully to { available: false }.
+      }
+    }
+    const res = await runQuotaAction(req, { version });
+    emitLine(res);
+    return;
+  }
+
   const rawStdin = await readStdinText();
   let req: Record<string, unknown> = {};
   if (rawStdin) {
@@ -205,6 +225,12 @@ async function main(): Promise<void> {
       process.off('SIGTERM', handleSignal);
       process.off('SIGINT', handleSignal);
     }
+    return;
+  }
+
+  if (action === 'quota') {
+    const res = await runQuotaAction(req as QuotaRequest, { version });
+    emitLine(res);
     return;
   }
 

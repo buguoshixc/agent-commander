@@ -212,7 +212,10 @@ npm run smoke:powertools     # 可选：运行 Companion Protocol v1 冒烟验�
 ```
 
 - **和平共存**：与 `agy-powertools` 及完整版 `agent-commander` 互不覆盖；伴生包内不含 `rules/AGENTS.md`，不触碰 Powertools 本体或系统钥匙串。
-- **路径与卸载**：仅可选只读 `~/.gemini/antigravity/plugin_data/agent-commander/config.json`（不存在时回退至 `~/.gemini/config/plugin-data/agent-commander/config.json`，两处均兼容旧版 `settings.json`），私有缓存与会话映射存放在 `~/.gemini/antigravity/plugin_data/agy-powertools-mods-agent-commander/`；运行 `npm run uninstall:powertools` 或直接删除目录即可彻底卸载，详情见 [`powertools-mod/README.md`](./powertools-mod/README.md)。
+- **伴生配额协议 v1**：`subagent-adapter.json` 声明 `capabilities.quota: true`，支持只读 `action: "quota"`（也可运行 `node .../dist/adapter.mjs quota`）；仅本地只读配置与账本，**零网络请求、零外部子进程**（不探测命令、不启动任何 ACP/CLI 进程）。
+- **共享用量账本同步**：非临时 `run` 调用除写入伴生插件私有 `usage-ledger.jsonl` 外，当完整版 `agent-commander` 数据目录存在时，会把同一 `entry.id` 的账本记录镜像追加到 `agent-commander/usage-ledger.jsonl`，合并读取按 `entry.id` 去重不重复计数；`ephemeral: true` 调用仍严格零落盘（不写入也不镜像）。
+- **`#790` 自动刷新信号**：完整版插件在配额编辑/删除或重置账本时，向 `~/.gemini/antigravity/plugin_data/agy-powertools-mods-agent-commander/settings.json` 写入仅含非敏感元数据的轻量信号（`schemaVersion`、`source`、`quotaRevision`、`quotaUpdatedAt`、`configuredAgents`；零凭据/密钥/Prompt），供 Powertools 自动刷新配额展示。
+- **路径与卸载**：仅可选只读 `~/.gemini/antigravity/plugin_data/agent-commander/config.json` 与 `usage-ledger.jsonl`（不存在时回退至 `~/.gemini/config/plugin-data/agent-commander/`，两处均兼容旧版 `settings.json`），私有缓存、会话映射、账本与刷新信号存放在 `~/.gemini/antigravity/plugin_data/agy-powertools-mods-agent-commander/`；运行 `npm run uninstall:powertools` 或直接删除目录即可彻底卸载，详情见 [`powertools-mod/README.md`](./powertools-mod/README.md)。
 
 ### 可选：端到端冒烟验证
 

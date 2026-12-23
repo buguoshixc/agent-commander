@@ -454,7 +454,7 @@ describe('TaskManager history deletion', () => {
     expect(workflowTask.status).toBe('completed');
 
     const runningTask = await manager.dispatchTask({
-      prompt: 'SLEEP_300_CLEAR_RUNNING',
+      prompt: 'SLEEP_3000_CLEAR_RUNNING',
       cwd: repoDir,
       isolation: 'none',
       waitMs: 0,
@@ -509,7 +509,7 @@ describe('TaskManager history deletion', () => {
     expect(manager.getTask(runningTask.taskId)).toBeDefined();
     expect(existsSync(worktreePath)).toBe(false);
 
-    const runningDone = await manager.waitTask(runningTask.taskId, 5000);
+    const runningDone = await manager.waitTask(runningTask.taskId, 10000);
     expect(runningDone.status).toBe('completed');
 
     // Every ledger entry that existed before clearing must still be present and unchanged.

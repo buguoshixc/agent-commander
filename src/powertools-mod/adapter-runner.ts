@@ -3,13 +3,16 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import type {
   AgentConfig,
+  AgentQuotaConfig,
   AgentQuotaStatus,
   ModelOption,
+  QuotaAlertLevel,
   ReasoningOption,
   TaskMetrics,
   TaskRecord,
   UsageDashboardSummary,
   UsageInfo,
+  UsageLedgerEntry,
   UsageTimeRange,
 } from '../shared/types.js';
 import { AcpAdapter } from '../server/adapters/acp-adapter.js';
@@ -20,25 +23,32 @@ import {
   type CompanionPermissionTier,
   evaluateCompanionPermission,
 } from '../server/permissions/policy.js';
-import { UsageLedger } from '../server/usage/ledger.js';
+import { appendLedgerEntryToFile, UsageLedger } from '../server/usage/ledger.js';
 import {
   COMPANION_MAX_DIAGNOSTIC_CHARS,
   COMPANION_MAX_MODELS,
   COMPANION_MAX_THINKING_CHARS,
+  type CompanionQuotaPill,
+  type CompanionQuotaTone,
   encodeAgentDefaultSlug,
   encodeAgentModelSlug,
   extractWorkspaceRelativePath,
   formatAgentShortLabel,
+  formatQuotaAgentLabel,
   isValidCompanionModelSlug,
   isValidCompanionSessionId,
+  mapQuotaLevelToTone,
   type NdjsonEvent,
   normalizeCompanionEfforts,
   parseCompanionTargetModel,
   type ProbeModelEntry,
   type ProbeRequest,
   type ProbeResponse,
+  type QuotaRequest,
+  type QuotaResponse,
   type RunRequest,
   sanitizeCompanionLabel,
+  sanitizeQuotaText,
 } from './adapter-protocol.js';
 import {
   type CachedProbeEntry,
@@ -47,6 +57,8 @@ import {
   loadReadOnlyAgentConfigs,
   ProbeCacheStore,
   resolveCompanionModDataDir,
+  resolveReadOnlyCommanderDataDir,
+  sortAgentsByCompanionPriority,
 } from './session-store.js';
 
 export const DEFAULT_PROBE_BUDGET_MS = 2400;
@@ -154,12 +166,249 @@ function formatQuotaSuffix(quotaStatus?: AgentQuotaStatus): string {
   return sanitizeCompanionLabel(`[${label}: ${detail}]`, 160);
 }
 
-async function loadUsageLedgerIfPresent(dataDir: string): Promise<UsageLedger> {
-  const ledger = new UsageLedger(dataDir);
-  if (existsSync(ledger.ledgerPath)) {
-    await ledger.load().catch(() => undefined);
+export function resolveCommanderDataDirForRunner(
+  deps: Pick<
+    CompanionRunnerDeps,
+    'dataDir' | 'agentCommanderDataDir' | 'loadCatalog' | 'homeDir'
+  >,
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  if (typeof deps.agentCommanderDataDir === 'string' && deps.agentCommanderDataDir.trim()) {
+    return path.resolve(deps.agentCommanderDataDir);
   }
+  if (deps.dataDir && deps.loadCatalog && !deps.homeDir && !env.AGENT_COMMANDER_DATA_DIR) {
+    return undefined;
+  }
+  return resolveReadOnlyCommanderDataDir(env, deps.homeDir);
+}
+
+async function loadUsageLedgerIfPresent(
+  dataDir: string,
+  commanderDataDir?: string,
+): Promise<UsageLedger> {
+  const ledger = new UsageLedger(dataDir);
+  const additionalPaths: string[] = [];
+  if (commanderDataDir && path.resolve(commanderDataDir) !== path.resolve(dataDir)) {
+    additionalPaths.push(path.join(commanderDataDir, 'usage-ledger.jsonl'));
+  }
+  await ledger.loadReadOnly(additionalPaths).catch(() => undefined);
   return ledger;
+}
+
+type QuotaWindowKey =
+  | 'daily_token'
+  | 'daily_cost'
+  | 'monthly_token'
+  | 'monthly_cost'
+  | 'rpm'
+  | 'tpm';
+
+interface QuotaWindowMeta {
+  window: 'daily' | 'monthly' | 'rpm' | 'tpm';
+  kind: 'token' | 'cost' | 'rpm' | 'tpm';
+  order: number;
+  zhSuffix: string;
+  enSuffix: string;
+}
+
+const QUOTA_WINDOW_META: Record<QuotaWindowKey, QuotaWindowMeta> = {
+  daily_token: { window: 'daily', kind: 'token', order: 0, zhSuffix: '日', enSuffix: ' 1d' },
+  daily_cost: { window: 'daily', kind: 'cost', order: 1, zhSuffix: '日费', enSuffix: ' 1d$' },
+  monthly_token: { window: 'monthly', kind: 'token', order: 2, zhSuffix: '月', enSuffix: ' 1mo' },
+  monthly_cost: { window: 'monthly', kind: 'cost', order: 3, zhSuffix: '月费', enSuffix: ' 1mo$' },
+  rpm: { window: 'rpm', kind: 'rpm', order: 4, zhSuffix: ' RPM', enSuffix: ' RPM' },
+  tpm: { window: 'tpm', kind: 'tpm', order: 5, zhSuffix: ' TPM', enSuffix: ' TPM' },
+};
+
+const QUOTA_RAW_ID_SUFFIX: Record<QuotaWindowKey, string> = {
+  daily_token: 'daily',
+  daily_cost: 'daily-cost',
+  monthly_token: 'monthly',
+  monthly_cost: 'monthly-cost',
+  rpm: 'rpm',
+  tpm: 'tpm',
+};
+
+const QUOTA_CURRENCY_SYMBOLS: Record<string, string> = {
+  USD: '$',
+  CNY: '¥',
+  EUR: '€',
+};
+
+interface QuotaPillCandidate {
+  agentId: string;
+  agentRank: number;
+  windowKey: QuotaWindowKey;
+  windowOrder: number;
+  window: 'daily' | 'monthly' | 'rpm' | 'tpm';
+  label: string;
+  labelEn: string;
+  remainingFraction: number;
+  usedCredits: number;
+  totalCredits: number;
+  resetsAt?: number;
+  tone: CompanionQuotaTone;
+  detail: string;
+  rawIdBase: string;
+}
+
+function quotaToneRank(tone: CompanionQuotaTone): number {
+  if (tone === 'critical') return 0;
+  if (tone === 'warning') return 1;
+  return 2;
+}
+
+function compareQuotaPillCandidates(a: QuotaPillCandidate, b: QuotaPillCandidate): number {
+  const toneDiff = quotaToneRank(a.tone) - quotaToneRank(b.tone);
+  if (toneDiff !== 0) return toneDiff;
+  if (a.remainingFraction !== b.remainingFraction) {
+    return a.remainingFraction - b.remainingFraction;
+  }
+  if (a.windowOrder !== b.windowOrder) return a.windowOrder - b.windowOrder;
+  if (a.agentRank !== b.agentRank) return a.agentRank - b.agentRank;
+  const idDiff = a.agentId.localeCompare(b.agentId);
+  if (idDiff !== 0) return idDiff;
+  return a.windowKey.localeCompare(b.windowKey);
+}
+
+function hasAnyNumericQuotaLimit(quota: AgentQuotaConfig): boolean {
+  return [
+    quota.dailyTokenLimit,
+    quota.monthlyTokenLimit,
+    quota.dailyCostLimit,
+    quota.monthlyCostLimit,
+    quota.rpmLimit,
+    quota.tpmLimit,
+  ].some((limit) => typeof limit === 'number' && Number.isFinite(limit));
+}
+
+function startOfLocalDayMs(timestamp: number): number {
+  const d = new Date(timestamp);
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+}
+
+function startOfLocalMonthMs(timestamp: number): number {
+  const d = new Date(timestamp);
+  return new Date(d.getFullYear(), d.getMonth(), 1).getTime();
+}
+
+function nextLocalDayStartUnixSeconds(nowMs: number): number {
+  const d = new Date(nowMs);
+  return Math.floor(
+    new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1, 0, 0, 0, 0).getTime() / 1000,
+  );
+}
+
+function nextLocalMonthStartUnixSeconds(nowMs: number): number {
+  const d = new Date(nowMs);
+  return Math.floor(
+    new Date(d.getFullYear(), d.getMonth() + 1, 1, 0, 0, 0, 0).getTime() / 1000,
+  );
+}
+
+function formatQuotaNumberValue(value: number): string {
+  if (!Number.isFinite(value)) return '0';
+  if (Number.isInteger(value)) return String(value);
+  return String(Math.round(value * 1_000_000) / 1_000_000);
+}
+
+function trimFixedDecimal(value: number, digits: number): string {
+  return value.toFixed(digits).replace(/\.0+$/, '').replace(/(\.\d*?)0+$/, '$1');
+}
+
+function formatQuotaCompactTokens(value: number): string {
+  const safe = Number.isFinite(value) && value > 0 ? value : 0;
+  if (safe < 1000) {
+    return Number.isInteger(safe) ? String(safe) : formatQuotaNumberValue(safe);
+  }
+  if (safe < 999_950) {
+    const kText = trimFixedDecimal(safe / 1_000, 1);
+    if (Number(kText) < 1000) return `${kText}K`;
+  }
+  return `${trimFixedDecimal(safe / 1_000_000, 1)}M`;
+}
+
+function formatQuotaCostAmount(value: number): string {
+  const safe = Number.isFinite(value) && value > 0 ? value : 0;
+  if (safe === 0) return '0.00';
+  if (safe < 0.01) {
+    return trimFixedDecimal(safe, 6) || '0';
+  }
+  return safe.toFixed(2);
+}
+
+function formatQuotaCost(value: number, currency: string): string {
+  const amount = formatQuotaCostAmount(value);
+  const trimmedCurrency = currency.trim();
+  const symbol = QUOTA_CURRENCY_SYMBOLS[trimmedCurrency.toUpperCase()];
+  if (symbol) return `${symbol}${amount}`;
+  return `${trimmedCurrency || 'USD'} ${amount}`;
+}
+
+function formatQuotaTtft(ttftMs: number): string {
+  if (ttftMs >= 1000) return `TTFT ${(ttftMs / 1000).toFixed(1)}s`;
+  return `TTFT ${Math.round(ttftMs)}ms`;
+}
+
+function collectWindowAverages(
+  entries: UsageLedgerEntry[],
+  startMs: number,
+  nowMs: number,
+): Map<string, { avgOutputTokensPerSec?: number; avgTtftMs?: number }> {
+  const speeds = new Map<string, { sum: number; count: number }>();
+  const ttfts = new Map<string, { sum: number; count: number }>();
+  for (const entry of entries) {
+    if (entry.timestamp < startMs || entry.timestamp > nowMs) continue;
+    if (
+      typeof entry.outputTokensPerSec === 'number' &&
+      Number.isFinite(entry.outputTokensPerSec)
+    ) {
+      const acc = speeds.get(entry.agentId) ?? { sum: 0, count: 0 };
+      acc.sum += entry.outputTokensPerSec;
+      acc.count += 1;
+      speeds.set(entry.agentId, acc);
+    }
+    if (typeof entry.ttftMs === 'number' && Number.isFinite(entry.ttftMs)) {
+      const acc = ttfts.get(entry.agentId) ?? { sum: 0, count: 0 };
+      acc.sum += entry.ttftMs;
+      acc.count += 1;
+      ttfts.set(entry.agentId, acc);
+    }
+  }
+  const result = new Map<string, { avgOutputTokensPerSec?: number; avgTtftMs?: number }>();
+  for (const [agentId, acc] of speeds.entries()) {
+    result.set(agentId, {
+      ...(result.get(agentId) ?? {}),
+      avgOutputTokensPerSec: acc.sum / acc.count,
+    });
+  }
+  for (const [agentId, acc] of ttfts.entries()) {
+    result.set(agentId, {
+      ...(result.get(agentId) ?? {}),
+      avgTtftMs: acc.sum / acc.count,
+    });
+  }
+  return result;
+}
+
+function makeUniqueQuotaPillId(rawId: string, usedIds: Set<string>): string {
+  const base = sanitizeQuotaText(rawId, 48) || 'quota';
+  let id = base;
+  if (usedIds.has(id)) {
+    let suffix = 2;
+    for (;;) {
+      const tail = `_${suffix}`;
+      const prefix = base.slice(0, Math.max(1, 48 - tail.length));
+      const candidate = `${prefix}${tail}`;
+      if (!usedIds.has(candidate)) {
+        id = candidate;
+        break;
+      }
+      suffix += 1;
+    }
+  }
+  usedIds.add(id);
+  return id;
 }
 
 function roundMetric(value: number): number {
@@ -278,6 +527,7 @@ export async function runProbeAction(
   const env = deps.env ?? process.env;
   const homeDir = deps.homeDir;
   const dataDir = deps.dataDir ?? resolveCompanionModDataDir(env, homeDir);
+  const commanderDataDir = resolveCommanderDataDirForRunner(deps, env);
   const now = deps.now ?? (() => Date.now());
   const detectCommandFn = deps.detectCommandFn ?? detectCommand;
   const createAdapter = deps.createAdapter ?? defaultCreateAdapter;
@@ -291,7 +541,7 @@ export async function runProbeAction(
         homeDir,
         agentCommanderDataDir: deps.agentCommanderDataDir,
       });
-  const usageLedger = await loadUsageLedgerIfPresent(dataDir);
+  const usageLedger = await loadUsageLedgerIfPresent(dataDir, commanderDataDir);
 
   const enabledAgents = catalog.agents.filter((a) => a.enabled && a.protocol !== 'host');
   const detections = await Promise.all(
@@ -473,6 +723,7 @@ export async function runExecAction(
   const env = deps.env ?? process.env;
   const homeDir = deps.homeDir;
   const dataDir = deps.dataDir ?? resolveCompanionModDataDir(env, homeDir);
+  const commanderDataDir = resolveCommanderDataDirForRunner(deps, env);
   const now = deps.now ?? (() => Date.now());
   const detectCommandFn = deps.detectCommandFn ?? detectCommand;
   const createAdapter = deps.createAdapter ?? defaultCreateAdapter;
@@ -488,7 +739,7 @@ export async function runExecAction(
         homeDir,
         agentCommanderDataDir: deps.agentCommanderDataDir,
       });
-  const usageLedger = await loadUsageLedgerIfPresent(dataDir);
+  const usageLedger = await loadUsageLedgerIfPresent(dataDir, commanderDataDir);
 
   const sessionStore = new CompanionSessionStore(dataDir);
   const probeCache = new ProbeCacheStore(dataDir);
@@ -735,9 +986,20 @@ export async function runExecAction(
       updatedAt: finishedAt,
       completedAt: finishedAt,
     };
-    await usageLedger
+    const recordedEntry = await usageLedger
       .recordTask(taskRecord, quotaConfig, ledgerAgent.protocol)
       .catch(() => undefined);
+    if (
+      recordedEntry &&
+      commanderDataDir &&
+      path.resolve(commanderDataDir) !== path.resolve(dataDir) &&
+      existsSync(commanderDataDir)
+    ) {
+      await appendLedgerEntryToFile(
+        path.join(commanderDataDir, 'usage-ledger.jsonl'),
+        recordedEntry,
+      ).catch(() => undefined);
+    }
   };
 
   const onAbort = () => {
@@ -972,6 +1234,7 @@ export async function runStatsAction(
   const env = deps.env ?? process.env;
   const homeDir = deps.homeDir;
   const dataDir = deps.dataDir ?? resolveCompanionModDataDir(env, homeDir);
+  const commanderDataDir = resolveCommanderDataDirForRunner(deps, env);
   const now = deps.now ?? (() => Date.now());
   const catalog = deps.loadCatalog
     ? deps.loadCatalog()
@@ -980,7 +1243,7 @@ export async function runStatsAction(
         homeDir,
         agentCommanderDataDir: deps.agentCommanderDataDir,
       });
-  const usageLedger = await loadUsageLedgerIfPresent(dataDir);
+  const usageLedger = await loadUsageLedgerIfPresent(dataDir, commanderDataDir);
   const range = options?.range ?? 'today';
   const agentId = options?.agentId?.trim() || undefined;
   return usageLedger.getSummary({
@@ -1025,4 +1288,225 @@ export async function runResetUsageAction(
       ? { beforeTimestamp: options.beforeTimestamp }
       : {}),
   });
+}
+
+export async function runQuotaAction(
+  _req: QuotaRequest = {},
+  deps: CompanionRunnerDeps = {},
+): Promise<QuotaResponse> {
+  try {
+    const env = deps.env ?? process.env;
+    const homeDir = deps.homeDir;
+    const dataDir = deps.dataDir ?? resolveCompanionModDataDir(env, homeDir);
+    const commanderDataDir = resolveCommanderDataDirForRunner(deps, env);
+    const now = deps.now ?? (() => Date.now());
+    const nowMs = now();
+
+    const catalog = deps.loadCatalog
+      ? deps.loadCatalog()
+      : loadReadOnlyAgentConfigs({
+          env,
+          homeDir,
+          ...(commanderDataDir ? { agentCommanderDataDir: commanderDataDir } : {}),
+        });
+    const quotas = catalog.quotas ?? {};
+    const configuredQuotaEntries = Object.entries(quotas).filter(
+      ([, quotaConfig]) => quotaConfig && hasAnyNumericQuotaLimit(quotaConfig),
+    );
+    if (configuredQuotaEntries.length === 0) {
+      return { available: false };
+    }
+
+    const usageLedger = await loadUsageLedgerIfPresent(dataDir, commanderDataDir);
+    const ledgerEntries = usageLedger.getEntries();
+    const todayMetricsByAgent = collectWindowAverages(
+      ledgerEntries,
+      startOfLocalDayMs(nowMs),
+      nowMs,
+    );
+    const monthMetricsByAgent = collectWindowAverages(
+      ledgerEntries,
+      startOfLocalMonthMs(nowMs),
+      nowMs,
+    );
+    const agentById = new Map(catalog.agents.map((agent) => [agent.id, agent]));
+    const sortedCatalogAgents = sortAgentsByCompanionPriority(catalog.agents);
+    const agentRank = new Map<string, number>();
+    for (const [index, agent] of sortedCatalogAgents.entries()) {
+      if (!agentRank.has(agent.id)) agentRank.set(agent.id, index);
+    }
+
+    const candidatesByAgent = new Map<string, QuotaPillCandidate[]>();
+    for (const [agentId, quota] of configuredQuotaEntries) {
+      const status = usageLedger.evaluateAgentQuota(agentId, quota, nowMs);
+      const agent = agentById.get(agentId);
+      const baseLabel = formatQuotaAgentLabel(agent ?? { id: agentId, name: agentId });
+      const todayMetrics = todayMetricsByAgent.get(agentId);
+      const monthMetrics = monthMetricsByAgent.get(agentId);
+      const limits: Array<{ key: QuotaWindowKey; limit: number | undefined; used: number }> = [
+        { key: 'daily_token', limit: quota.dailyTokenLimit, used: status.todayTokens },
+        { key: 'daily_cost', limit: quota.dailyCostLimit, used: status.todayCost },
+        { key: 'monthly_token', limit: quota.monthlyTokenLimit, used: status.monthTokens },
+        { key: 'monthly_cost', limit: quota.monthlyCostLimit, used: status.monthCost },
+        { key: 'rpm', limit: quota.rpmLimit, used: status.rpm },
+        { key: 'tpm', limit: quota.tpmLimit, used: status.tpm },
+      ];
+      const agentCandidates: QuotaPillCandidate[] = [];
+      for (const { key, limit, used } of limits) {
+        if (typeof limit !== 'number' || !Number.isFinite(limit)) continue;
+        const meta = QUOTA_WINDOW_META[key];
+        const usedCredits =
+          typeof used === 'number' && Number.isFinite(used) && used > 0 ? used : 0;
+        const totalCredits = limit > 0 ? limit : 0;
+        const pct =
+          limit <= 0
+            ? usedCredits > 0
+              ? 100
+              : 0
+            : (usedCredits / limit) * 100;
+        const rawRemaining =
+          limit <= 0 ? (usedCredits > 0 ? 0 : 1) : 1 - usedCredits / limit;
+        const remainingFraction =
+          Math.round(Math.min(1, Math.max(0, rawRemaining)) * 10000) / 10000;
+        const warnThresholdPct =
+          typeof quota.warnThresholdPct === 'number' && Number.isFinite(quota.warnThresholdPct)
+            ? quota.warnThresholdPct
+            : 80;
+        const level: QuotaAlertLevel =
+          pct >= 100 ? 'exceeded' : pct >= warnThresholdPct ? 'warning' : 'ok';
+        const tone = mapQuotaLevelToTone(level);
+        const resetsAt =
+          meta.window === 'daily'
+            ? nextLocalDayStartUnixSeconds(nowMs)
+            : meta.window === 'monthly'
+              ? nextLocalMonthStartUnixSeconds(nowMs)
+              : undefined;
+        const currency = status.currency || 'USD';
+        let detailHead: string;
+        if (key === 'daily_token') {
+          detailHead = `${baseLabel} 今日已用 ${formatQuotaCompactTokens(usedCredits)} / ${formatQuotaCompactTokens(totalCredits)} tokens`;
+        } else if (key === 'monthly_token') {
+          detailHead = `${baseLabel} 本月已用 ${formatQuotaCompactTokens(usedCredits)} / ${formatQuotaCompactTokens(totalCredits)} tokens`;
+        } else if (key === 'daily_cost') {
+          detailHead = `${baseLabel} 今日费用 ${formatQuotaCost(usedCredits, currency)} / ${formatQuotaCost(totalCredits, currency)}`;
+        } else if (key === 'monthly_cost') {
+          detailHead = `${baseLabel} 本月费用 ${formatQuotaCost(usedCredits, currency)} / ${formatQuotaCost(totalCredits, currency)}`;
+        } else if (key === 'rpm') {
+          detailHead = `${baseLabel} RPM ${formatQuotaNumberValue(usedCredits)} / ${formatQuotaNumberValue(totalCredits)}`;
+        } else {
+          detailHead = `${baseLabel} TPM ${formatQuotaCompactTokens(usedCredits)} / ${formatQuotaCompactTokens(totalCredits)}`;
+        }
+        const detailSegments: string[] = [detailHead];
+        if (meta.kind !== 'cost') {
+          const costForWindow = meta.window === 'monthly' ? status.monthCost : status.todayCost;
+          if (
+            typeof costForWindow === 'number' &&
+            Number.isFinite(costForWindow) &&
+            costForWindow > 0
+          ) {
+            detailSegments.push(`费用 ${formatQuotaCost(costForWindow, currency)}`);
+          }
+        }
+        const preferredMetrics =
+          meta.window === 'monthly'
+            ? {
+                avgOutputTokensPerSec:
+                  todayMetrics?.avgOutputTokensPerSec ?? monthMetrics?.avgOutputTokensPerSec,
+                avgTtftMs: todayMetrics?.avgTtftMs ?? monthMetrics?.avgTtftMs,
+              }
+            : {
+                avgOutputTokensPerSec: todayMetrics?.avgOutputTokensPerSec,
+                avgTtftMs: todayMetrics?.avgTtftMs,
+              };
+        const avgOutputTokensPerSec = preferredMetrics.avgOutputTokensPerSec;
+        if (
+          typeof avgOutputTokensPerSec === 'number' &&
+          Number.isFinite(avgOutputTokensPerSec)
+        ) {
+          detailSegments.push(`均速 ${avgOutputTokensPerSec.toFixed(1)} tok/s`);
+        }
+        const avgTtftMs = preferredMetrics.avgTtftMs;
+        if (typeof avgTtftMs === 'number' && Number.isFinite(avgTtftMs)) {
+          detailSegments.push(formatQuotaTtft(avgTtftMs));
+        }
+        if (
+          key !== 'rpm' &&
+          typeof status.rpm === 'number' &&
+          Number.isFinite(status.rpm) &&
+          status.rpm > 0
+        ) {
+          detailSegments.push(`RPM ${formatQuotaNumberValue(status.rpm)}`);
+        }
+        if (
+          key !== 'tpm' &&
+          typeof status.tpm === 'number' &&
+          Number.isFinite(status.tpm) &&
+          status.tpm > 0
+        ) {
+          detailSegments.push(`TPM ${formatQuotaCompactTokens(status.tpm)}`);
+        }
+        agentCandidates.push({
+          agentId,
+          agentRank: agentRank.get(agentId) ?? Number.MAX_SAFE_INTEGER,
+          windowKey: key,
+          windowOrder: meta.order,
+          window: meta.window,
+          label: sanitizeQuotaText(`${baseLabel}${meta.zhSuffix}`, 24),
+          labelEn: sanitizeQuotaText(`${baseLabel}${meta.enSuffix}`, 24),
+          remainingFraction,
+          usedCredits,
+          totalCredits,
+          ...(resetsAt !== undefined ? { resetsAt } : {}),
+          tone,
+          detail: sanitizeQuotaText(detailSegments.join(' | '), 240),
+          rawIdBase: `${agentId}-${QUOTA_RAW_ID_SUFFIX[key]}`,
+        });
+      }
+      agentCandidates.sort(compareQuotaPillCandidates);
+      candidatesByAgent.set(agentId, agentCandidates);
+    }
+
+    const primaries: QuotaPillCandidate[] = [];
+    const secondaries: QuotaPillCandidate[] = [];
+    for (const agentCandidates of candidatesByAgent.values()) {
+      if (agentCandidates.length === 0) continue;
+      primaries.push(agentCandidates[0]!);
+      for (let index = 1; index < agentCandidates.length; index += 1) {
+        secondaries.push(agentCandidates[index]!);
+      }
+    }
+    if (primaries.length === 0) return { available: false };
+    primaries.sort(compareQuotaPillCandidates);
+    secondaries.sort(compareQuotaPillCandidates);
+    const selected: QuotaPillCandidate[] = primaries.slice(0, 4);
+    for (const candidate of secondaries) {
+      if (selected.length >= 4) break;
+      selected.push(candidate);
+    }
+    selected.sort(compareQuotaPillCandidates);
+
+    const usedIds = new Set<string>();
+    const pills: CompanionQuotaPill[] = selected.map((candidate) => {
+      const id = makeUniqueQuotaPillId(candidate.rawIdBase, usedIds);
+      return {
+        id,
+        window: candidate.window,
+        label: candidate.label,
+        labelEn: candidate.labelEn,
+        remainingFraction: candidate.remainingFraction,
+        usedCredits: candidate.usedCredits,
+        totalCredits: candidate.totalCredits,
+        ...(candidate.resetsAt !== undefined ? { resetsAt: candidate.resetsAt } : {}),
+        tone: candidate.tone,
+        detail: candidate.detail,
+      };
+    });
+    return {
+      available: true,
+      label: sanitizeQuotaText('Agent Commander', 40),
+      pills,
+    };
+  } catch {
+    return { available: false };
+  }
 }

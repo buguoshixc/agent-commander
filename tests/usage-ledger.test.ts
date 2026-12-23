@@ -1,8 +1,13 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { MAX_LEDGER_ENTRIES, UsageLedger } from '../src/server/usage/ledger.js';
+import {
+  appendLedgerEntryToFile,
+  MAX_LEDGER_ENTRIES,
+  UsageLedger,
+} from '../src/server/usage/ledger.js';
 import type {
   AgentQuotaConfig,
   TaskRecord,
@@ -59,6 +64,27 @@ function makeTask(input: {
     ...(input.usage ? { usage: input.usage } : {}),
   };
   return task;
+}
+
+function makeStoredEntry(
+  overrides: Partial<UsageLedgerEntry> & Pick<UsageLedgerEntry, 'id' | 'agentId' | 'timestamp'>,
+): UsageLedgerEntry {
+  return {
+    agentName: overrides.agentId,
+    status: 'completed',
+    startedAt: overrides.timestamp - 1000,
+    durationMs: 1000,
+    activeDurationMs: 1000,
+    approvalWaitMs: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    cachedInputTokens: 0,
+    cachedWriteTokens: 0,
+    thoughtTokens: 0,
+    totalTokens: 0,
+    outputChars: 0,
+    ...overrides,
+  };
 }
 
 describe('UsageLedger', () => {
@@ -619,7 +645,7 @@ describe('UsageLedger', () => {
     const dir = await makeTempDir();
     const ledger = new UsageLedger(dir);
     await ledger.load();
-    const now = Date.now();
+    const now = new Date(2025, 0, 15, 12, 0, 0).getTime();
     const old = now - 10_000;
 
     await ledger.recordTask(
@@ -676,5 +702,178 @@ describe('UsageLedger', () => {
     expect(ledger.getEntries()).toEqual([]);
     expect(await readFile(ledger.ledgerPath, 'utf8')).toBe('');
     expect(ledger.evaluateAgentQuota('agent-a').rpm).toBe(0);
+  });
+
+  it('loadReadOnly merges multiple files, deduplicates by entry.id, skips malformed lines, and creates no files or directories', async () => {
+    const root = await makeTempDir();
+    const dirA = path.join(root, 'a');
+    const dirB = path.join(root, 'b');
+    await mkdir(dirA, { recursive: true });
+    await mkdir(dirB, { recursive: true });
+    const fileA = path.join(dirA, 'usage-ledger.jsonl');
+    const fileB = path.join(dirB, 'usage-ledger.jsonl');
+    const missingFile = path.join(root, 'missing', 'usage-ledger.jsonl');
+    const now = new Date(2025, 0, 15, 12, 0, 0).getTime();
+    const shared = makeStoredEntry({
+      id: 'led_shared',
+      agentId: 'dsh',
+      timestamp: now - 2000,
+      totalTokens: 400,
+      costAmount: 0.4,
+      costCurrency: 'USD',
+    });
+    const entryA = makeStoredEntry({
+      id: 'led_a',
+      agentId: 'dsh',
+      timestamp: now - 3000,
+      totalTokens: 100,
+    });
+    const entryB = makeStoredEntry({
+      id: 'led_b',
+      agentId: 'claude-acp',
+      timestamp: now - 1000,
+      totalTokens: 250,
+    });
+    const duplicateShared = makeStoredEntry({
+      ...shared,
+      timestamp: now - 2000,
+    });
+    await writeFile(
+      fileA,
+      `${JSON.stringify(entryA)}\nnot valid json\n[]\n{"agentId":"dsh"}\n${JSON.stringify(shared)}\n`,
+      'utf8',
+    );
+    await writeFile(
+      fileB,
+      `${JSON.stringify(duplicateShared)}\n{broken\n\n${JSON.stringify(entryB)}`,
+      'utf8',
+    );
+    const beforeA = await readdir(dirA);
+    const beforeB = await readdir(dirB);
+
+    const ledger = await UsageLedger.loadReadOnly([fileA, fileB, missingFile]);
+    const entries = ledger.getEntries();
+    expect(entries.map((entry) => entry.id)).toEqual(['led_a', 'led_shared', 'led_b']);
+    expect(entries.filter((entry) => entry.id === 'led_shared')).toHaveLength(1);
+    expect(entries.find((entry) => entry.id === 'led_shared')?.totalTokens).toBe(400);
+    expect(entries.find((entry) => entry.id === 'led_b')?.totalTokens).toBe(250);
+    expect(ledger.getRevision()).toBeGreaterThanOrEqual(1);
+    expect(await readdir(dirA)).toEqual(beforeA);
+    expect(await readdir(dirB)).toEqual(beforeB);
+    expect(existsSync(path.join(root, 'missing'))).toBe(false);
+
+    const absentDir = path.join(root, 'absent');
+    const emptyLedger = await UsageLedger.loadReadOnly([
+      path.join(absentDir, 'usage-ledger.jsonl'),
+    ]);
+    expect(emptyLedger.getEntries()).toEqual([]);
+    expect(existsSync(absentDir)).toBe(false);
+  });
+
+  it('syncs externally appended ledger entries immediately on live instances via getRevision, evaluateAgentQuota, getSummary, and syncFromDiskIfChanged', async () => {
+    const dir = await makeTempDir();
+    const ledger = new UsageLedger(dir);
+    await ledger.load();
+    const now = new Date(2025, 0, 15, 12, 0, 0).getTime();
+    const baseEntry = await ledger.recordTask(
+      makeTask({
+        taskId: 'base',
+        completedAt: now - 3000,
+        usage: {
+          used: 100,
+          size: 1000,
+          totalTokens: 100,
+          cost: { amount: 0.1, currency: 'USD' },
+        },
+      }),
+      undefined,
+      'cli',
+    );
+    const quota: AgentQuotaConfig = {
+      agentId: 'dsh',
+      dailyTokenLimit: 1000,
+      monthlyTokenLimit: 10000,
+      enforcement: 'warn',
+    };
+    const revInitial = ledger.getRevision();
+    expect(revInitial).toBeGreaterThan(0);
+
+    const external1 = makeStoredEntry({
+      id: 'led_ext_1',
+      agentId: 'dsh',
+      agentName: 'DSH',
+      timestamp: now - 2000,
+      totalTokens: 400,
+      costAmount: 0.5,
+      costCurrency: 'USD',
+    });
+    await appendLedgerEntryToFile(ledger.ledgerPath, external1);
+
+    // evaluateAgentQuota picks up the external append without a manual reload.
+    const quotaAfterFirst = ledger.evaluateAgentQuota('dsh', quota, now);
+    expect(quotaAfterFirst.todayTokens).toBe(500);
+    expect(quotaAfterFirst.todayCost).toBeCloseTo(0.6, 10);
+    expect(quotaAfterFirst.monthTokens).toBe(500);
+    const revAfterFirst = ledger.getRevision();
+    expect(revAfterFirst).toBeGreaterThan(revInitial);
+    // No new disk change -> calling getRevision again does not bump the revision.
+    expect(ledger.getRevision()).toBe(revAfterFirst);
+
+    const external2 = makeStoredEntry({
+      id: 'led_ext_2',
+      agentId: 'dsh',
+      agentName: 'DSH',
+      timestamp: now - 1000,
+      totalTokens: 300,
+      costAmount: 0.25,
+      costCurrency: 'USD',
+    });
+    await appendLedgerEntryToFile(ledger.ledgerPath, external2);
+
+    // getSummary picks up the second external append without double counting or losing base data.
+    const summary = ledger.getSummary({
+      range: 'today',
+      agents: [{ id: 'dsh', name: 'DSH' }],
+      quotas: { dsh: quota },
+      now,
+    });
+    expect(summary.totals.totalTokens).toBe(800);
+    expect(summary.totals.totalCostByCurrency).toEqual({ USD: 0.85 });
+    expect(summary.totals.currentTpm).toBe(800);
+    const dshSummary = summary.byAgent.find((agent) => agent.agentId === 'dsh');
+    expect(dshSummary?.totalTokens).toBe(800);
+    expect(dshSummary?.quotaStatus.todayTokens).toBe(800);
+    expect(dshSummary?.quotaStatus.todayCost).toBeCloseTo(0.85, 10);
+    const revAfterSecond = ledger.getRevision();
+    expect(revAfterSecond).toBeGreaterThan(revAfterFirst);
+
+    const external3 = makeStoredEntry({
+      id: 'led_ext_3',
+      agentId: 'dsh',
+      agentName: 'DSH',
+      timestamp: now - 500,
+      totalTokens: 50,
+    });
+    await appendLedgerEntryToFile(ledger.ledgerPath, external3);
+    const revAfterThird = ledger.getRevision();
+    expect(revAfterThird).toBeGreaterThan(revAfterSecond);
+    expect(ledger.getEntries().map((entry) => entry.id)).toContain('led_ext_3');
+    expect(ledger.getEntries().map((entry) => entry.id)).toEqual(
+      expect.arrayContaining([baseEntry.id, 'led_ext_1', 'led_ext_2', 'led_ext_3']),
+    );
+    expect(ledger.syncFromDiskIfChanged()).toBe(false);
+
+    const external4 = makeStoredEntry({
+      id: 'led_ext_4',
+      agentId: 'claude-acp',
+      agentName: 'Claude',
+      timestamp: now - 400,
+      totalTokens: 75,
+    });
+    await appendLedgerEntryToFile(ledger.ledgerPath, external4);
+    expect(ledger.syncFromDiskIfChanged()).toBe(true);
+    expect(ledger.syncFromDiskIfChanged()).toBe(false);
+    expect(ledger.getEntries().map((entry) => entry.id)).toContain('led_ext_4');
+    expect(ledger.getRevision()).toBeGreaterThan(revAfterThird);
   });
 });

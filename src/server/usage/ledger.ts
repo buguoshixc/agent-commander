@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import { appendFile, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { appendFile, mkdir, open, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type {
   AgentProtocol,
@@ -153,6 +153,70 @@ function sanitizeLoadedEntry(raw: Record<string, unknown>): UsageLedgerEntry | u
   return entry;
 }
 
+function parseLedgerJsonl(raw: string): UsageLedgerEntry[] {
+  const loaded: UsageLedgerEntry[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+      const entry = sanitizeLoadedEntry(parsed as Record<string, unknown>);
+      if (entry) loaded.push(entry);
+    } catch {
+      // Skip malformed JSON lines without discarding the rest of the ledger.
+    }
+  }
+  return loaded;
+}
+
+function dedupeAndSortLedgerEntries(entries: UsageLedgerEntry[]): UsageLedgerEntry[] {
+  const byId = new Map<string, UsageLedgerEntry>();
+  for (const entry of entries) {
+    byId.set(entry.id, entry);
+  }
+  const unique = [...byId.values()];
+  unique.sort((a, b) => a.timestamp - b.timestamp);
+  return unique.length > MAX_LEDGER_ENTRIES ? unique.slice(-MAX_LEDGER_ENTRIES) : unique;
+}
+
+export async function appendLedgerEntryToFile(
+  ledgerPath: string,
+  entry: UsageLedgerEntry,
+  options?: { createDir?: boolean },
+): Promise<void> {
+  const dir = path.dirname(ledgerPath);
+  if (!existsSync(dir)) {
+    if (!options?.createDir) {
+      throw new Error(`Ledger directory does not exist: ${dir}`);
+    }
+    await mkdir(dir, { recursive: true });
+  }
+
+  let prefix = '';
+  if (existsSync(ledgerPath)) {
+    try {
+      const handle = await open(ledgerPath, 'r');
+      try {
+        const info = await handle.stat();
+        if (info.size > 0) {
+          const tail = Buffer.alloc(1);
+          const { bytesRead } = await handle.read(tail, 0, 1, info.size - 1);
+          if (bytesRead > 0 && tail[0] !== 0x0a) {
+            prefix = '\n';
+          }
+        }
+      } finally {
+        await handle.close();
+      }
+    } catch {
+      // If the tail cannot be inspected, still append with a newline boundary.
+      prefix = '\n';
+    }
+  }
+  await appendFile(ledgerPath, `${prefix}${JSON.stringify(entry)}\n`, 'utf8');
+}
+
 function averageNumber(values: number[]): number | undefined {
   if (values.length === 0) return undefined;
   let sum = 0;
@@ -296,19 +360,110 @@ export class UsageLedger {
   private writeQueue: Promise<void> = Promise.resolve();
   private fileEndsWithNewline = true;
   private revision = 0;
+  private lastLoadedMtimeMs: number | undefined;
+  private lastLoadedSize: number | undefined;
+  private inFlightWrites = 0;
+  private readOnlyAdditionalPaths: string[] = [];
 
   constructor(readonly dataDir: string) {
     this.ledgerPath = path.join(dataDir, 'usage-ledger.jsonl');
   }
 
+  static async loadReadOnly(ledgerPaths: string[]): Promise<UsageLedger> {
+    const normalized = (Array.isArray(ledgerPaths) ? ledgerPaths : [])
+      .filter(
+        (candidate): candidate is string =>
+          typeof candidate === 'string' && candidate.trim().length > 0,
+      )
+      .map((candidate) => path.resolve(candidate));
+    if (normalized.length === 0) {
+      throw new Error('UsageLedger.loadReadOnly requires at least one ledger path');
+    }
+    const primaryPath = normalized[0]!;
+    const ledger = new UsageLedger(path.dirname(primaryPath));
+    const additionalPaths = normalized.slice(1);
+    if (path.resolve(ledger.ledgerPath) !== primaryPath) {
+      additionalPaths.unshift(primaryPath);
+    }
+    await ledger.loadReadOnly(additionalPaths);
+    return ledger;
+  }
+
+  async loadReadOnly(additionalLedgerPaths: string[] = []): Promise<void> {
+    const primaryPath = path.resolve(this.ledgerPath);
+    const paths: string[] = [this.ledgerPath];
+    const seen = new Set<string>([primaryPath]);
+    for (const candidate of additionalLedgerPaths) {
+      if (typeof candidate !== 'string' || !candidate.trim()) continue;
+      const resolved = path.resolve(candidate);
+      if (seen.has(resolved)) continue;
+      seen.add(resolved);
+      paths.push(candidate);
+    }
+
+    this.readOnlyAdditionalPaths = paths.slice(1).map((candidate) => path.resolve(candidate));
+    this.fileEndsWithNewline = true;
+    const merged: UsageLedgerEntry[] = [];
+    for (const filePath of paths) {
+      try {
+        if (!existsSync(filePath)) continue;
+        const raw = await readFile(filePath, 'utf8');
+        if (path.resolve(filePath) === primaryPath) {
+          this.fileEndsWithNewline = raw.length === 0 || raw.endsWith('\n');
+        }
+        merged.push(...parseLedgerJsonl(raw));
+      } catch {
+        // Skip unreadable ledger files without discarding entries from other paths.
+      }
+    }
+    this.entries = dedupeAndSortLedgerEntries(merged);
+    this.seedSessionCumulativeCost(this.entries);
+    this.revision += 1;
+    this.captureFileStats();
+  }
+
+  syncFromDiskIfChanged(): boolean {
+    if (this.inFlightWrites > 0) return false;
+    try {
+      if (!existsSync(this.ledgerPath)) return false;
+      const info = statSync(this.ledgerPath);
+      if (info.size === this.lastLoadedSize && info.mtimeMs === this.lastLoadedMtimeMs) {
+        return false;
+      }
+      const raw = readFileSync(this.ledgerPath, 'utf8');
+      this.fileEndsWithNewline = raw.length === 0 || raw.endsWith('\n');
+      const merged = parseLedgerJsonl(raw);
+      for (const additionalPath of this.readOnlyAdditionalPaths) {
+        if (!existsSync(additionalPath)) continue;
+        try {
+          merged.push(...parseLedgerJsonl(readFileSync(additionalPath, 'utf8')));
+        } catch {
+          // Skip unreadable companion ledger files.
+        }
+      }
+      this.entries = dedupeAndSortLedgerEntries(merged);
+      this.seedSessionCumulativeCost(this.entries);
+      this.revision += 1;
+      this.lastLoadedMtimeMs = info.mtimeMs;
+      this.lastLoadedSize = info.size;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async load(): Promise<void> {
     this.entries = [];
+    this.readOnlyAdditionalPaths = [];
     this.sessionCumulativeCost.clear();
     this.fileEndsWithNewline = true;
     this.revision += 1;
 
     await mkdir(this.dataDir, { recursive: true });
-    if (!existsSync(this.ledgerPath)) return;
+    if (!existsSync(this.ledgerPath)) {
+      this.captureFileStats();
+      return;
+    }
 
     let raw = '';
     try {
@@ -319,23 +474,12 @@ export class UsageLedger {
           error instanceof Error ? error.message : String(error)
         }\n`,
       );
+      this.captureFileStats();
       return;
     }
 
     this.fileEndsWithNewline = raw.length === 0 || raw.endsWith('\n');
-    const loaded: UsageLedgerEntry[] = [];
-    for (const line of raw.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      try {
-        const parsed = JSON.parse(trimmed) as unknown;
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
-        const entry = sanitizeLoadedEntry(parsed as Record<string, unknown>);
-        if (entry) loaded.push(entry);
-      } catch {
-        // Skip malformed JSON lines without discarding the rest of the ledger.
-      }
-    }
+    const loaded = parseLedgerJsonl(raw);
 
     let kept = loaded;
     let needsCompaction = false;
@@ -349,17 +493,21 @@ export class UsageLedger {
       const snapshot = kept.slice();
       await this.enqueueWrite(() => this.rewriteLedger(snapshot));
     }
+    this.captureFileStats();
   }
 
   getEntries(): UsageLedgerEntry[] {
+    this.syncFromDiskIfChanged();
     return structuredClone(this.entries);
   }
 
   getRevision(): number {
+    this.syncFromDiskIfChanged();
     return this.revision;
   }
 
   hasQuotaTraffic(agentIds: ReadonlySet<string>, now = Date.now()): boolean {
+    this.syncFromDiskIfChanged();
     if (agentIds.size === 0) return false;
     const cutoff = now - ROLLING_WINDOW_MS;
     for (const [agentId, starts] of this.recentRequests.entries()) {
@@ -426,6 +574,7 @@ export class UsageLedger {
   }
 
   getRpmBackoffDelayMs(agentId: string, rpmLimit?: number, now = Date.now()): number {
+    this.syncFromDiskIfChanged();
     if (rpmLimit === undefined || !Number.isFinite(rpmLimit) || rpmLimit <= 0) return 0;
     const limit = Math.floor(rpmLimit);
     if (limit <= 0) return 0;
@@ -536,6 +685,7 @@ export class UsageLedger {
       await appendFile(this.ledgerPath, `${prefix}${JSON.stringify(entry)}\n`, 'utf8');
       this.fileEndsWithNewline = true;
     });
+    this.captureFileStats();
 
     return entry;
   }
@@ -545,6 +695,7 @@ export class UsageLedger {
     quotaConfig?: AgentQuotaConfig,
     now = Date.now(),
   ): AgentQuotaStatus {
+    this.syncFromDiskIfChanged();
     const dayStart = startOfLocalDay(now);
     const monthStart = startOfLocalMonth(now);
     const agentEntries = this.entries.filter(
@@ -669,6 +820,7 @@ export class UsageLedger {
   }
 
   getSummary(options: UsageSummaryOptions): UsageDashboardSummary {
+    this.syncFromDiskIfChanged();
     const now = options.now ?? Date.now();
     const filtered = this.filterEntries(options.range, options.agentId, now);
     const stats = aggregateEntries(filtered);
@@ -806,7 +958,7 @@ export class UsageLedger {
     agentId?: string;
     beforeTimestamp?: number;
   }): Promise<{ removed: number; remaining: number }> {
-    return await this.enqueueWrite(async () => {
+    const result = await this.enqueueWrite(async () => {
       const kept: UsageLedgerEntry[] = [];
       let removed = 0;
       for (const entry of this.entries) {
@@ -832,9 +984,12 @@ export class UsageLedger {
       await this.rewriteLedger(kept);
       return { removed, remaining: kept.length };
     });
+    this.captureFileStats();
+    return result;
   }
 
   exportRecords(format: 'json' | 'csv', range: UsageTimeRange, agentId?: string): string {
+    this.syncFromDiskIfChanged();
     const filtered = this.filterEntries(range, agentId, Date.now());
     if (format === 'json') {
       return JSON.stringify(filtered, null, 2);
@@ -982,12 +1137,34 @@ export class UsageLedger {
   }
 
   private enqueueWrite<T>(operation: () => Promise<T>): Promise<T> {
-    const result = this.writeQueue.catch(() => undefined).then(operation);
+    this.inFlightWrites += 1;
+    const run = this.writeQueue.catch(() => undefined).then(operation);
+    const result = run.finally(() => {
+      this.inFlightWrites = Math.max(0, this.inFlightWrites - 1);
+      if (this.inFlightWrites === 0) {
+        this.captureFileStats();
+      }
+    });
     this.writeQueue = result.then(
       () => undefined,
       () => undefined,
     );
     return result;
+  }
+
+  private captureFileStats(): void {
+    try {
+      if (existsSync(this.ledgerPath)) {
+        const info = statSync(this.ledgerPath);
+        this.lastLoadedMtimeMs = info.mtimeMs;
+        this.lastLoadedSize = info.size;
+      } else {
+        this.lastLoadedMtimeMs = undefined;
+        this.lastLoadedSize = undefined;
+      }
+    } catch {
+      // Ignore transient stat errors; the next sync retries.
+    }
   }
 
   private async rewriteLedger(entries: UsageLedgerEntry[]): Promise<void> {
@@ -1000,5 +1177,6 @@ export class UsageLedger {
     await writeFile(tmpPath, content, 'utf8');
     await rename(tmpPath, this.ledgerPath);
     this.fileEndsWithNewline = true;
+    this.captureFileStats();
   }
 }

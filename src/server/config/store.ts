@@ -132,6 +132,11 @@ export interface ResolveDefaultDataDirOptions {
   moduleDir?: string;
 }
 
+export interface ConfigStoreOptions {
+  companionSignalPath?: string | null;
+  homeDir?: string;
+}
+
 /** Matches `<qoderRoot>/plugins/cache/...` where qoderRoot ends in `.qoder` or `.qoder-cn`. */
 const QODER_CACHE_PATH_PATTERN = /^(.*[\\/]\.qoder(?:-cn)?)[\\/]plugins[\\/]cache[\\/]/i;
 
@@ -198,6 +203,61 @@ export function resolveDefaultDataDir(options: ResolveDefaultDataDirOptions = {}
   }
 
   return path.join(homeDir, '.gemini', 'config', 'plugin-data', 'agent-commander');
+}
+
+function normalizePathForComparison(filePath: string): string {
+  const resolved = path.resolve(filePath);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function resolveCompanionQuotaSignalPath(
+  dataDir: string,
+  options?: ConfigStoreOptions,
+): string | undefined {
+  const companionSignalPath = options?.companionSignalPath;
+  if (companionSignalPath === null) return undefined;
+  if (typeof companionSignalPath === 'string') {
+    return companionSignalPath.trim() ? path.resolve(companionSignalPath) : undefined;
+  }
+  const homeDir = options?.homeDir ?? os.homedir();
+  const standardAntigravityDataDir = path.join(
+    homeDir,
+    '.gemini',
+    'antigravity',
+    'plugin_data',
+    'agent-commander',
+  );
+  const standardLegacyDataDir = path.join(
+    homeDir,
+    '.gemini',
+    'config',
+    'plugin-data',
+    'agent-commander',
+  );
+  const normalizedDataDir = normalizePathForComparison(dataDir);
+  const isStandardDataDir =
+    normalizedDataDir === normalizePathForComparison(standardAntigravityDataDir) ||
+    normalizedDataDir === normalizePathForComparison(standardLegacyDataDir);
+  if (!isStandardDataDir) return undefined;
+
+  const companionPluginDir = path.join(
+    homeDir,
+    '.gemini',
+    'config',
+    'plugins',
+    'agy-powertools-mods-agent-commander',
+  );
+  const companionPluginDataDir = path.join(
+    homeDir,
+    '.gemini',
+    'antigravity',
+    'plugin_data',
+    'agy-powertools-mods-agent-commander',
+  );
+  if (!existsSync(companionPluginDir) && !existsSync(companionPluginDataDir)) {
+    return undefined;
+  }
+  return path.join(companionPluginDataDir, 'settings.json');
 }
 
 function clonePermissionArgs(
@@ -440,13 +500,16 @@ function mergeSchedulingSettings(
 export class ConfigStore {
   readonly dataDir: string;
   readonly configPath: string;
+  readonly companionSignalPath: string | undefined;
   private settings: CommanderSettings;
   private writeQueue: Promise<void> = Promise.resolve();
   private revision = 0;
+  private quotaSignalRevision = 0;
 
-  constructor(dataDir?: string) {
+  constructor(dataDir?: string, options?: ConfigStoreOptions) {
     this.dataDir = path.resolve(dataDir ?? resolveDefaultDataDir());
     this.configPath = path.join(this.dataDir, 'config.json');
+    this.companionSignalPath = resolveCompanionQuotaSignalPath(this.dataDir, options);
     this.settings = createDefaultSettings();
   }
 
@@ -694,6 +757,7 @@ export class ConfigStore {
     };
     this.revision += 1;
     await this.save();
+    await this.touchCompanionQuotaSignal().catch(() => undefined);
     return this.getSettings();
   }
 
@@ -711,7 +775,27 @@ export class ConfigStore {
     this.settings = next;
     this.revision += 1;
     await this.save();
+    await this.touchCompanionQuotaSignal().catch(() => undefined);
     return this.getSettings();
+  }
+
+  async touchCompanionQuotaSignal(): Promise<void> {
+    if (!this.companionSignalPath) return;
+    try {
+      this.quotaSignalRevision += 1;
+      const payload = {
+        schemaVersion: 1,
+        source: 'agent-commander',
+        quotaRevision: this.quotaSignalRevision,
+        quotaUpdatedAt: Date.now(),
+        configuredAgents: Object.keys(this.settings.quotas ?? {}).sort((a, b) =>
+          a.localeCompare(b),
+        ),
+      };
+      await atomicWriteJson(this.companionSignalPath, payload);
+    } catch {
+      // Best-effort refresh signal for Powertools auto-refresh.
+    }
   }
 
   private async save(): Promise<void> {

@@ -43,20 +43,23 @@
 
 - **不修改客户端与 Powertools 本体**：不触碰 `app.asar`，不写入或修改 `~/.gemini/config/plugins/agy-powertools/`，不读取 Powertools 配置文件或系统凭据管理器/钥匙串。
 - **本地读写路径披露**：
-  - 只读（可选）：优先读取 `~/.gemini/antigravity/plugin_data/agent-commander/config.json`，不存在时回退至 `~/.gemini/config/plugin-data/agent-commander/config.json`（两处均兼容旧版 `settings.json`）；用于只读同步用户自定义 Agent 列表、启用状态与 `quotas`，以及每个 Agent 的 `defaultModel` / `defaultReasoningEffort`（在 `<agent>/default` 调用与 ACP 探测时自动生效）。
-  - 读写（仅本伴生插件私有目录）：`~/.gemini/antigravity/plugin_data/agy-powertools-mods-agent-commander/`（保存 `probe-cache.json` 模型缓存与 `sessions.json` 会话映射；`ephemeral: true` 调用时严格零落盘）。
-- **子进程与联网范围**：仅以 `shell: false` 启动用户本机已安装且显式启用的 ACP/CLI 程序（如 `dsh`、`qodercli`、`claude`、`codex`、`gemini`、`codebuddy`、`qwen`、`kimi`、`cursor-agent`/`agent`、`copilot`、`opencode`、`agy`、`kiro-cli`、`junie`、`goose`、`auggie`、`vibe-acp`、`cline`、`droid`、`amp`、`devin`、`openhands`、`aider`、`cn`、`crush`、`trae-cli`）；本插件自身**不发起任何隐式外连、远程下载或热更新**。
+  - 只读（可选）：优先读取 `~/.gemini/antigravity/plugin_data/agent-commander/config.json`，不存在时回退至 `~/.gemini/config/plugin-data/agent-commander/config.json`（两处均兼容旧版 `settings.json`；若两处均无配置文件，则继续检查 `usage-ledger.jsonl` 所在目录）；用于只读同步用户自定义 Agent 列表、启用状态与 `quotas`、每个 Agent 的 `defaultModel` / `defaultReasoningEffort`（在 `<agent>/default` 调用与 ACP 探测时自动生效），以及只读合并 `usage-ledger.jsonl`（`action: "quota"` 等只读查询不会创建任何目录或文件）。
+  - 读写（仅本伴生插件私有目录）：`~/.gemini/antigravity/plugin_data/agy-powertools-mods-agent-commander/`（保存 `probe-cache.json` 模型缓存、`sessions.json` 会话映射、隐私用量账本 `usage-ledger.jsonl`，以及由完整版 Agent Commander 在配额编辑/重置时写入的非敏感刷新信号 `settings.json`；`ephemeral: true` 调用时严格零落盘）。
+- **子进程与联网范围**：仅以 `shell: false` 启动用户本机已安装且显式启用的 ACP/CLI 程序（如 `dsh`、`qodercli`、`claude`、`codex`、`gemini`、`codebuddy`、`qwen`、`kimi`、`cursor-agent`/`agent`、`copilot`、`opencode`、`agy`、`kiro-cli`、`junie`、`goose`、`auggie`、`vibe-acp`、`cline`、`droid`、`amp`、`devin`、`openhands`、`aider`、`cn`、`crush`、`trae-cli`）；本插件自身**不发起任何隐式外连、远程下载或热更新**。`action: "quota"` 严格只读本地配置与账本，**零网络请求、零子进程调用**（不探测命令、不创建适配器、不启动任何 ACP/CLI 进程）。
 - **无头权限边界**：忠实遵循 Powertools 钳制后的 4 档权限（`read-only` / `workspace-write` / `workspace-exec` / `full-access`）；在非 `full-access` 下对工作区外写入、敏感路径（`.env`、`.ssh`、`.git/hooks`、`~/.gemini/antigravity` 等）与高危命令一律硬拒绝。
 
 ### 用量、配额与本地账本
 
+- **伴生配额协议 v1（`capabilities.quota: true`）**：`subagent-adapter.json` 声明 `capabilities.quota: true`，支持只读动作 `action: "quota"`（`node .../dist/adapter.mjs quota`，可通过 stdin 传入单行 JSON 请求 `{ "action": "quota" }`，空 stdin 亦可）。该动作仅读取本地 `config.json`/`settings.json` 与 `usage-ledger.jsonl`，**零网络请求、零外部子进程**；在未配置任何数字配额上限时返回 `{ "available": false }`，否则返回 `{ "available": true, "label": "Agent Commander", "pills": [...] }`（最多 4 个确定性挑选的配额胶囊，含使用量/上限、剩余比例、重置时间、语气与无中点点号的安全详情文本）。
 - **只读同步本地配额与定价**：从 Agent Commander 的 `config.json` 只读同步 `quotas`（日/月 Token 与成本上限、RPM/TPM、预警阈值、`warn`/`block` 执行模式，以及可选的本地估算定价 `pricing`），绝不回写或修改该配置。
-- **私有用量账本**：每次非临时调用会把 Token、成本（上报值或本地定价估算）、首字延迟（TTFT）与输出速度仅追加到伴生插件私有目录的 `usage-ledger.jsonl`（`~/.gemini/antigravity/plugin_data/agy-powertools-mods-agent-commander/`）；`ephemeral: true` 调用仍严格零落盘。
+- **私有用量账本与共享账本同步**：每次非临时调用会把 Token、成本（上报值或本地定价估算）、首字延迟（TTFT）与输出速度追加到伴生插件私有目录的 `usage-ledger.jsonl`（`~/.gemini/antigravity/plugin_data/agy-powertools-mods-agent-commander/`）。当完整版 Agent Commander 的数据目录已存在时，同一条账本记录（**完全相同的 `entry.id`**）还会镜像追加到 `agent-commander/usage-ledger.jsonl`，使完整版面板与 MCP 立即看到 Powertools 调用；多处读取按 `entry.id` 去重，绝不重复计数；完整版服务端也会在本地账本文件变化时轻量同步外部追加的记录。`ephemeral: true` 调用仍严格零落盘（既不写伴生私有目录，也不写或镜像到 `agent-commander` 数据目录）。
+- **非敏感刷新信号（Powertools `#790` 自动刷新）**：完整版 Agent Commander 在保存/删除 Agent 配额或重置用量账本时，会在 `~/.gemini/antigravity/plugin_data/agy-powertools-mods-agent-commander/settings.json` 写入轻量信号 `{ schemaVersion: 1, source: "agent-commander", quotaRevision, quotaUpdatedAt, configuredAgents }`，仅包含非敏感元数据（**零凭据、密钥、Prompt 或配额数值细节**），用于 Powertools 自动刷新配额胶囊/面板。
 - **命令行工具**（`node ~/.gemini/config/plugins/agy-powertools-mods-agent-commander/dist/adapter.mjs <command>`）：
   - `warmup`：预热模型探测缓存。
   - `stats [--range today|7d|30d|all] [--agent <id>]`：以 JSON 输出用量与配额统计。
   - `export [--format json|csv] [--range today|7d|30d|all] [--agent <id>]`：以原始 JSON 或 CSV 导出过滤后的账本。
   - `reset-usage [--agent <id>] [--before <timestamp>]`（别名 `reset`）：清理账本条目并输出 `{ ok, removed, remaining }`。
+  - `quota`：以单行 JSON 输出只读配额协议响应（等价于 `action: "quota"`；零网络、零子进程）。
 
 ### 彻底卸载
 
@@ -104,17 +107,20 @@ This companion mod only bridges external agents into Agy Powertools. We **strong
 
 - **Zero tampering**: Never modifies `app.asar`, never edits files inside `agy-powertools/`, and never reads Powertools settings or OS keyring credentials.
 - **Local paths**:
-  - Read-only (optional): prefers `~/.gemini/antigravity/plugin_data/agent-commander/config.json`, falling back to `~/.gemini/config/plugin-data/agent-commander/config.json` (with legacy `settings.json` fallback in either directory); read-only syncs custom agent presets, enabled flags, `quotas`, and per-agent `defaultModel` / `defaultReasoningEffort` (honored automatically on `<agent>/default` turns and ACP probing).
-  - Read/write (private mod data only): `~/.gemini/antigravity/plugin_data/agy-powertools-mods-agent-commander/` (`probe-cache.json` and `sessions.json`; zero disk writes when `ephemeral: true`).
-- **Process & network scope**: Spawns only locally installed, enabled ACP/CLI executables (such as `agy`, `dsh`, `qodercli`) with `shell: false`. Performs zero remote code downloads or hidden outbound connections of its own.
+  - Read-only (optional): prefers `~/.gemini/antigravity/plugin_data/agent-commander/config.json`, falling back to `~/.gemini/config/plugin-data/agent-commander/config.json` (with legacy `settings.json` fallback in either directory; if neither has a config file, the directory holding `usage-ledger.jsonl` is checked as a fallback); read-only syncs custom agent presets, enabled flags, `quotas`, per-agent `defaultModel` / `defaultReasoningEffort` (honored automatically on `<agent>/default` turns and ACP probing), and merges `usage-ledger.jsonl` read-only (`action: "quota"` and other read-only queries never create directories or files).
+  - Read/write (private mod data only): `~/.gemini/antigravity/plugin_data/agy-powertools-mods-agent-commander/` (`probe-cache.json`, `sessions.json`, the private `usage-ledger.jsonl`, and the non-sensitive refresh signal `settings.json` written by the full Agent Commander plugin on quota edits/resets; zero disk writes when `ephemeral: true`).
+- **Process & network scope**: Spawns only locally installed, enabled ACP/CLI executables (such as `agy`, `dsh`, `qodercli`) with `shell: false`. Performs zero remote code downloads or hidden outbound connections of its own. `action: "quota"` is strictly local read-only config + ledger access with **zero network requests and zero child processes** (it never invokes command detection, creates adapters, or spawns ACP/CLI executables).
 - **Uninstall**: Disable the adapter toggle in Powertools Settings and delete `~/.gemini/config/plugins/agy-powertools-mods-agent-commander/` (and optionally `~/.gemini/antigravity/plugin_data/agy-powertools-mods-agent-commander/`).
 
 ### Usage, Quotas & Local Ledger
 
+- **Companion Quota Protocol v1 (`capabilities.quota: true`)**: `subagent-adapter.json` declares `capabilities.quota: true` and supports the read-only `action: "quota"` (also `node .../dist/adapter.mjs quota`, with an optional single-line JSON request `{ "action": "quota" }` on stdin or empty stdin). It reads only local `config.json`/`settings.json` and `usage-ledger.jsonl` with **zero network requests and zero child processes**. When no agent has a configured numeric quota limit it returns `{ "available": false }`; otherwise it returns `{ "available": true, "label": "Agent Commander", "pills": [...] }` with at most 4 deterministically selected quota pills (usage/limit, remaining fraction, reset time, tone, and sanitized detail text free of middle dots).
 - **Read-only quota sync**: Reads `quotas` (daily/monthly token and cost limits, RPM/TPM, warning thresholds, `warn`/`block` enforcement, and optional local pricing) from Agent Commander's `config.json` without ever writing back.
-- **Private usage ledger**: Non-ephemeral turns append tokens, reported or locally estimated cost, TTFT, and output speed only to `usage-ledger.jsonl` inside the companion mod's private data directory (`~/.gemini/antigravity/plugin_data/agy-powertools-mods-agent-commander/`); `ephemeral: true` calls still perform zero disk writes.
+- **Private usage ledger & shared ledger sync**: Non-ephemeral turns append tokens, reported or locally estimated cost, TTFT, and output speed to `usage-ledger.jsonl` inside the companion mod's private data directory (`~/.gemini/antigravity/plugin_data/agy-powertools-mods-agent-commander/`). When the full Agent Commander data directory exists, the exact same ledger entry (**identical `entry.id`**) is also mirror-appended to `agent-commander/usage-ledger.jsonl` so the full dashboard and MCP immediately see Powertools runs; merged reads deduplicate by `entry.id` and never double-count, and a running full Agent Commander server lightly syncs externally appended entries from disk. `ephemeral: true` calls still perform zero disk writes (neither the private mod directory nor the `agent-commander` data directory is touched or mirrored).
+- **Non-sensitive refresh signal (Powertools `#790` auto-refresh)**: On quota edits/deletions or usage ledger resets, the full Agent Commander plugin writes a lightweight signal to `~/.gemini/antigravity/plugin_data/agy-powertools-mods-agent-commander/settings.json`: `{ schemaVersion: 1, source: "agent-commander", quotaRevision, quotaUpdatedAt, configuredAgents }`. It contains non-sensitive metadata only (zero credentials, secrets, prompts, or quota detail values) and lets Powertools auto-refresh quota pills/panels.
 - **CLI commands** (`node ~/.gemini/config/plugins/agy-powertools-mods-agent-commander/dist/adapter.mjs <command>`):
   - `warmup`: pre-warm the ACP model list cache.
   - `stats [--range today|7d|30d|all] [--agent <id>]`: print usage and quota statistics as JSON.
   - `export [--format json|csv] [--range today|7d|30d|all] [--agent <id>]`: print raw filtered ledger JSON or CSV.
   - `reset-usage [--agent <id>] [--before <timestamp>]` (alias `reset`): clear matching ledger entries and print `{ ok, removed, remaining }`.
+  - `quota`: print the read-only quota protocol response as a single line of JSON (equivalent to `action: "quota"`; zero network, zero child processes).

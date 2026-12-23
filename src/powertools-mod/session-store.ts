@@ -109,6 +109,11 @@ export function resolveReadOnlyCommanderDataDir(
       return candidate;
     }
   }
+  for (const candidate of [antigravityDir, legacyDir]) {
+    if (existsSync(path.join(candidate, 'usage-ledger.jsonl'))) {
+      return candidate;
+    }
+  }
   return antigravityDir;
 }
 

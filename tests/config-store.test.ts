@@ -1,4 +1,5 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -413,6 +414,138 @@ describe('ConfigStore builtin preset merge', () => {
         protocol: 'bogus',
       }),
     ).toThrow();
+  });
+});
+
+describe('ConfigStore companion quota refresh signal (#790)', () => {
+  it('writes only non-sensitive metadata on saveAgentQuota/deleteAgentQuota and bumps quotaRevision and mtime', async () => {
+    const root = await makeTempDir();
+    const dataDir = path.join(root, 'commander-data');
+    const companionDir = path.join(root, 'companion-data');
+    const signalPath = path.join(companionDir, 'settings.json');
+    const store = new ConfigStore(dataDir, { companionSignalPath: signalPath });
+    expect(store.companionSignalPath).toBe(path.resolve(signalPath));
+    await store.load();
+    expect(existsSync(signalPath)).toBe(false);
+
+    const expectedKeys = [
+      'configuredAgents',
+      'quotaRevision',
+      'quotaUpdatedAt',
+      'schemaVersion',
+      'source',
+    ];
+    await store.saveAgentQuota(quota('dsh'));
+    expect(existsSync(signalPath)).toBe(true);
+    const firstRaw = await readFile(signalPath, 'utf8');
+    const first = JSON.parse(firstRaw) as Record<string, unknown>;
+    expect(Object.keys(first).sort()).toEqual(expectedKeys);
+    expect(first.schemaVersion).toBe(1);
+    expect(first.source).toBe('agent-commander');
+    expect(first.quotaRevision).toBe(1);
+    expect(typeof first.quotaUpdatedAt).toBe('number');
+    expect(first.quotaUpdatedAt as number).toBeGreaterThan(0);
+    expect(first.configuredAgents).toEqual(['dsh']);
+    // Signal must never expose quota limits, pricing, prompts, or credentials.
+    expect(firstRaw).not.toContain('dailyTokenLimit');
+    expect(firstRaw).not.toContain('inputPerMillion');
+    expect(firstRaw).not.toContain('pricing');
+    expect(firstRaw).not.toContain('USD');
+    const configAfterFirst = JSON.parse(
+      await readFile(path.join(dataDir, 'config.json'), 'utf8'),
+    ) as { quotas?: Record<string, AgentQuotaConfig> };
+    expect(configAfterFirst.quotas?.dsh).toEqual(quota('dsh'));
+    const firstStat = await stat(signalPath);
+    const firstUpdatedAt = first.quotaUpdatedAt as number;
+
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    await store.saveAgentQuota(quota('claude-acp'));
+    const second = JSON.parse(await readFile(signalPath, 'utf8')) as Record<string, unknown>;
+    expect(Object.keys(second).sort()).toEqual(expectedKeys);
+    expect(second.quotaRevision).toBe(2);
+    expect(second.configuredAgents).toEqual(['claude-acp', 'dsh']);
+    expect(second.quotaUpdatedAt as number).toBeGreaterThan(firstUpdatedAt);
+    const secondStat = await stat(signalPath);
+    expect(secondStat.mtimeMs).toBeGreaterThan(firstStat.mtimeMs);
+
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    await store.deleteAgentQuota('dsh');
+    const third = JSON.parse(await readFile(signalPath, 'utf8')) as Record<string, unknown>;
+    expect(Object.keys(third).sort()).toEqual(expectedKeys);
+    expect(third.quotaRevision).toBe(3);
+    expect(third.configuredAgents).toEqual(['claude-acp']);
+    const thirdStat = await stat(signalPath);
+    expect(thirdStat.mtimeMs).toBeGreaterThan(secondStat.mtimeMs);
+
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    await store.deleteAgentQuota('claude-acp');
+    const fourthRaw = await readFile(signalPath, 'utf8');
+    const fourth = JSON.parse(fourthRaw) as Record<string, unknown>;
+    expect(Object.keys(fourth).sort()).toEqual(expectedKeys);
+    expect(fourth.quotaRevision).toBe(4);
+    expect(fourth.configuredAgents).toEqual([]);
+    expect(fourthRaw).not.toContain('dailyTokenLimit');
+    expect(fourthRaw).not.toContain('pricing');
+    const fourthStat = await stat(signalPath);
+    expect(fourthStat.mtimeMs).toBeGreaterThan(thirdStat.mtimeMs);
+    const configAfterDelete = JSON.parse(
+      await readFile(path.join(dataDir, 'config.json'), 'utf8'),
+    ) as { quotas?: Record<string, AgentQuotaConfig> };
+    expect(configAfterDelete.quotas).toBeUndefined();
+  });
+
+  it('does not write any signal when companionSignalPath is unset for temp directories', async () => {
+    const root = await makeTempDir();
+    const dataDir = path.join(root, 'temp-data');
+    const tempHome = path.join(root, 'temp-home');
+    const store = new ConfigStore(dataDir, { homeDir: tempHome });
+    expect(store.companionSignalPath).toBeUndefined();
+    await store.load();
+    await store.saveAgentQuota(quota('dsh'));
+    await store.deleteAgentQuota('dsh');
+    expect(await readdir(dataDir)).toEqual(['config.json']);
+    expect(existsSync(tempHome)).toBe(false);
+
+    const nullDataDir = path.join(root, 'null-data');
+    const nullStore = new ConfigStore(nullDataDir, { companionSignalPath: null });
+    expect(nullStore.companionSignalPath).toBeUndefined();
+    await nullStore.load();
+    await nullStore.saveAgentQuota(quota('dsh'));
+    await nullStore.deleteAgentQuota('dsh');
+    expect(await readdir(nullDataDir)).toEqual(['config.json']);
+
+    const blankDataDir = path.join(root, 'blank-data');
+    const blankStore = new ConfigStore(blankDataDir, { companionSignalPath: '   ' });
+    expect(blankStore.companionSignalPath).toBeUndefined();
+  });
+
+  it('auto-detects the companion signal path only for standard data dirs when the companion plugin exists', async () => {
+    const homeDir = await makeTempDir();
+    const standardDataDir = path.join(
+      homeDir,
+      '.gemini',
+      'antigravity',
+      'plugin_data',
+      'agent-commander',
+    );
+    const companionDir = path.join(
+      homeDir,
+      '.gemini',
+      'antigravity',
+      'plugin_data',
+      'agy-powertools-mods-agent-commander',
+    );
+    expect(new ConfigStore(standardDataDir, { homeDir }).companionSignalPath).toBeUndefined();
+
+    await mkdir(companionDir, { recursive: true });
+    const store = new ConfigStore(standardDataDir, { homeDir });
+    expect(store.companionSignalPath).toBe(path.join(companionDir, 'settings.json'));
+    await store.load();
+    await store.saveAgentQuota(quota('dsh'));
+    const signal = JSON.parse(
+      await readFile(path.join(companionDir, 'settings.json'), 'utf8'),
+    ) as Record<string, unknown>;
+    expect(signal.configuredAgents).toEqual(['dsh']);
   });
 });
 

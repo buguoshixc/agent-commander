@@ -87,6 +87,11 @@ async function main() {
   assert.equal(adapterJson.id, 'agent-commander');
   assert.equal(adapterJson.runtime, 'node');
   assert.equal(adapterJson.entry, 'dist/adapter.mjs');
+  assert.equal(
+    adapterJson.capabilities?.quota,
+    true,
+    'subagent-adapter.json must declare capabilities.quota: true',
+  );
 
   const tempDataDir = await mkdtemp(path.join(os.tmpdir(), 'ac-powertools-smoke-'));
   try {
@@ -144,6 +149,101 @@ async function main() {
     assert.equal(errEvent.type, 'error');
     assert.equal(errEvent.code, 'invalid-session-id');
     console.log('[smoke:powertools] invalid-session-id fast-fail check passed');
+
+    // 3. Companion Quota Protocol v1 smoke test
+    const quotaRes = await runAdapter(
+      'quota',
+      {
+        protocolVersion: 1,
+        action: 'quota',
+        adapterId: 'agent-commander',
+        modId: MOD_ID,
+      },
+      env,
+      3000,
+    );
+    assert.equal(quotaRes.code, 0, `quota exited ${quotaRes.code}, stderr=${quotaRes.stderr}`);
+    assert.ok(
+      quotaRes.durationMs < 2500,
+      `quota took too long: ${quotaRes.durationMs}ms`,
+    );
+    assert.ok(
+      Buffer.byteLength(quotaRes.stdout, 'utf8') < 128 * 1024,
+      'quota response must stay under 128 KiB',
+    );
+    const quotaStdout = quotaRes.stdout.trim();
+    assert.equal(
+      quotaStdout.split(/\r?\n/).length,
+      1,
+      'quota response must be single-line JSON',
+    );
+    const quotaJson = JSON.parse(quotaStdout);
+    assert.equal(typeof quotaJson.available, 'boolean');
+    if (quotaJson.available) {
+      assert.ok(
+        typeof quotaJson.label === 'string' &&
+          quotaJson.label.length > 0 &&
+          quotaJson.label.length <= 40,
+        'quota label must be 1..40 chars',
+      );
+      assert.ok(
+        Array.isArray(quotaJson.pills) &&
+          quotaJson.pills.length > 0 &&
+          quotaJson.pills.length <= 4,
+        'available quota response must include 1..4 pills',
+      );
+      const seenIds = new Set();
+      for (const pill of quotaJson.pills) {
+        assert.ok(typeof pill.id === 'string' && pill.id.length > 0 && pill.id.length <= 48);
+        assert.ok(!seenIds.has(pill.id), `duplicate quota pill id: ${pill.id}`);
+        seenIds.add(pill.id);
+        assert.ok(
+          typeof pill.window === 'string' && pill.window.length > 0 && pill.window.length <= 16,
+        );
+        assert.ok(
+          typeof pill.label === 'string' && pill.label.length > 0 && pill.label.length <= 24,
+        );
+        assert.ok(
+          typeof pill.labelEn === 'string' && pill.labelEn.length > 0 && pill.labelEn.length <= 24,
+        );
+        assert.ok(
+          typeof pill.remainingFraction === 'number' &&
+            Number.isFinite(pill.remainingFraction) &&
+            pill.remainingFraction >= 0 &&
+            pill.remainingFraction <= 1,
+        );
+        assert.ok(
+          typeof pill.usedCredits === 'number' &&
+            Number.isFinite(pill.usedCredits) &&
+            pill.usedCredits >= 0,
+        );
+        assert.ok(
+          typeof pill.totalCredits === 'number' &&
+            Number.isFinite(pill.totalCredits) &&
+            pill.totalCredits >= 0,
+        );
+        assert.ok(['ok', 'warning', 'critical'].includes(pill.tone));
+        assert.ok(
+          typeof pill.detail === 'string' && pill.detail.length > 0 && pill.detail.length <= 240,
+        );
+        if (pill.resetsAt !== undefined) {
+          assert.ok(Number.isInteger(pill.resetsAt) && pill.resetsAt > 0);
+        }
+        for (const text of [pill.id, pill.window, pill.label, pill.labelEn, pill.detail]) {
+          assert.ok(
+            !/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u.test(text),
+            'quota pill must not contain control characters',
+          );
+          assert.ok(
+            !/[\u00b7\u2022\u2027\u30fb]/u.test(text),
+            'quota pill must not contain forbidden middle dots',
+          );
+        }
+      }
+    }
+    console.log(
+      `[smoke:powertools] quota ok in ${quotaRes.durationMs}ms (available=${quotaJson.available}, pills=${quotaJson.pills?.length ?? 0})`,
+    );
   } finally {
     await rm(tempDataDir, { recursive: true, force: true });
   }
