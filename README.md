@@ -2,7 +2,7 @@
 
 简体中文 | [English](./README.en.md) | [QQ 交流群](#交流群)
 
-这是一个同时以 **Antigravity 插件**和 **Qoder / Qoder CN 插件**形式分发的 MCP 服务/应用：以宿主 Agent 作为**总指挥官（Commander）**，统筹并调度外部编码 Agent（DSH、Qoder 桌面端、Qoder CLI、Claude Code、Codex、Gemini CLI、CodeBuddy、Qwen Code、Kimi CLI、Cursor Agent、GitHub Copilot CLI、OpenCode、Kiro、Junie、Goose、Auggie、Mistral Vibe、Cline、Factory Droid、Amp、Devin、OpenHands、Aider、Continue、Crush、Trae Agent 等，内置 43 个 ACP / CLI / 宿主子代理预设），提供分级权限管控、Git Worktree 隔离、多节点工作流编排以及统一的可视化控制面板。
+这是一个以 **Antigravity 完整插件**、**Qoder / Qoder CN 插件**和 **Agy Powertools 伴生适配器**三种形态分发的 MCP 服务/应用：以宿主 Agent 作为**总指挥官（Commander）**，统筹并调度外部编码 Agent（DSH、Qoder 桌面端、Qoder CLI、Claude Code、Codex、Gemini CLI、CodeBuddy、Qwen Code、Kimi CLI、Cursor Agent、GitHub Copilot CLI、OpenCode、Kiro、Junie、Goose、Auggie、Mistral Vibe、Cline、Factory Droid、Amp、Devin、OpenHands、Aider、Continue、Crush、Trae Agent 等，内置 43 个 ACP / CLI / 宿主子代理预设），提供分级权限管控、Git Worktree 隔离、多节点工作流编排以及统一的可视化控制面板。
 
 > **建议安装完整版插件以获得最佳体验**：如果你也在使用 [Agy Powertools](https://github.com/WhiteBr1ck/agy-powertools)，虽然可以单独安装伴生适配器（`agy-powertools-mods-agent-commander`），但仍**强烈建议安装（或并排安装）完整版 Agent Commander 插件**，以解锁完整可视化控制面板、单 Agent 默认模型/推理强度与配额管理、Git Worktree Diff 审查与合并、交互式高危审批、多任务工作流，以及 `antigravity-subagent` 内部宿主子代理（Orchestrator 模式）。
 
@@ -12,84 +12,110 @@
 
 <img src="./docs/assets/qq-group-qrcode.jpg" alt="Agent Commander QQ 交流群二维码（群号：172400725）" width="220" />
 
+## 30 秒版本选择表
+
+| 分发形态 | 核心组成 | 规则与加载方式 | 最适合 |
+| --- | --- | --- | --- |
+| **Antigravity 完整版**（`plugin/`） | 完整 MCP Server + 单文件 Commander 面板（`dist/ui/commander.html`）+ Worktree / Workflow / Quota / Usage 管理 | 精简常驻 `AGENTS.md`（约 15–25 行）+ 按需加载 `SKILL.md` | Antigravity IDE / App 用户；需要完整多 Agent 编排能力 |
+| **Qoder / Qoder CN 插件**（`qoder-plugin/`） | 完整 MCP Server + Commander 面板 + 按需加载 `SKILL.md` 与 `/commander` 斜杠命令 | **零常驻 `AGENTS.md`** | Qoder Desktop / Qoder CN 用户 |
+| **Agy Powertools 伴生版**（`powertools-mod/`） | 轻量 Subagent Adapter（`dist/adapter.mjs`）+ Companion Quota Protocol v1 + 与完整版共享 `usage-ledger.jsonl` 同步 | **零规则注入**：无 `AGENTS.md`、无 `SKILL.md`、无 `mcp_config.json` | Agy Powertools 用户；只需要 Subagent 路由与统一配额/用量胶囊（pills），不想要 MCP 工具或规则开销 |
+
+> **安装入口**：Antigravity 完整版见[方式一：让 Agent 一键安装（推荐）](#方式一让-agent-一键安装推荐)与[方式二：手动从源码构建安装](#方式二手动从源码构建安装)；Qoder / Qoder CN 宿主见[安装为 Qoder / Qoder CN 插件](#安装为-qoder--qoder-cn-插件)；Agy Powertools 用户见[作为 Agy Powertools 伴生插件安装](#作为-agy-powertools-伴生插件安装)。
+>
+> **安装包提示**：Antigravity 完整版无需下载 Release ZIP；Qoder 宿主使用 `agent-commander-qoder-<version>.zip`；Agy Powertools 伴生版使用 `agy-powertools-mods-agent-commander-<version>.zip`（配套 `.sha256` 仅为压缩包完整性校验文件，不是插件本体）；GitHub 的 `Source code (zip)` / `Source code (tar.gz)` 快照不包含编译后的 `dist/`，普通用户无需下载。
+
 ## 核心特性
 
 - **ACP 与 CLI 双适配器**：支持基于 Agent Client Protocol（ACP）JSON-RPC stdio 的持久化会话（支持 `session/resume` 与 `session/load` 回退），并支持多方言 NDJSON（`dsh`、`claude`、`codex`、`gemini`、`opencode`、`generic`）无头 CLI、权限档位参数映射与 `fallbackCommands` 命令别名回退。
 - **内部宿主子代理（Orchestrator 模式）**：内置 `antigravity-subagent` 预设（协议 `host`），可将任务交回指挥官宿主自身的内置子代理（`invoke_subagent`）执行。`dispatch_task({ agentId: "antigravity-subagent", ... })` 以及使用该 `agentId` 的工作流节点会返回 `HOST HANDOFF REQUIRED` 块（建议的 `TypeName`/`Model`/`cwd` 与完整提示词），指挥官执行后通过 `complete_host_task` 回报真实最终报告。**对比官方 Orchestrator 模式的优势**：本质上是通过子代理**新开独立会话**执行子任务，**不会打断主会话、不掉主会话 Prompt 缓存（Cache）**；主会话只负责规划、派发与汇总，避免长任务执行过程的上下文污染和反复重建缓存，同时天然支持多子任务并行交接。Worktree 隔离、Diff 审查、合并、重试、工作流与待交接等待语义均与外部 Agent 一致，且不消耗外部 Token 配额。支持的 Antigravity 宿主模型目录：`Gemini Neon`、`Gemini Carbon`、`Gemini Helium`、`Gemini Hydrogen`（`Low`–`XHigh` 推理强度映射，`Gemini Carbon` 最高 `High`），以及 `Orchestrator (Neon)`、`Orchestrator (Carbon)` 与 `inherit`（跟随当前主会话模型）。
 - **Antigravity CLI 预设（`agy`）**：`antigravity-acp`（`agy acp`，原生 ACP JSON-RPC stdio）与 `antigravity-cli`（无头 `agy -p`，支持 `--model`、`--effort`、`--mode` / `--dangerously-skip-permissions` 权限映射，默认禁用）。二者均需先在终端交互式运行一次 `agy` 完成登录。
-- **内置外部 Agent 预设（共 43 个）**：
-  - **内部宿主子代理**：
-    - `antigravity-subagent` — 通过 Antigravity 内置子代理（`invoke_subagent`：`self` / `research` / `browser`）以 Orchestrator 模式执行任务（`complete_host_task` 回报）；支持宿主模型 `Gemini Neon` / `Gemini Carbon` / `Gemini Helium` / `Gemini Hydrogen`（`Low`–`XHigh` 推理强度映射，`Gemini Carbon` 最高 `High`）、`Orchestrator (Neon)` / `Orchestrator (Carbon)` 与 `inherit`。
-  - **本机原生实机验证**：
-    - `dsh` — 通过持久化 ACP 运行 DeepSeek Harness（`dsh --profile acp`，默认）
-    - `dsh-headless` — DeepSeek Harness 单次无头 CLI 模式（`--profile headless --json`，默认禁用）
-    - `qoder-desktop` — Qoder 桌面端 / Qoder CN 桌面端内置 ACP 运行时（`--acp`）
-    - `qoder-cli` — Qoder CLI / Qoder CN CLI（`qodercli --acp`，别名回退 `qoderclicn --acp`）
-  - **按官方规范预置（已通过 Mock 子进程与协议单元测试，欢迎社区实机反馈）**：
-    - **ACP 预设**：
-      - `antigravity-acp` — Antigravity CLI 原生 ACP（`agy acp`；需先在终端交互式运行一次 `agy` 完成登录）
-      - `claude-acp` — Claude Code ACP 适配器（`claude-code-acp`，别名回退 `claude-agent-acp`）
-      - `codex-acp` — OpenAI Codex ACP 适配器（`codex-acp`）
-      - `gemini-acp` — Google Gemini CLI 原生 ACP（`gemini --acp`；旧版可用 `--experimental-acp`）
-      - `codebuddy-acp` — 腾讯 CodeBuddy Code 原生 ACP（`codebuddy --acp`）
-      - `qwen-acp` — 阿里 Qwen Code 原生 ACP（`qwen --acp`；旧版可用 `--experimental-acp`）
-      - `kimi-acp` — 月之暗面 Kimi Code CLI 原生 ACP（`kimi acp`）
-      - `cursor-acp` — Cursor Agent CLI 原生 ACP（`cursor-agent acp`，别名回退 `agent acp`）
-      - `copilot-acp` — GitHub Copilot CLI 原生 ACP（`copilot --acp --stdio`）
-      - `opencode-acp` — OpenCode ACP 模式（`opencode acp`）
-      - `kiro-acp` — AWS Kiro CLI 原生 ACP（`kiro-cli acp`）
-      - `junie-acp` — JetBrains Junie CLI 原生 ACP（`junie --acp true`）
-      - `goose-acp` — Block Goose 原生 ACP（`goose acp`）
-      - `auggie-acp` — Augment Auggie CLI 原生 ACP（`auggie --acp`）
-      - `vibe-acp` — Mistral Vibe ACP 适配器（`vibe-acp`）
-      - `cline-acp` — Cline CLI 原生 ACP（`cline --acp`）
-      - `droid-acp` — Factory Droid 原生 ACP（`droid exec --output-format acp`）
-      - `amp-acp` — Sourcegraph Amp ACP 适配器（`amp-acp`）
-      - `devin-acp` — Cognition Devin CLI 原生 ACP（`devin acp`）
-      - `openhands-acp` — OpenHands CLI 原生 ACP（`openhands acp`）
-    - **独立无头 CLI 预设**：
-      - `claude-cli` — Claude Code 原生无头 CLI（`claude -p --output-format stream-json --verbose`、`--resume`、`--permission-mode`）
-      - `codex-cli` — OpenAI Codex 原生无头 CLI（`codex --ask-for-approval never --sandbox ... exec --json`、`exec resume`）
-      - `gemini-cli` — Google Gemini CLI 无头 `stream-json` 模式（`gemini -p --output-format stream-json`、`--resume`、`--approval-mode`）
-      - `amp-cli` — Sourcegraph Amp 无头 CLI（`amp --execute --stream-json`，支持 `threads continue` 续聊）
-      - `aider-cli` — Aider 单次无头 CLI（`aider --message --yes-always --no-auto-commits`）
-      - `continue-cli` — Continue CLI `cn` 无头模式（`cn -p --silent`）
-      - `crush-cli` — Charm Crush 无头 CLI（`crush run --session`）
-      - `trae-cli` — Trae Agent 无头 CLI（`trae-cli run`）
-    - **无头 CLI 回退预设（共 10 个，默认禁用，与上方已启用的对应 ACP 预设并存）**：
-      - `antigravity-cli` — Antigravity CLI 无头模式（`agy -p --model --effort --mode` 权限映射；需先交互式运行 `agy` 完成登录）
-      - `opencode-cli` — OpenCode 无头 CLI 回退（`opencode run --format json`，OpenCode NDJSON 方言）
-      - `qwen-cli` — Qwen Code 无头 `stream-json` 回退（`qwen -p --output-format stream-json`）
-      - `kimi-cli` — Kimi Code CLI 无头 `stream-json` 回退（`kimi -p --output-format stream-json`）
-      - `cursor-cli` — Cursor Agent 无头 `stream-json` 回退（`cursor-agent -p --output-format stream-json`）
-      - `copilot-cli` — GitHub Copilot CLI 无头回退（`copilot -p`）
-      - `codebuddy-cli` — CodeBuddy Code 无头 `stream-json` 回退（`codebuddy -p --output-format stream-json`）
-      - `qoder-cli-headless` — Qoder CLI 无头 `stream-json` 回退（`qodercli -p --output-format stream-json`）
-      - `droid-cli` — Factory Droid 无头 `stream-json` 回退（`droid exec --output-format stream-json`）
-      - `openhands-cli` — OpenHands 无头 JSON 回退（`openhands --headless --json`）
-  - 支持在控制面板中自由注册和编辑自定义 ACP / CLI 外部 Agent。
+- **内置 43 个 Agent 预设（按实机兼容度分级）**：包含 5 个实机验证（`verified`）、20 个标准 ACP 通用适配（`acp-standard`）与 18 个未实机验证 / Community（`experimental`）预设，覆盖内部宿主子代理、ACP、独立无头 CLI 与无头 CLI 回退；详见 [Preset 实机兼容分级说明](#preset-实机兼容分级说明)。
 - **分级权限与高危审批策略**：提供 `read-only`（只读）、`workspace-write`（工作区写入）与 `full-access`（完全权限）三档权限；越界写入或高危终端命令会暂停并进入 `waiting_approval` 状态，等待用户明确点击“允许一次”或“拒绝”；待审批项支持按单个 `approvalId`、`approvalIds` 批量或按 `workflowId` 整条工作流统一处理。
 - **Git Worktree 隔离与 Diff 审查工作流**：写入型任务默认自动创建独立的 Git Worktree 与临时分支，支持可配置的脏工作区策略（`dirtyPolicy`：`ask` / `snapshot-dirty` / `head` / `fail`）、资源复制与链接（`copyFiles`、`symlinkDirs`、`setupCommands`）、自定义基准引用/分支与跨任务 Worktree 复用（`reuseFromTaskId`）；支持异步并行派发（`waitMs: 0`）并通过 `wait_task({ taskIds, waitMode: "any" | "all" })` 批量等待、统一 Diff 预览（`inspect_task_diff`）、同会话上下文返工（`sessionId`）、多策略整合（`merge_task`：`apply` / `merge_commit` / `squash` / `keep_branch`，支持选择性 `files`、`commitMessage`、`keepBranch`、`keepWorktree`）、Worktree 生命周期治理（`manage_worktree`：`list` / `preflight` / `sync` / `prune`）以及一键丢弃清理（`discard_task`）。`dispatch_task` 还支持可选 `priority`、`timeoutMs` 与 `worktreeOptions`。
-- **多任务工作流编排**：完整保留全部 12 个既有单任务工具（100% 向后兼容），新增宿主交接回报工具 `complete_host_task` 与 4 个模型可见工作流工具（共 17 个模型可见工具）：
+- **多任务工作流编排**：通过 `toolProfile` 在默认精简档（`compact`，10 个核心模型可见工具）与完整档（`full`，保留全部 17 个旧版模型可见工具：12 个既有单任务工具 + `complete_host_task` + 4 个工作流工具，100% 向后兼容）之间切换（详见 [MCP 工具一览](#mcp-工具一览)）：
   - `dispatch_workflow`：提交动态 DAG（`nodes` 通过 `dependsOn` 声明依赖）或高层协作模式（`pattern` 取 `dag` / `maker_checker` / `best_of_n` / `map_reduce`）。支持节点级 `workspaceMode`（`isolated` / `inherit` / `integrate` / `none`）、依赖提示词模板（`{{deps.<nodeId>.output}}`、`{{deps.<nodeId>.diffStat}}`、`{{deps.<nodeId>.changedFiles}}`、`{{deps.<nodeId>.diff}}` 与 `{{item.*}}`）、`onNodeError`（`continue_independent` / `fail_fast` / `pause_for_commander`）、工作流 `budget`（`maxTotalTokens`、`maxTotalCost`、`maxDurationMs`、`onExceed` 取 `pause` 或 `warn`），以及节点级 `timeoutMs`、`maxRetries`、`fallbackChain`、`priority` 和人工门禁节点。
   - `wait_workflow`：事件驱动等待（`mode` 取 `any_event` 或 `all_done`，配合 `waitMs`），在待审批、门禁暂停、预算暂停、失败或完成时立即返回。
   - `manage_workflow`：统一的运行时编排控制（`action` 支持 `status`、`add_nodes`、`approve_gate`、`retry_node`、`resume`、`pause`、`cancel`、`select_winner`、`spawn_conflict_resolver`、`prune_worktrees`）。
   - `merge_workflow`：跨分支冲突矩阵预检（`dryRun: true`）与原子暂存合并（`dryRun: false`，`strategy` 取 `apply` 或 `merge_commit`，可选 `verifyCommand`）；发生冲突或校验失败时主工作区保持不变。
 - **调度池、容错与断点恢复**：全局 + 单 Agent 双层并发池（`maxConcurrentTasks`、`perAgentMaxConcurrency`）、优先级队列（返工与冲突解决节点以高优先级运行）以及滚动窗口 RPM 软退避排队。工作流失败节点会先在干净 Worktree 中重试，再按有序 `fallbackChain` 切换目标；超时、崩溃或硬配额拦截会自动故障切换，但**不会**在用户拒绝审批或显式取消后重试或回退。`workflows.json` 会在服务重启后保留已完成节点与 Worktree，并将中断的工作流暂停以等待 `manage_workflow({ workflowId, action: "resume" })`，`manage_workflow({ action: "prune_worktrees" })` 用于回收孤儿 Worktree。
-- **一体化 MCP App 控制面板**：通过 `open_commander_panel` 启动单文件自包含 HTML 面板（`dist/ui/commander.html`），可在侧边栏或辅助面板中切换指挥模式、调整默认权限、探测模型并审批或合并任务。面板还提供调度池状态栏、批量审批操作、带轻量 SVG DAG 拓扑的 Workflow 卡片、Best-of-N Arena 方案对比与胜者合并、冲突矩阵预检与原子合并、孤儿 Worktree 清理，以及「Agent 与模型」分页中的并发与回退链配置。
+- **拆分式任务持久化**：任务状态拆分为 `tasks-index.json` 索引、`tasks/<taskId>.json` 任务详情与滚动归档（rolling archive），全部采用原子写入；旧版 `tasks.json` 会自动无损迁移。
+- **一体化 MCP App 控制面板**：通过 `open_commander_panel` 启动单文件自包含 HTML 面板（`dist/ui/commander.html`），可在侧边栏或辅助面板中切换指挥模式、调整默认权限、探测模型并审批或合并任务。面板还提供调度池状态栏、批量审批操作、带轻量 SVG DAG 拓扑的 Workflow 卡片、Best-of-N Arena 方案对比与胜者合并、冲突矩阵预检与原子合并、孤儿 Worktree 清理，以及「Agent 与模型」分页中的并发、回退链与 MCP 工具集配置。
+- **精简工具集与响应预算**：`toolProfile` 默认 `compact`（10 个核心模型可见工具），`full` 保留全部 17 个旧版工具；`list_agents` 默认仅返回本机已安装且启用的 Agent 与 `unavailableCount`，`wait_task` / Diff 超大输出会平滑截断并保留 `diffStat` 与 Commander 面板指引。
+
+## Preset 实机兼容分级说明
+
+内置 43 个 Agent 预设按实机兼容程度分为三档。分级仅表示验证覆盖范围，不改变预设 ID 或调用方式。
+
+> **面板行为**：在 Commander 面板的 **Agent 与模型（Agents）** 分页中，`experimental` 预设默认折叠在 **未实机验证 / Community** 分组下；点击一次即可展开，也可直接搜索预设 ID。
+
+### Tier 1 · `verified`（已实机验证，5 个）
+
+已在本机真实运行时完成端到端实机验证：
+
+- `antigravity-subagent` — 通过 Antigravity 内置子代理（`invoke_subagent`：`self` / `research` / `browser`）以 Orchestrator 模式执行任务（`complete_host_task` 回报）；支持宿主模型 `Gemini Neon` / `Gemini Carbon` / `Gemini Helium` / `Gemini Hydrogen`（`Low`–`XHigh` 推理强度映射，`Gemini Carbon` 最高 `High`）、`Orchestrator (Neon)` / `Orchestrator (Carbon)` 与 `inherit`。
+- `dsh` — 通过持久化 ACP 运行 DeepSeek Harness（`dsh --profile acp`，默认）
+- `dsh-headless` — DeepSeek Harness 单次无头 CLI 模式（`--profile headless --json`，默认禁用）
+- `qoder-desktop` — Qoder 桌面端 / Qoder CN 桌面端内置 ACP 运行时（`--acp`）
+- `qoder-cli` — Qoder CLI / Qoder CN CLI（`qodercli --acp`，别名回退 `qoderclicn --acp`）
+
+### Tier 2 · `acp-standard`（标准 ACP 协议通用适配，20 个）
+
+按标准 ACP 协议通用适配，已通过 Mock 子进程与协议单元测试，但未逐一在本机真实运行时验证；欢迎社区实机反馈：
+
+- `claude-acp` — Claude Code ACP 适配器（`claude-code-acp`，别名回退 `claude-agent-acp`）
+- `codex-acp` — OpenAI Codex ACP 适配器（`codex-acp`）
+- `gemini-acp` — Google Gemini CLI 原生 ACP（`gemini --acp`；旧版可用 `--experimental-acp`）
+- `antigravity-acp` — Antigravity CLI 原生 ACP（`agy acp`；需先在终端交互式运行一次 `agy` 完成登录）
+- `codebuddy-acp` — 腾讯 CodeBuddy Code 原生 ACP（`codebuddy --acp`）
+- `qwen-acp` — 阿里 Qwen Code 原生 ACP（`qwen --acp`；旧版可用 `--experimental-acp`）
+- `kimi-acp` — 月之暗面 Kimi Code CLI 原生 ACP（`kimi acp`）
+- `cursor-acp` — Cursor Agent CLI 原生 ACP（`cursor-agent acp`，别名回退 `agent acp`）
+- `copilot-acp` — GitHub Copilot CLI 原生 ACP（`copilot --acp --stdio`）
+- `opencode-acp` — OpenCode ACP 模式（`opencode acp`）
+- `kiro-acp` — AWS Kiro CLI 原生 ACP（`kiro-cli acp`）
+- `junie-acp` — JetBrains Junie CLI 原生 ACP（`junie --acp true`）
+- `goose-acp` — Block Goose 原生 ACP（`goose acp`）
+- `auggie-acp` — Augment Auggie CLI 原生 ACP（`auggie --acp`）
+- `vibe-acp` — Mistral Vibe ACP 适配器（`vibe-acp`）
+- `cline-acp` — Cline CLI 原生 ACP（`cline --acp`）
+- `droid-acp` — Factory Droid 原生 ACP（`droid exec --output-format acp`）
+- `amp-acp` — Sourcegraph Amp ACP 适配器（`amp-acp`）
+- `devin-acp` — Cognition Devin CLI 原生 ACP（`devin acp`）
+- `openhands-acp` — OpenHands CLI 原生 ACP（`openhands acp`）
+
+### Tier 3 · `experimental`（未实机验证 / Community，18 个）
+
+未在本机真实运行时逐一验证的 Community 预设；具体 CLI 版本、参数或登录流程可能需要按需调整。
+
+#### 独立无头 CLI 预设（8 个）
+
+- `claude-cli` — Claude Code 原生无头 CLI（`claude -p --output-format stream-json --verbose`、`--resume`、`--permission-mode`）
+- `codex-cli` — OpenAI Codex 原生无头 CLI（`codex --ask-for-approval never --sandbox ... exec --json`、`exec resume`）
+- `gemini-cli` — Google Gemini CLI 无头 `stream-json` 模式（`gemini -p --output-format stream-json`、`--resume`、`--approval-mode`）
+- `amp-cli` — Sourcegraph Amp 无头 CLI（`amp --execute --stream-json`，支持 `threads continue` 续聊）
+- `aider-cli` — Aider 单次无头 CLI（`aider --message --yes-always --no-auto-commits`）
+- `continue-cli` — Continue CLI `cn` 无头模式（`cn -p --silent`）
+- `crush-cli` — Charm Crush 无头 CLI（`crush run --session`）
+- `trae-cli` — Trae Agent 无头 CLI（`trae-cli run`）
+
+#### 无头 CLI 回退预设（10 个，默认禁用，与上方已启用的对应 ACP 预设并存）
+
+- `antigravity-cli` — Antigravity CLI 无头模式（`agy -p --model --effort --mode` 权限映射；需先交互式运行 `agy` 完成登录）
+- `opencode-cli` — OpenCode 无头 CLI 回退（`opencode run --format json`，OpenCode NDJSON 方言）
+- `qwen-cli` — Qwen Code 无头 `stream-json` 回退（`qwen -p --output-format stream-json`）
+- `kimi-cli` — Kimi Code CLI 无头 `stream-json` 回退（`kimi -p --output-format stream-json`）
+- `cursor-cli` — Cursor Agent 无头 `stream-json` 回退（`cursor-agent -p --output-format stream-json`）
+- `copilot-cli` — GitHub Copilot CLI 无头回退（`copilot -p`）
+- `codebuddy-cli` — CodeBuddy Code 无头 `stream-json` 回退（`codebuddy -p --output-format stream-json`）
+- `qoder-cli-headless` — Qoder CLI 无头 `stream-json` 回退（`qodercli -p --output-format stream-json`）
+- `droid-cli` — Factory Droid 无头 `stream-json` 回退（`droid exec --output-format stream-json`）
+- `openhands-cli` — OpenHands 无头 JSON 回退（`openhands --headless --json`）
+
+此外，可在控制面板中自由注册和编辑自定义 ACP / CLI 外部 Agent。
 
 ## 安装方法
 
-### 我该选哪个包？
-
-| 你的场景 | 应该选择 |
-| --- | --- |
-| **Antigravity + Agy Powertools 用户** | 从 [GitHub Releases](https://github.com/buguoshixc/agent-commander/releases/latest) 下载 `agy-powertools-mods-agent-commander-<version>.zip` 与对应的 `*.zip.sha256`（`.sha256` 仅为压缩包的完整性校验指纹文件，不是插件本体）。详见下方[作为 Agy Powertools 伴生插件安装](#作为-agy-powertools-伴生插件安装)。 |
-| **纯 Antigravity 用户**（未装 Powertools，或想要独立控制面板与完整 MCP 工具） | **无需下载任何 Release ZIP**；请直接使用下方[方式一：让 Agent 一键安装（推荐）](#方式一让-agent-一键安装推荐)的 Prompt，或通过源码运行 `npm run install:plugin`。 |
-| **Qoder / Qoder CN 宿主用户** | 从 [GitHub Releases](https://github.com/buguoshixc/agent-commander/releases/latest) 下载 `agent-commander-qoder-<version>.zip`，解压后执行 `qoder plugins install <解压目录>`（Qoder CN 执行 `qoderclicn plugins install <解压目录>`）。**注意：如果你是在 Antigravity 里调用 Qoder 当外部 Worker，不需要下载这个包。** 详见下方[安装为 Qoder / Qoder CN 插件](#安装为-qoder--qoder-cn-插件)。 |
-| `Source code (zip)` / `Source code (tar.gz)` | GitHub 自动生成的纯源码快照，**不包含**编译后的 `dist/` 产物，普通安装无需下载。 |
-
-> 简而言之：装 Powertools 伴生插件选第 1 行；独立使用 Antigravity 选第 2 行；把 Agent Commander 装进 Qoder 宿主选第 3 行；源码快照仅供自行构建，普通用户无需下载。
+按上方[30 秒版本选择表](#30-秒版本选择表)选定分发形态后，按对应小节安装。
 
 ### 环境要求
 
@@ -122,7 +148,7 @@ npm install
 npm run install:plugin
 ```
 
-执行 `npm run install:plugin` 时，会先后运行 `scripts/build.mjs`（编译服务端 `dist/server/index.mjs` 与单文件控制面板 `dist/ui/commander.html`）以及 `scripts/install-plugin.mjs`，将插件安装到 `~/.gemini/config/plugins/agent-commander`。持久化配置与任务状态单独保存在 `~/.gemini/config/plugin-data/agent-commander`（或在 Antigravity 运行时由 `${PLUGIN_DATA}` 指定），重新构建安装不会覆盖已有配置。
+执行 `npm run install:plugin` 时，会先后运行 `scripts/build.mjs`（编译服务端 `dist/server/index.mjs` 与单文件控制面板 `dist/ui/commander.html`）以及 `scripts/install-plugin.mjs`，将插件安装到 `~/.gemini/config/plugins/agent-commander`。持久化配置、任务与工作流状态单独保存在 `~/.gemini/config/plugin-data/agent-commander`（或在 Antigravity 运行时由 `${PLUGIN_DATA}` 指定）；任务状态拆分为 `tasks-index.json` 索引、`tasks/<taskId>.json` 详情与滚动归档并采用原子写入，旧版 `tasks.json` 会自动无损迁移。重新构建安装不会覆盖已有配置。
 
 ### 在 Antigravity 中启用
 
@@ -181,17 +207,17 @@ qoderclicn plugins install ./dist/qoder-plugin
 
 #### 方式一：下载预构建 Release ZIP（推荐，免 `npm install`）
 
-1. 前往 [GitHub Releases](https://github.com/buguoshixc/agent-commander/releases/latest) 下载 `agy-powertools-mods-agent-commander-<version>.zip` 与对应的 `agy-powertools-mods-agent-commander-<version>.zip.sha256`（例如 `0.6.0`）。
+1. 前往 [GitHub Releases](https://github.com/buguoshixc/agent-commander/releases/latest) 下载 `agy-powertools-mods-agent-commander-<version>.zip` 与对应的 `agy-powertools-mods-agent-commander-<version>.zip.sha256`（例如 `0.7.0`）。
 2. 校验 SHA-256 指纹：
    ```powershell
    # Windows PowerShell
-   Get-FileHash -Algorithm SHA256 .\agy-powertools-mods-agent-commander-0.6.0.zip
-   Get-Content .\agy-powertools-mods-agent-commander-0.6.0.zip.sha256
+   Get-FileHash -Algorithm SHA256 .\agy-powertools-mods-agent-commander-0.7.0.zip
+   Get-Content .\agy-powertools-mods-agent-commander-0.7.0.zip.sha256
    ```
    ```bash
    # Linux / macOS
-   sha256sum -c agy-powertools-mods-agent-commander-0.6.0.zip.sha256
-   # macOS 也可用: shasum -a 256 -c agy-powertools-mods-agent-commander-0.6.0.zip.sha256
+   sha256sum -c agy-powertools-mods-agent-commander-0.7.0.zip.sha256
+   # macOS 也可用: shasum -a 256 -c agy-powertools-mods-agent-commander-0.7.0.zip.sha256
    ```
 3. 该 ZIP 压缩包根目录直接包含 `plugin.json`、`subagent-adapter.json`、`LICENSE` 与 `dist/adapter.mjs`（扁平结构），请将压缩包内容直接解压**到** `~/.gemini/config/plugins/agy-powertools-mods-agent-commander/` 目录内（注意不要直接解压到 `~/.gemini/config/plugins/` 散落存放）。
 4. 可选：预热 ACP 模型列表缓存（将冷启动探测结果写入伴生插件私有缓存）：
@@ -291,11 +317,35 @@ npm run smoke:qoder
 
 ## MCP 工具一览
 
-服务端共暴露 17 个模型可见工具（12 个既有单任务工具 + `complete_host_task` + 4 个工作流工具）；控制面板专用操作由仅应用可见的辅助工具提供。
+服务端通过 `toolProfile` 控制模型可见工具集：默认精简档为 10 个核心工具，完整档保留 17 个旧版模型可见工具（12 个既有单任务工具 + `complete_host_task` + 4 个工作流工具）；控制面板专用操作由仅应用可见的辅助工具提供。
+
+### 工具集档位（`toolProfile`）
+
+`toolProfile` 默认为 `"compact"`。
+
+| 档位 | 模型可见工具 | 说明 |
+| --- | --- | --- |
+| `"compact"`（默认） | **10** 个核心工具：`list_agents`、`dispatch_task`、`wait_task`、`manage_task`、`dispatch_workflow`、`wait_workflow`、`manage_workflow`、`manage_worktree`、`resolve_approval`、`open_commander_panel` | 精简默认上下文；覆盖任务派发/等待、工作流、Worktree、审批与面板入口。 |
+| `"full"` | **17** 个旧版模型可见工具（见下方工具表） | 保留全部旧版工具，100% 向后兼容。 |
+
+实时切换方式：
+
+- **Commander 面板**：**Agent 与模型（Agents）** 分页 → 运行时配置 → `MCP 工具集: 精简 (10) | 完整 (17)`。
+- **`config.json`**：设置 `"toolProfile": "compact"`（默认）或 `"full"`。
+
+### 响应预算与按需加载
+
+- **`list_agents` 默认精简返回**：仅返回本机已安装且启用的 Agent，并附带 `unavailableCount`；需要查看未安装/不可用 Agent 时显式传入 `includeUnavailable: true`，需要配额与用量数据时传入 `includeUsage: true`。
+- **超大输出平滑截断**：`wait_task` 与 Diff 输出超过预算时自动截断，保留 `diffStat` 摘要并给出打开 Commander 面板的指引，避免撑爆上下文。
+- **规则按需加载**：Antigravity 完整版常驻精简 `AGENTS.md`（约 15–25 行）并按需加载 `SKILL.md`；Qoder 插件零常驻 `AGENTS.md`，通过按需 `SKILL.md` 与 `/commander` 命令工作；Agy Powertools 伴生版严格零规则注入（无 `AGENTS.md`、无 `SKILL.md`、无 `mcp_config.json`）。
+
+### 工具表（`full` 档旧版 17 工具）
+
+下表列出 `full` 档保留的 17 个旧版模型可见工具；`compact` 档使用上方 10 个核心工具，其中 `manage_task` 是精简档的集中式任务管理入口，其余 9 个工具与 `full` 档共享。
 
 | 工具名 | 说明 |
 | --- | --- |
-| `list_agents` | 检查指挥模式状态、默认设置、当前任务与待审批项，并探测外部 Agent 及其可用模型/推理强度。 |
+| `list_agents` | 检查指挥模式状态、默认设置、当前任务与待审批项，并探测外部 Agent 及其可用模型/推理强度；默认仅返回本机已安装且启用的 Agent 与 `unavailableCount`（可选 `includeUnavailable` / `includeUsage`）。 |
 | `get_usage_stats` | 只读查询用量、费用、速度/TTFT、实时 RPM/TPM、单 Agent 配额状态、按模型明细与 14 天趋势（`range`：`today` / `7d` / `30d` / `all`）。 |
 | `dispatch_task` | 向外部 Agent 或宿主子代理（`agentId="antigravity-subagent"`）派发新任务（或传入 `sessionId` 继续原会话），支持 `waitMs: 0` 异步并行启动，以及可选 `priority`、`timeoutMs` 与 `worktreeOptions`（脏工作区策略、基准引用/分支、Worktree 复用、资源复制与初始化命令）。 |
 | `wait_task` | 持续等待运行中或恢复中的任务完成，或在触发审批时返回 `waiting_approval`；也支持 `taskIds` 配合 `waitMode`（`any` 或 `all`）批量等待并行任务。 |

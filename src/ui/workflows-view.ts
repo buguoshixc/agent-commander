@@ -1336,6 +1336,7 @@ export interface TaskCardOptions {
   busyAction?: boolean;
   expanded?: boolean;
   confirmDelete?: boolean;
+  detailLoading?: boolean;
 }
 
 export function renderTaskCard(
@@ -1347,6 +1348,7 @@ export function renderTaskCard(
   const attention = isAttentionTask(task);
   const expanded = options.expanded ?? attention;
   const confirmDelete = options.confirmDelete ?? false;
+  const detailLoading = options.detailLoading ?? false;
   const disabled = busyAction ? 'disabled' : '';
   const taskId = escapeHtml(task.taskId);
   const duration = formatDuration((task.completedAt ?? now) - task.createdAt);
@@ -1498,6 +1500,18 @@ export function renderTaskCard(
       }
 
       ${task.error ? `<pre class="ac-pre" style="color:var(--ac-danger);">${escapeHtml(task.error)}</pre>` : ''}
+
+      ${
+        detailLoading
+          ? '<div class="ac-muted">正在加载任务详情...</div>'
+          : task.detailLoaded === false &&
+              !task.outputText &&
+              (outputLen > 0 ||
+                (task.toolActivityCount ?? 0) > 0 ||
+                (task.promptLength ?? 0) > task.prompt.length)
+            ? `<div class="ac-control-group"><button class="ac-btn ac-btn--sm" data-action="load-task-detail" data-id="${taskId}" ${disabled}>加载完整详情</button></div>`
+            : ''
+      }
 
       ${
         task.outputText
@@ -1753,10 +1767,68 @@ function renderGroupedModelOptions(
     .join('');
 }
 
+interface AgentTierBadge {
+  key: string;
+  label: string;
+  className: string;
+}
+
+function agentTierBadge(agent: AgentRuntimeInfo): AgentTierBadge | undefined {
+  if (!agent.builtin) {
+    return { key: 'custom', label: '自定义', className: 'ac-badge ac-agent-tier' };
+  }
+  switch (agent.verificationTier) {
+    case 'verified':
+      return {
+        key: 'verified',
+        label: '实机验证 · Tier 1',
+        className: 'ac-badge ac-badge--ok ac-agent-tier',
+      };
+    case 'acp-standard':
+      return {
+        key: 'acp-standard',
+        label: 'ACP 标准 · Tier 2',
+        className: 'ac-badge ac-badge--info ac-agent-tier',
+      };
+    case 'experimental':
+      return {
+        key: 'experimental',
+        label: '未实机验证 · Community',
+        className: 'ac-badge ac-badge--warn ac-agent-tier',
+      };
+    default:
+      return undefined;
+  }
+}
+
+function agentMatchesSearch(agent: AgentRuntimeInfo, normalizedQuery: string): boolean {
+  if (!normalizedQuery) return true;
+  const tier = agentTierBadge(agent);
+  const haystack = [
+    agent.id,
+    agent.name,
+    agent.command,
+    agent.protocol,
+    agent.description ?? '',
+    agent.verificationTier ?? '',
+    tier?.key ?? '',
+    tier?.label ?? '',
+  ]
+    .join('\n')
+    .toLowerCase();
+  return haystack.includes(normalizedQuery);
+}
+
+function isExperimentalPreset(agent: AgentRuntimeInfo): boolean {
+  return agent.builtin && agent.verificationTier === 'experimental';
+}
+
 export interface AgentsTabViewOptions {
   busyAction: boolean;
   showAgentForm?: boolean;
   editingAgentId?: string | undefined;
+  searchQuery?: string | undefined;
+  experimentalExpanded?: boolean | undefined;
 }
 
 export function renderAgentsTabView(
@@ -1764,6 +1836,7 @@ export function renderAgentsTabView(
   options: AgentsTabViewOptions,
 ): string {
   const { settings, agents } = state;
+  const toolProfile = settings.toolProfile ?? 'compact';
   const busyAction = options.busyAction;
   const disabled = busyAction ? 'disabled' : '';
   const defaultAgent = agents.find((a) => a.id === settings.defaultAgentId);
@@ -1790,10 +1863,30 @@ export function renderAgentsTabView(
       ? `<option value="${escapeHtml(effectiveDefaultModel)}" selected>${escapeHtml(effectiveDefaultModel)} (当前配置)</option>`
       : '';
 
-  const visibleAgents = agents.filter((a) => a.installed || !a.builtin);
-  const uninstalledBuiltins = agents.filter((a) => a.builtin && !a.installed);
+  const rawSearchQuery = options.searchQuery ?? '';
+  const searchQuery = rawSearchQuery.trim();
+  const searching = searchQuery.length > 0;
+  const normalizedQuery = searchQuery.toLowerCase();
+  const matchesSearch = (agent: AgentRuntimeInfo): boolean =>
+    agentMatchesSearch(agent, normalizedQuery);
+
+  const allExperimentalPresets = agents.filter(isExperimentalPreset);
+  const visibleAgents = agents
+    .filter((a) => !isExperimentalPreset(a) && (a.installed || !a.builtin))
+    .filter(matchesSearch);
+  const uninstalledBuiltins = agents
+    .filter((a) => a.builtin && !a.installed && !isExperimentalPreset(a))
+    .filter(matchesSearch);
+  const experimentalAgents = allExperimentalPresets.filter(matchesSearch);
+  const matchCount = visibleAgents.length + uninstalledBuiltins.length + experimentalAgents.length;
+  const experimentalInstalledCount = allExperimentalPresets.filter((a) => a.installed).length;
+  const experimentalEnabledCount = allExperimentalPresets.filter((a) => a.enabled).length;
+  const experimentalOpen =
+    Boolean(options.experimentalExpanded) || (searching && experimentalAgents.length > 0);
+  const uninstalledOpen = searching && uninstalledBuiltins.length > 0;
 
   const renderAgentCard = (a: AgentRuntimeInfo): string => {
+    const tierBadge = agentTierBadge(a);
     const badgeClass = !a.installed
       ? 'ac-badge'
       : a.connected
@@ -1850,6 +1943,7 @@ export function renderAgentsTabView(
         <div class="ac-card-row ac-agent-head">
           <div class="ac-agent-identity">
             <strong>${escapeHtml(a.name)}</strong>
+            ${tierBadge ? `<span class="${tierBadge.className}">${escapeHtml(tierBadge.label)}</span>` : ''}
             <span class="ac-badge">${escapeHtml(a.protocol.toUpperCase())}</span>
             <span class="${badgeClass}">${badgeText}</span>
             ${a.probing ? '<span class="ac-badge ac-badge--info ac-badge--probing">探测中…</span>' : ''}
@@ -1880,6 +1974,45 @@ export function renderAgentsTabView(
     `;
   };
 
+  const showTopGroup = !searching || visibleAgents.length > 0;
+  const uninstalledDetailsHtml =
+    uninstalledBuiltins.length > 0
+      ? `<details class="ac-card ac-collapsed-group"${uninstalledOpen ? ' open' : ' data-preserve-open'} data-key="uninstalled-agents">
+          <summary class="ac-collapsed-group-summary">
+            <span class="ac-collapsed-group-title">其他内置预设 · 未检测到 (${uninstalledBuiltins.length})</span>
+            <span class="ac-muted">${searching ? '点击展开查看匹配预设' : '展开查看未安装的预设'}</span>
+          </summary>
+          <div class="ac-list ac-agent-list">${uninstalledBuiltins.map(renderAgentCard).join('')}</div>
+        </details>`
+      : '';
+  const experimentalDetailsHtml =
+    experimentalAgents.length > 0
+      ? `<details class="ac-card ac-collapsed-group" data-key="experimental-agents"${experimentalOpen ? ' open' : ''}>
+          <summary class="ac-collapsed-group-summary">
+            <span class="ac-collapsed-group-title">未实机验证 / Community (${experimentalAgents.length})</span>
+            <span class="ac-muted">已检测 ${experimentalInstalledCount} · 已启用 ${experimentalEnabledCount} · 点击${experimentalOpen ? '收起' : '展开'}</span>
+          </summary>
+          <div class="ac-list ac-agent-list">${experimentalAgents.map(renderAgentCard).join('')}</div>
+        </details>`
+      : '';
+  const groupsHtml =
+    !showTopGroup && !uninstalledDetailsHtml && !experimentalDetailsHtml
+      ? `<div class="ac-empty ac-empty--compact">未找到匹配 “${escapeHtml(searchQuery)}” 的 Agent。可尝试搜索 ID、名称、命令、协议、描述或等级 (Tier 1 / Tier 2 / Community)。</div>`
+      : `<div class="ac-agent-group">
+          ${
+            showTopGroup
+              ? `<div class="ac-group-label">已检测 / 自定义 Agent (${visibleAgents.length})</div>
+                ${
+                  visibleAgents.length > 0
+                    ? `<div class="ac-list ac-agent-list">${visibleAgents.map(renderAgentCard).join('')}</div>`
+                    : '<div class="ac-empty ac-empty--compact">未检测到可用 Agent，可在下方展开其他内置预设或注册自定义 Agent。</div>'
+                }`
+              : ''
+          }
+          ${uninstalledDetailsHtml}
+          ${experimentalDetailsHtml}
+        </div>`;
+
   return `
     <div class="ac-list">
       <div class="ac-card ac-runtime-config">
@@ -1895,6 +2028,13 @@ export function renderAgentsTabView(
                 (t) =>
                   `<button class="ac-seg-btn ${settings.defaultPermission === t.id ? 'is-active' : ''}" data-action="set-tier" data-tier="${t.id}" ${disabled}>${t.label}</button>`,
               ).join('')}
+            </div>
+          </div>
+          <div class="ac-control-group">
+            <span class="ac-label">MCP 工具集</span>
+            <div class="ac-segmented" role="group" aria-label="MCP 工具集模式">
+              <button class="ac-seg-btn ${toolProfile === 'compact' ? 'is-active' : ''}" data-action="set-tool-profile" data-profile="compact" title="精简模式：暴露 10 个扁平核心工具并启用响应预算（推荐）" ${disabled}>精简 (10)</button>
+              <button class="ac-seg-btn ${toolProfile === 'full' ? 'is-active' : ''}" data-action="set-tool-profile" data-profile="full" title="完整兼容模式：保留全部 17 个历史独立工具" ${disabled}>完整 (17)</button>
             </div>
           </div>
           <button class="ac-toggle ${settings.autoWorktree ? 'is-on' : ''}" data-action="toggle-worktree" aria-pressed="${settings.autoWorktree ? 'true' : 'false'}" title="并行写入任务自动创建独立 Git Worktree 隔离分支" ${disabled}>
@@ -1940,25 +2080,24 @@ export function renderAgentsTabView(
         busyAction,
       })}
 
-      <div class="ac-agent-group">
-        <div class="ac-group-label">已检测 / 自定义 Agent (${visibleAgents.length})</div>
+      <div class="ac-agent-search" data-key="agent-search">
+        <input
+          id="agent-search-input"
+          class="ac-input ac-agent-search-input"
+          type="search"
+          data-key="agent-search-input"
+          placeholder="搜索 Agent：ID、名称、命令、协议、描述或等级 (Tier 1 / Tier 2 / Community)"
+          value="${escapeHtml(rawSearchQuery)}"
+          autocomplete="off"
+          aria-label="搜索 Agent"
+        />
         ${
-          visibleAgents.length > 0
-            ? `<div class="ac-list ac-agent-list">${visibleAgents.map(renderAgentCard).join('')}</div>`
-            : '<div class="ac-empty ac-empty--compact">未检测到可用 Agent，可在下方展开其他内置预设或注册自定义 Agent。</div>'
-        }
-        ${
-          uninstalledBuiltins.length > 0
-            ? `<details class="ac-card ac-collapsed-group" data-preserve-open data-key="uninstalled-agents">
-                <summary class="ac-collapsed-group-summary">
-                  <span class="ac-collapsed-group-title">其他内置预设 · 未检测到 (${uninstalledBuiltins.length})</span>
-                  <span class="ac-muted">展开查看未安装的预设</span>
-                </summary>
-                <div class="ac-list ac-agent-list">${uninstalledBuiltins.map(renderAgentCard).join('')}</div>
-              </details>`
+          searching
+            ? `<span class="ac-muted ac-agent-search-count">匹配 ${matchCount} 个 Agent</span>`
             : ''
         }
       </div>
+      ${groupsHtml}
     </div>
   `;
 }

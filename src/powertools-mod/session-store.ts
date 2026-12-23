@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type {
@@ -16,6 +16,7 @@ import {
   cloneAgentConfig,
   isLegacyStockGeminiCliOptions,
 } from '../server/config/store.js';
+import { atomicWriteJson } from '../server/storage/atomic-fs.js';
 
 export const COMPANION_MOD_ID = 'agy-powertools-mods-agent-commander';
 export const COMPANION_ADAPTER_ID = 'agent-commander';
@@ -130,6 +131,9 @@ function mergeAgentsWithBuiltins(savedAgents: AgentConfig[]): AgentConfig[] {
         ...existing,
         ...clonedSaved,
         builtin: true,
+        ...(existing.verificationTier !== undefined
+          ? { verificationTier: existing.verificationTier }
+          : {}),
         args: clonedSaved.args.length > 0 ? [...clonedSaved.args] : [...existing.args],
         ...(clonedSaved.fallbackCommands === undefined && existing.fallbackCommands
           ? { fallbackCommands: [...existing.fallbackCommands] }
@@ -261,13 +265,6 @@ export function loadReadOnlyAgentConfigs(options?: {
       quotas: {},
     };
   }
-}
-
-async function atomicWriteJson(filePath: string, data: unknown): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
-  await writeFile(tmpPath, JSON.stringify(data, null, 2), 'utf8');
-  await rename(tmpPath, filePath);
 }
 
 export interface CachedProbeEntry {

@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,9 +13,13 @@ import type {
   FallbackTarget,
   PermissionTier,
   SchedulingSettings,
+  ToolProfile,
   WorktreeDefaultsConfig,
 } from '../../shared/types.js';
+import { atomicWriteJson, cleanupOrphanTmpFiles } from '../storage/atomic-fs.js';
 import { BUILTIN_AGENT_PRESETS } from './presets.js';
+
+export { atomicWriteJson };
 
 const CliPermissionArgsSchema = z.object({
   'read-only': z.array(z.string()).optional(),
@@ -34,6 +38,12 @@ const CliAdapterOptionsSchema = z.object({
   permissionArgs: CliPermissionArgsSchema.optional(),
 });
 
+export const PresetVerificationTierSchema = z.enum([
+  'verified',
+  'acp-standard',
+  'experimental',
+]);
+
 export const AgentConfigSchema = z.object({
   id: z.string().min(1).regex(/^[a-zA-Z0-9_-]+$/),
   name: z.string().min(1),
@@ -48,6 +58,7 @@ export const AgentConfigSchema = z.object({
   cliOptions: CliAdapterOptionsSchema.optional(),
   defaultModel: z.string().optional(),
   defaultReasoningEffort: z.string().optional(),
+  verificationTier: PresetVerificationTierSchema.optional(),
 });
 
 const nonNegativeFiniteNumber = z.number().finite().min(0);
@@ -111,6 +122,8 @@ export const WorktreeDefaultsConfigSchema = z.object({
   setupCommandTimeoutMs: z.number().int().min(1000).max(600000).optional(),
 });
 
+export const ToolProfileSchema = z.enum(['compact', 'full']);
+
 const CommanderSettingsSchema = z.object({
   commanderEnabled: z.boolean().default(true),
   defaultPermission: z.enum(['read-only', 'workspace-write', 'full-access']).default('workspace-write'),
@@ -119,6 +132,7 @@ const CommanderSettingsSchema = z.object({
   defaultReasoningEffort: z.string().optional(),
   autoWorktree: z.boolean().default(true),
   defaultWaitMs: z.number().int().min(0).max(150000).default(120000),
+  toolProfile: ToolProfileSchema.default('compact'),
   agents: z.array(AgentConfigSchema).default([]),
   quotas: z.record(z.string(), AgentQuotaConfigSchema).optional(),
   scheduling: SchedulingSettingsSchema.optional(),
@@ -319,6 +333,7 @@ export function createDefaultSettings(): CommanderSettings {
     defaultAgentId: 'dsh',
     autoWorktree: true,
     defaultWaitMs: 120000,
+    toolProfile: 'compact',
     agents: BUILTIN_AGENT_PRESETS.map((preset) => cloneAgentConfig(preset)),
   };
 }
@@ -411,6 +426,9 @@ function mergeAgentsWithBuiltins(savedAgents: AgentConfig[]): AgentConfig[] {
         ...builtin,
         ...clonedSaved,
         builtin: true,
+        ...(builtin.verificationTier !== undefined
+          ? { verificationTier: builtin.verificationTier }
+          : {}),
         ...(clonedSaved.fallbackCommands === undefined && builtin.fallbackCommands
           ? { fallbackCommands: [...builtin.fallbackCommands] }
           : {}),
@@ -434,14 +452,6 @@ function mergeAgentsWithBuiltins(savedAgents: AgentConfig[]): AgentConfig[] {
   return [...byId.values()];
 }
 
-export async function atomicWriteJson(filePath: string, data: unknown): Promise<void> {
-  const dir = path.dirname(filePath);
-  await mkdir(dir, { recursive: true });
-  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
-  await writeFile(tmpPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
-  await rename(tmpPath, filePath);
-}
-
 export interface SettingsUpdatePatch {
   commanderEnabled?: boolean;
   defaultPermission?: PermissionTier;
@@ -450,6 +460,7 @@ export interface SettingsUpdatePatch {
   defaultReasoningEffort?: string | null;
   autoWorktree?: boolean;
   defaultWaitMs?: number;
+  toolProfile?: ToolProfile;
   scheduling?: SchedulingSettingsPatch;
   worktreeDefaults?: WorktreeDefaultsConfig | null;
 }
@@ -515,6 +526,7 @@ export class ConfigStore {
 
   async load(): Promise<CommanderSettings> {
     await mkdir(this.dataDir, { recursive: true });
+    await cleanupOrphanTmpFiles(this.dataDir).catch(() => undefined);
     if (!existsSync(this.configPath)) {
       this.settings = createDefaultSettings();
       await this.save();
@@ -586,6 +598,9 @@ export class ConfigStore {
       ...(patch.autoWorktree !== undefined ? { autoWorktree: patch.autoWorktree } : {}),
       ...(patch.defaultWaitMs !== undefined
         ? { defaultWaitMs: Math.max(0, Math.min(150000, Math.round(patch.defaultWaitMs))) }
+        : {}),
+      ...(patch.toolProfile !== undefined
+        ? { toolProfile: ToolProfileSchema.parse(patch.toolProfile) }
         : {}),
       agents: nextAgents,
     };
@@ -662,10 +677,14 @@ export class ConfigStore {
 
   async saveAgent(input: AgentConfig): Promise<CommanderSettings> {
     const parsed = AgentConfigSchema.parse(input);
-    const isBuiltin = BUILTIN_AGENT_PRESETS.some((p) => p.id === parsed.id);
+    const builtinPreset = BUILTIN_AGENT_PRESETS.find((p) => p.id === parsed.id);
+    const isBuiltin = Boolean(builtinPreset);
     const normalized: AgentConfig = {
       ...cloneAgentConfig(parsed),
       builtin: isBuiltin,
+      ...(builtinPreset?.verificationTier !== undefined
+        ? { verificationTier: builtinPreset.verificationTier }
+        : {}),
     };
     normalizeAgentModelFields(normalized);
 

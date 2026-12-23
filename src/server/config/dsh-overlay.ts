@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import yaml from 'js-yaml';
 import type { AgentConfig } from '../../shared/types.js';
+import { atomicWriteText } from '../storage/atomic-fs.js';
 
 export interface DshOverlayResult {
   overlayPath?: string;
@@ -85,13 +86,6 @@ export function resolveDshTargetProfile(args: string[]): string {
     }
   }
   return 'acp';
-}
-
-async function atomicWriteText(filePath: string, text: string): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
-  await writeFile(tmpPath, text, 'utf8');
-  await rename(tmpPath, filePath);
 }
 
 export async function buildDshLlmOverlay(options: {

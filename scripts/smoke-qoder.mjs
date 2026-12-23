@@ -28,13 +28,12 @@ const MODEL_TOOLS = [
   'list_agents',
   'dispatch_task',
   'wait_task',
-  'get_task_status',
-  'cancel_task',
-  'complete_host_task',
+  'manage_task',
+  'dispatch_workflow',
+  'wait_workflow',
+  'manage_workflow',
+  'manage_worktree',
   'resolve_approval',
-  'inspect_task_diff',
-  'merge_task',
-  'discard_task',
   'open_commander_panel',
 ];
 
@@ -335,11 +334,21 @@ async function main() {
     );
     log('  [ok] tools/call app_commander_settings (initialTab=agents)');
 
-    const listAgentsCall = await client.request('tools/call', {
+    const listAgentsCompact = await client.request('tools/call', {
       name: 'list_agents',
       arguments: {},
     });
-    assertTrue(!listAgentsCall?.isError, 'list_agents call succeeds');
+    assertTrue(!listAgentsCompact?.isError, 'list_agents compact call succeeds');
+    assertTrue(
+      typeof listAgentsCompact?.structuredContent?.unavailableCount === 'number',
+      'list_agents reports unavailableCount',
+    );
+
+    const listAgentsCall = await client.request('tools/call', {
+      name: 'list_agents',
+      arguments: { includeUnavailable: true },
+    });
+    assertTrue(!listAgentsCall?.isError, 'list_agents includeUnavailable call succeeds');
     const agents = listAgentsCall?.structuredContent?.agents;
     assertTrue(Array.isArray(agents), 'list_agents returns an agents array');
     const agentIds = agents.map((agent) => agent?.id);
@@ -351,7 +360,7 @@ async function main() {
       );
     }
     log(
-      `  [ok] tools/call list_agents (${agentIds.length} agents, includes qoder-desktop and qoder-cli)`,
+      `  [ok] tools/call list_agents (compact unavailableCount=${listAgentsCompact.structuredContent.unavailableCount}, full=${agentIds.length} presets including qoder-desktop and qoder-cli)`,
     );
 
     log('SMOKE TEST PASSED');

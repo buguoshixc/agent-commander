@@ -1,8 +1,9 @@
 import { registerAppTool } from '@modelcontextprotocol/ext-apps/server';
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { McpServer, RegisteredTool } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type {
   HostHandoff,
+  ToolProfile,
   WorkflowMergeResult,
   WorkflowNode,
   WorkflowRecord,
@@ -202,9 +203,14 @@ export const ManageWorkflowInputSchema = z.object({
     'select_winner',
     'spawn_conflict_resolver',
     'prune_worktrees',
+    'merge',
   ]),
   nodes: z.array(WorkflowNodeInputSchema).optional(),
   nodeId: z.string().min(1).optional(),
+  nodeIds: z
+    .array(z.string().min(1))
+    .optional()
+    .describe('Optional completed leaf node IDs to merge for action="merge".'),
   decision: z.enum(['approve', 'reject']).optional(),
   note: z.string().optional(),
   agentId: z.string().min(1).optional(),
@@ -217,6 +223,10 @@ export const ManageWorkflowInputSchema = z.object({
   verifyCommand: z.string().optional(),
   verifyTimeoutMs: z.number().int().min(1).optional(),
   dryRun: z.boolean().optional(),
+  keepStagingOnConflict: z
+    .boolean()
+    .optional()
+    .describe('Keep staging worktree on conflict/verification failure for action="merge" (default true).'),
 });
 
 export const MergeWorkflowInputSchema = z.object({
@@ -407,7 +417,10 @@ function compactMergeResultForModel(result: WorkflowMergeResult): Record<string,
   };
 }
 
-function formatWorkflowSummary(workflow: WorkflowRecord): string {
+function formatWorkflowSummary(
+  workflow: WorkflowRecord,
+  toolProfile: ToolProfile = 'compact',
+): string {
   const header = `Workflow [${workflow.workflowId}] "${workflow.name}" pattern=${workflow.pattern} status=${workflow.status} nodes=${workflow.nodes.length}`;
   const meta = [
     `cwd=${workflow.cwd}`,
@@ -443,13 +456,18 @@ function formatWorkflowSummary(workflow: WorkflowRecord): string {
     );
   }
   if (workflow.status === 'completed') {
-    hints.push(`Merge changes with merge_workflow(workflowId="${workflow.workflowId}").`);
+    hints.push(
+      toolProfile === 'full'
+        ? `Merge changes with merge_workflow(workflowId="${workflow.workflowId}").`
+        : `Merge changes with manage_workflow(workflowId="${workflow.workflowId}", action="merge").`,
+    );
   }
   return [header, meta, ...nodeLines, ...hints].join('\n');
 }
 
 function formatPendingHostHandoffsSection(
   entries: Array<{ nodeId?: string; handoff: HostHandoff }>,
+  toolProfile: ToolProfile = 'compact',
 ): string | undefined {
   if (entries.length === 0) return undefined;
   const lines = [`Pending host handoffs (${entries.length}):`];
@@ -457,7 +475,7 @@ function formatPendingHostHandoffsSection(
     lines.push(
       `${nodeId ? `node=${nodeId} ` : ''}[${handoff.taskId}] agent=${handoff.agentId} status=running${handoff.sessionId ? ` session=${handoff.sessionId}` : ''}`,
     );
-    lines.push(formatHostHandoffBlock(handoff));
+    lines.push(formatHostHandoffBlock(handoff, toolProfile));
   }
   return lines.join('\n');
 }
@@ -481,17 +499,24 @@ function collectWorkflowPendingHostHandoffs(
 function formatWorkflowWithHostHandoffs(
   workflow: WorkflowRecord,
   taskManager: TaskManager,
+  toolProfile: ToolProfile = 'compact',
 ): string {
   const section = formatPendingHostHandoffsSection(
     collectWorkflowPendingHostHandoffs(workflow, taskManager),
+    toolProfile,
   );
-  return section ? `${formatWorkflowSummary(workflow)}\n${section}` : formatWorkflowSummary(workflow);
+  return section
+    ? `${formatWorkflowSummary(workflow, toolProfile)}\n${section}`
+    : formatWorkflowSummary(workflow, toolProfile);
 }
 
-function formatManageResultText(result: ManageWorkflowResult): string {
+function formatManageResultText(
+  result: ManageWorkflowResult,
+  toolProfile: ToolProfile = 'compact',
+): string {
   const lines = [
     `manage_workflow action=${result.action} ok=${result.ok}`,
-    formatWorkflowSummary(result.workflow),
+    formatWorkflowSummary(result.workflow, toolProfile),
   ];
   if (result.node) {
     lines.push(
@@ -516,6 +541,7 @@ function formatManageResultText(result: ManageWorkflowResult): string {
         nodeId: nodeIdByTaskId.get(handoff.taskId),
         handoff,
       })),
+      toolProfile,
     );
     if (section) lines.push(section);
   }
@@ -597,6 +623,10 @@ function formatMergeResultText(result: WorkflowMergeResult): string {
   return [header, ...extra].join('\n');
 }
 
+export interface RegisteredWorkflowTools {
+  fullOnlyTools: RegisteredTool[];
+}
+
 export function registerWorkflowMcpTools(
   server: McpServer,
   deps: {
@@ -604,8 +634,10 @@ export function registerWorkflowMcpTools(
     taskManager: TaskManager;
     workflowEngine?: WorkflowEngine;
   },
-): void {
+): RegisteredWorkflowTools {
   const { configStore, taskManager, workflowEngine } = deps;
+  const resolveToolProfile = (): ToolProfile =>
+    configStore.getSettings().toolProfile ?? 'compact';
   let lazyEngine: WorkflowEngine | undefined;
   let lazyEngineLoad: Promise<WorkflowEngine> | undefined;
 
@@ -629,14 +661,19 @@ export function registerWorkflowMcpTools(
     {
       title: 'Dispatch Workflow',
       description:
-        'Dispatch an autonomous multi-node workflow (DAG, maker-checker, best-of-n arena, or map-reduce) to external agents with dependency injection, worktree isolation, gates, budgets, and fallback chains. Nodes with agentId="antigravity-subagent" route work back to the host\'s own built-in subagents (Orchestrator mode); responses include a Pending host handoffs section to execute with invoke_subagent and report via complete_host_task.',
+        'Dispatch an autonomous multi-node workflow (DAG, maker-checker, best-of-n arena, or map-reduce) to external agents with dependency injection, worktree isolation, gates, budgets, and fallback chains. Nodes with agentId="antigravity-subagent" route work back to the host\'s own built-in subagents (Orchestrator mode); responses include a Pending host handoffs section to execute with invoke_subagent and report via manage_task(action="complete_host") (or complete_host_task in full profile).',
       inputSchema: DispatchWorkflowInputSchema,
     },
     async (args) => {
       const engine = await resolveWorkflowEngine();
       const workflow = await engine.dispatchWorkflow(args as DispatchWorkflowInput);
       return {
-        content: [{ type: 'text', text: formatWorkflowWithHostHandoffs(workflow, taskManager) }],
+        content: [
+          {
+            type: 'text',
+            text: formatWorkflowWithHostHandoffs(workflow, taskManager, resolveToolProfile()),
+          },
+        ],
         structuredContent: compactWorkflowForModel(workflow),
       };
     },
@@ -657,7 +694,12 @@ export function registerWorkflowMcpTools(
         ...(args.waitMs !== undefined ? { waitMs: args.waitMs } : {}),
       });
       return {
-        content: [{ type: 'text', text: formatWorkflowWithHostHandoffs(workflow, taskManager) }],
+        content: [
+          {
+            type: 'text',
+            text: formatWorkflowWithHostHandoffs(workflow, taskManager, resolveToolProfile()),
+          },
+        ],
         structuredContent: compactWorkflowForModel(workflow),
       };
     },
@@ -668,20 +710,42 @@ export function registerWorkflowMcpTools(
     {
       title: 'Manage Workflow',
       description:
-        'Inspect or control a workflow: status, add_nodes, approve_gate, retry_node, resume, pause, cancel, select_winner, spawn_conflict_resolver, or prune_worktrees.',
+        'Inspect, control, or merge a workflow: status, add_nodes, approve_gate, retry_node, resume, pause, cancel, select_winner, spawn_conflict_resolver, prune_worktrees, or merge (staging-merge completed worktrees with optional dryRun conflict matrix & verifyCommand).',
       inputSchema: ManageWorkflowInputSchema,
     },
     async (args) => {
       const engine = await resolveWorkflowEngine();
+      if (args.action === 'merge') {
+        if (!args.workflowId) {
+          throw new Error('workflowId is required for action="merge".');
+        }
+        const mergeResult = await engine.mergeWorkflow({
+          workflowId: args.workflowId,
+          ...(args.nodeIds !== undefined ? { nodeIds: args.nodeIds } : {}),
+          ...(args.dryRun !== undefined ? { dryRun: args.dryRun } : {}),
+          ...(args.strategy !== undefined ? { strategy: args.strategy } : {}),
+          ...(args.verifyCommand !== undefined ? { verifyCommand: args.verifyCommand } : {}),
+          ...(args.verifyTimeoutMs !== undefined ? { verifyTimeoutMs: args.verifyTimeoutMs } : {}),
+          ...(args.keepStagingOnConflict !== undefined
+            ? { keepStagingOnConflict: args.keepStagingOnConflict }
+            : {}),
+        });
+        return {
+          content: [{ type: 'text', text: formatMergeResultText(mergeResult) }],
+          structuredContent: compactMergeResultForModel(mergeResult),
+        };
+      }
       const result = await engine.manageWorkflow(args as ManageWorkflowInput);
       return {
-        content: [{ type: 'text', text: formatManageResultText(result) }],
+        content: [
+          { type: 'text', text: formatManageResultText(result, resolveToolProfile()) },
+        ],
         structuredContent: compactManageResultForModel(result),
       };
     },
   );
 
-  server.registerTool(
+  const mergeWorkflowTool = server.registerTool(
     'merge_workflow',
     {
       title: 'Merge Workflow Worktrees',
@@ -741,6 +805,35 @@ export function registerWorkflowMcpTools(
     async (args) => {
       const engine = await resolveWorkflowEngine();
       const { usageRange, includeUsage, ...manageInput } = args;
+      if (manageInput.action === 'merge') {
+        if (!manageInput.workflowId) {
+          throw new Error('workflowId is required for action="merge".');
+        }
+        const mergeResult = await engine.mergeWorkflow({
+          workflowId: manageInput.workflowId,
+          ...(manageInput.nodeIds !== undefined ? { nodeIds: manageInput.nodeIds } : {}),
+          ...(manageInput.dryRun !== undefined ? { dryRun: manageInput.dryRun } : {}),
+          ...(manageInput.strategy !== undefined ? { strategy: manageInput.strategy } : {}),
+          ...(manageInput.verifyCommand !== undefined
+            ? { verifyCommand: manageInput.verifyCommand }
+            : {}),
+          ...(manageInput.verifyTimeoutMs !== undefined
+            ? { verifyTimeoutMs: manageInput.verifyTimeoutMs }
+            : {}),
+          ...(manageInput.keepStagingOnConflict !== undefined
+            ? { keepStagingOnConflict: manageInput.keepStagingOnConflict }
+            : {}),
+        });
+        const state = await taskManager.getDashboardState({
+          usageRange,
+          includeUsage,
+          backgroundProbe: true,
+        });
+        return {
+          content: [{ type: 'text', text: formatMergeResultText(mergeResult) }],
+          structuredContent: { mergeResult, state } as unknown as Record<string, unknown>,
+        };
+      }
       const result = await engine.manageWorkflow(manageInput as ManageWorkflowInput);
       const state = await taskManager.getDashboardState({
         usageRange,
@@ -748,7 +841,9 @@ export function registerWorkflowMcpTools(
         backgroundProbe: true,
       });
       return {
-        content: [{ type: 'text', text: formatManageResultText(result) }],
+        content: [
+          { type: 'text', text: formatManageResultText(result, resolveToolProfile()) },
+        ],
         structuredContent: { result, state } as unknown as Record<string, unknown>,
       };
     },
@@ -932,4 +1027,8 @@ export function registerWorkflowMcpTools(
       };
     },
   );
+
+  return {
+    fullOnlyTools: [mergeWorkflowTool],
+  };
 }

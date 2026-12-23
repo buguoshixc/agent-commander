@@ -376,16 +376,31 @@ describe('TaskManager host handoff flow', () => {
     expect(slim.hostHandoff?.prompt).toBe(task.hostHandoff?.prompt.slice(0, 2000));
 
     await sleep(500);
-    const rawPersisted = await readFile(path.join(dataDir, 'tasks.json'), 'utf8');
-    const persisted = JSON.parse(rawPersisted) as Array<{
-      taskId?: string;
-      hostHandoff?: { state?: string };
-    }>;
+    const rawPersistedIndex = await readFile(path.join(dataDir, 'tasks-index.json'), 'utf8');
+    const persistedIndex = JSON.parse(rawPersistedIndex) as {
+      schemaVersion?: number;
+      tasks?: Array<{
+        taskId?: string;
+        hostHandoff?: { state?: string };
+      }>;
+    };
+    expect(persistedIndex.schemaVersion).toBe(1);
     expect(
-      persisted.some(
+      persistedIndex.tasks?.some(
         (item) => item.taskId === task.taskId && item.hostHandoff?.state === 'pending',
       ),
     ).toBe(true);
+    const rawPersistedDetail = await readFile(
+      path.join(dataDir, 'tasks', `${task.taskId}.json`),
+      'utf8',
+    );
+    const persistedDetail = JSON.parse(rawPersistedDetail) as {
+      schemaVersion?: number;
+      task?: { taskId?: string; hostHandoff?: { state?: string; prompt?: string } };
+    };
+    expect(persistedDetail.task?.taskId).toBe(task.taskId);
+    expect(persistedDetail.task?.hostHandoff?.state).toBe('pending');
+    expect(persistedDetail.task?.hostHandoff?.prompt?.length).toBeGreaterThan(2000);
 
     const store2 = new ConfigStore(dataDir);
     await store2.load();

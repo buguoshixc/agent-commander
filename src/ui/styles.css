@@ -1796,6 +1796,40 @@ body {
   overflow-wrap: anywhere;
 }
 
+.ac-agent-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 8px;
+  border-radius: 10px;
+  border: 1px solid var(--ac-border);
+  background: var(--ac-bg-secondary);
+}
+
+.ac-agent-search-input {
+  flex: 1 1 220px;
+  min-width: 0;
+  padding: 5px 8px;
+  font-size: 12px;
+}
+
+.ac-agent-search-count {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  font-size: 11px;
+}
+
+.ac-agent-tier {
+  padding: 1px 7px;
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.ac-collapsed-group[data-key="experimental-agents"] .ac-collapsed-group-title {
+  color: var(--ac-warning);
+}
+
 .ac-agent-model-row {
   display: grid;
   grid-template-columns: minmax(180px, 1.35fr) minmax(140px, 1fr);

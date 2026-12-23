@@ -1,12 +1,19 @@
-import type { HostHandoff } from '../../shared/types.js';
+import type { HostHandoff, ToolProfile } from '../../shared/types.js';
 
 export const HOST_PROMPT_TEXT_LIMIT = 12000;
 
-export function formatHostHandoffBlock(handoff: HostHandoff): string {
+export function formatHostHandoffBlock(
+  handoff: HostHandoff,
+  toolProfile: ToolProfile = 'compact',
+): string {
   const prompt =
     handoff.prompt.length > HOST_PROMPT_TEXT_LIMIT
       ? `${handoff.prompt.slice(0, HOST_PROMPT_TEXT_LIMIT)}\n... [prompt truncated]`
       : handoff.prompt;
+  const completeHint =
+    toolProfile === 'full'
+      ? `When it finishes call complete_host_task(taskId="${handoff.taskId}", status="completed", outputText="<subagent final report>") — or status="failed" with error.`
+      : `When it finishes call manage_task(action="complete_host", taskId="${handoff.taskId}", status="completed", outputText="<subagent final report>") — or status="failed" with error.`;
   return [
     `HOST HANDOFF REQUIRED (${handoff.handoffId}): run this task with your own built-in subagent.`,
     'invoke_subagent:',
@@ -17,20 +24,23 @@ export function formatHostHandoffBlock(handoff: HostHandoff): string {
     '----- subagent prompt -----',
     prompt,
     '----- end prompt -----',
-    `When it finishes call complete_host_task(taskId="${handoff.taskId}", status="completed", outputText="<subagent final report>") — or status="failed" with error.`,
+    completeHint,
   ].join('\n');
 }
 
-export function formatTaskWithPendingHostHandoff(task: {
-  taskId: string;
-  agentId: string;
-  status: string;
-  sessionId?: string;
-  hostHandoff?: HostHandoff;
-}): string | undefined {
+export function formatTaskWithPendingHostHandoff(
+  task: {
+    taskId: string;
+    agentId: string;
+    status: string;
+    sessionId?: string;
+    hostHandoff?: HostHandoff;
+  },
+  toolProfile: ToolProfile = 'compact',
+): string | undefined {
   if (task.hostHandoff?.state !== 'pending') return undefined;
   const header = `[${task.taskId}] agent=${task.agentId} status=${task.status}${
     task.sessionId ? ` session=${task.sessionId}` : ''
   }`;
-  return `${header}\n${formatHostHandoffBlock(task.hostHandoff)}`;
+  return `${header}\n${formatHostHandoffBlock(task.hostHandoff, toolProfile)}`;
 }

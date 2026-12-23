@@ -98,6 +98,7 @@ describe('Usage & quota MCP tools', () => {
     const dataDir = await makeTempDir();
     configStore = new ConfigStore(dataDir);
     await configStore.load();
+    await configStore.updateSettings({ toolProfile: 'full' });
     await configStore.saveAgentQuota({
       agentId: 'dsh',
       dailyTokenLimit: 100,

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile } from 'node:fs/promises';
+import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import type {
   AgentProtocol,
@@ -16,6 +16,7 @@ import type {
   PendingApproval,
   PermissionTier,
   SchedulingSnapshot,
+  TaskIndexEntry,
   TaskMetrics,
   TaskRecord,
   UsageDashboardSummary,
@@ -28,7 +29,6 @@ import type {
 import type { AdapterRegistry } from '../adapters/registry.js';
 import { HostBridge, type HostTurnOutcome } from '../adapters/host-bridge.js';
 import {
-  atomicWriteJson,
   resolveAgentDefaultModel,
   type ConfigStore,
 } from '../config/store.js';
@@ -41,6 +41,11 @@ import { WorktreeService } from '../git/worktree-service.js';
 import { evaluatePermission } from '../permissions/policy.js';
 import { UsageLedger } from '../usage/ledger.js';
 import { SchedulerCancelledError, SchedulerQueue } from './scheduler.js';
+import {
+  indexEntryToSummaryTask,
+  taskRecordToIndexEntry,
+  TaskStore,
+} from './task-store.js';
 
 export interface DispatchTaskInput {
   prompt: string;
@@ -110,6 +115,10 @@ export interface CompleteHostTaskInput {
 
 export interface TaskManagerOptions {
   hostBridge?: HostBridge;
+  maxActiveTasks?: number;
+  maxArchiveEntries?: number;
+  archiveRetentionDays?: number;
+  now?: () => number;
 }
 
 interface LiveApprovalEntry {
@@ -135,9 +144,12 @@ interface TaskRuntime extends TaskMetricsRuntimeState {
   waiters: Set<() => void>;
   protocol?: AgentProtocol;
   finalized?: boolean;
+  detailLoaded: boolean;
+  detailDirty: boolean;
+  hasDetailFile: boolean;
 }
 
-const MAX_PERSISTED_TASKS = 50;
+const MAX_HYDRATED_COLD_DETAILS = 24;
 const DASHBOARD_OUTPUT_TEXT_LIMIT = 4000;
 const DASHBOARD_TOOL_ACTIVITY_LIMIT = 8;
 const DASHBOARD_PROMPT_TEMPLATE_LIMIT = 2000;
@@ -159,12 +171,16 @@ function isPendingHostHandoffRecord(record: TaskRecord): boolean {
 
 function buildSlimTask(task: TaskRecord): TaskRecord {
   const slim = structuredClone(task);
-  const fullOutputLength = slim.outputText.length;
-  if (fullOutputLength > DASHBOARD_OUTPUT_TEXT_LIMIT) {
+  const fullOutputLength = Math.max(slim.outputTextLength ?? 0, slim.outputText.length);
+  if (slim.outputText.length > DASHBOARD_OUTPUT_TEXT_LIMIT) {
     slim.outputText = slim.outputText.slice(0, DASHBOARD_OUTPUT_TEXT_LIMIT);
     slim.outputTextTruncated = true;
   }
   slim.outputTextLength = fullOutputLength;
+  const fullToolCount = Math.max(slim.toolActivityCount ?? 0, slim.toolActivities.length);
+  if (slim.toolActivityCount !== undefined || slim.detailLoaded === false) {
+    slim.toolActivityCount = fullToolCount;
+  }
   slim.toolActivities = slim.toolActivities
     .slice(-DASHBOARD_TOOL_ACTIVITY_LIMIT)
     .map((activity) => {
@@ -313,6 +329,11 @@ export function computeTaskMetrics(
 
 export class TaskManager {
   readonly tasksPath: string;
+  readonly tasksIndexPath: string;
+  readonly tasksDir: string;
+  readonly taskArchiveDir: string;
+  readonly taskArchivePath: string;
+  readonly taskStore: TaskStore;
   readonly worktreeBaseDir: string;
   readonly usageLedger: UsageLedger;
   readonly worktreeService: WorktreeService;
@@ -320,11 +341,15 @@ export class TaskManager {
   private readonly resolvedApprovals = new Map<string, { decision: 'allow' | 'deny'; taskId: string }>();
   private readonly scheduler: SchedulerQueue;
   private readonly taskListeners = new Set<(task: TaskRecord) => void>();
+  private readonly pendingDeletedDetailIds = new Set<string>();
+  private readonly pendingArchivedEntries: TaskIndexEntry[] = [];
+  private readonly hydratedDetailLru: string[] = [];
   private workflowProvider?: () => WorkflowRecord[];
   private writeQueue: Promise<void> = Promise.resolve();
   private stateRevision = 0;
   private unsubscribeProbeUpdate?: () => void;
   private readonly hostBridge: HostBridge;
+  private disposed = false;
 
   constructor(
     private readonly configStore: ConfigStore,
@@ -332,7 +357,21 @@ export class TaskManager {
     usageLedger?: UsageLedger,
     options?: TaskManagerOptions,
   ) {
-    this.tasksPath = path.join(configStore.dataDir, 'tasks.json');
+    this.taskStore = new TaskStore(configStore.dataDir, {
+      ...(options?.maxActiveTasks !== undefined ? { maxActiveTasks: options.maxActiveTasks } : {}),
+      ...(options?.maxArchiveEntries !== undefined
+        ? { maxArchiveEntries: options.maxArchiveEntries }
+        : {}),
+      ...(options?.archiveRetentionDays !== undefined
+        ? { archiveRetentionDays: options.archiveRetentionDays }
+        : {}),
+      ...(options?.now !== undefined ? { now: options.now } : {}),
+    });
+    this.tasksPath = this.taskStore.legacyTasksPath;
+    this.tasksIndexPath = this.taskStore.indexPath;
+    this.tasksDir = this.taskStore.tasksDir;
+    this.taskArchiveDir = this.taskStore.archiveDir;
+    this.taskArchivePath = this.taskStore.archivePath;
     this.worktreeBaseDir = path.join(configStore.dataDir, 'worktrees');
     this.usageLedger = usageLedger ?? new UsageLedger(configStore.dataDir);
     const registryBridge =
@@ -364,6 +403,9 @@ export class TaskManager {
           ) {
             updater(rt.record);
             rt.record.updatedAt = Date.now();
+            if (rt.detailLoaded) {
+              rt.detailDirty = true;
+            }
             updated = true;
           }
         }
@@ -379,54 +421,30 @@ export class TaskManager {
   async load(): Promise<void> {
     await mkdir(this.configStore.dataDir, { recursive: true });
     await this.usageLedger.load();
-    if (existsSync(this.tasksPath)) {
-      try {
-        const raw = await readFile(this.tasksPath, 'utf8');
-        const parsed = JSON.parse(raw) as unknown;
-        if (Array.isArray(parsed)) {
-          for (const item of parsed) {
-            if (!item || typeof item !== 'object') continue;
-            const rec = item as TaskRecord;
-            if (!rec.taskId) continue;
-            if (
-              rec.status === 'running' ||
-              rec.status === 'waiting_approval' ||
-              rec.status === 'queued'
-            ) {
-              rec.status = 'failed';
-              rec.error = rec.error ?? 'Plugin server restarted before task completed.';
-              rec.pendingApprovals = [];
-              rec.completedAt = rec.completedAt ?? Date.now();
-            }
-            if (rec.hostHandoff && rec.hostHandoff.state === 'pending') {
-              rec.hostHandoff = {
-                ...rec.hostHandoff,
-                state: 'cancelled',
-                completedAt: rec.hostHandoff.completedAt ?? rec.completedAt ?? Date.now(),
-                error:
-                  rec.hostHandoff.error ??
-                  'Plugin server restarted before host handoff completed.',
-              };
-            }
-            this.runtimes.set(rec.taskId, {
-              record: rec,
-              approvals: new Map(),
-              waiters: new Set(),
-              startedAt: rec.createdAt,
-              approvalWaitMs: 0,
-              approvalWaitBeforeFirstTokenMs: 0,
-              approvalWaitDuringStreamMs: 0,
-              outputChars: 0,
-              finalized: true,
-            });
-          }
-        }
-      } catch (error) {
-        process.stderr.write(
-          `[agent-commander] Failed to load tasks.json: ${error instanceof Error ? error.message : String(error)}\n`,
-        );
-      }
+    this.runtimes.clear();
+    this.hydratedDetailLru.length = 0;
+    this.pendingDeletedDetailIds.clear();
+    this.pendingArchivedEntries.length = 0;
+
+    const loaded = await this.taskStore.load();
+    for (const entry of loaded.entries) {
+      const rec = indexEntryToSummaryTask(entry);
+      this.runtimes.set(rec.taskId, {
+        record: rec,
+        approvals: new Map(),
+        waiters: new Set(),
+        startedAt: rec.createdAt,
+        approvalWaitMs: 0,
+        approvalWaitBeforeFirstTokenMs: 0,
+        approvalWaitDuringStreamMs: 0,
+        outputChars: rec.outputTextLength ?? 0,
+        finalized: true,
+        detailLoaded: false,
+        detailDirty: false,
+        hasDetailFile: entry.hasDetail,
+      });
     }
+
     await this.worktreeService.runStartupAutoPrune();
     this.touchState();
   }
@@ -440,6 +458,19 @@ export class TaskManager {
   getTask(taskId: string): TaskRecord | undefined {
     const rt = this.runtimes.get(taskId);
     return rt ? structuredClone(rt.record) : undefined;
+  }
+
+  async getTaskDetail(taskId: string): Promise<TaskRecord | undefined> {
+    const rt = this.runtimes.get(taskId);
+    if (!rt) return undefined;
+    if (rt.detailLoaded) {
+      if (rt.finalized) {
+        this.touchHydratedLru(taskId);
+      }
+      return structuredClone(rt.record);
+    }
+    await this.hydrateRuntime(rt);
+    return structuredClone(rt.record);
   }
 
   listPendingApprovals(): PendingApproval[] {
@@ -629,6 +660,7 @@ export class TaskManager {
   }
 
   dispose(): void {
+    this.disposed = true;
     this.unsubscribeProbeUpdate?.();
     this.unsubscribeProbeUpdate = undefined;
     this.scheduler.dispose();
@@ -795,7 +827,7 @@ export class TaskManager {
     };
 
     const runtime: TaskRuntime = {
-      record,
+      record: { ...record, detailLoaded: true },
       approvals: new Map(),
       waiters: new Set(),
       startedAt: now,
@@ -804,6 +836,9 @@ export class TaskManager {
       approvalWaitDuringStreamMs: 0,
       outputChars: 0,
       protocol: adapter.config.protocol,
+      detailLoaded: true,
+      detailDirty: true,
+      hasDetailFile: true,
     };
     this.runtimes.set(taskId, runtime);
     this.trimOldHistory();
@@ -815,11 +850,12 @@ export class TaskManager {
       agentId,
       priority: input.priority ?? 0,
       onStart: () => {
-        record.status = 'running';
-        delete record.queuePosition;
-        delete record.queueReason;
+        runtime.record.status = 'running';
+        delete runtime.record.queuePosition;
+        delete runtime.record.queueReason;
         runtime.startedAt = Date.now();
-        record.updatedAt = runtime.startedAt;
+        runtime.record.updatedAt = runtime.startedAt;
+        runtime.detailDirty = true;
         this.usageLedger.recordRequestStart(agentId, runtime.startedAt, taskId);
         this.touchState();
         this.notifyWaiters(runtime);
@@ -832,18 +868,19 @@ export class TaskManager {
       if (error instanceof SchedulerCancelledError) {
         return;
       }
-      record.status = 'failed';
-      record.error = error instanceof Error ? error.message : String(error);
-      record.completedAt = Date.now();
-      record.updatedAt = record.completedAt;
-      delete record.queuePosition;
-      delete record.queueReason;
+      runtime.record.status = 'failed';
+      runtime.record.error = error instanceof Error ? error.message : String(error);
+      runtime.record.completedAt = Date.now();
+      runtime.record.updatedAt = runtime.record.completedAt;
+      delete runtime.record.queuePosition;
+      delete runtime.record.queueReason;
+      runtime.detailDirty = true;
       this.touchState();
       await this.finalizeRuntime(runtime);
-      await this.save();
+      await this.safeSave();
       this.notifyWaiters(runtime);
     });
-    if (record.status === 'queued' && this.scheduler.isQueued(taskId)) {
+    if (runtime.record.status === 'queued' && this.scheduler.isQueued(taskId)) {
       this.notifyWaiters(runtime);
     }
 
@@ -896,9 +933,10 @@ export class TaskManager {
         }
         rec.completedAt = rec.completedAt ?? timedOutAt;
         rec.updatedAt = timedOutAt;
+        runtime.detailDirty = true;
         this.touchState();
         this.notifyWaiters(runtime);
-        void this.save();
+        this.saveInBackground();
       }, rec.timeoutMs);
       unrefTimerIfPossible(timeoutHandle);
     }
@@ -930,14 +968,16 @@ export class TaskManager {
           onSessionCreated: (sid) => {
             rec.sessionId = sid;
             rec.updatedAt = Date.now();
+            runtime.detailDirty = true;
             this.touchState();
-            void this.save();
+            this.saveInBackground();
           },
           onHostHandoff: (handoff) => {
             rec.hostHandoff = { ...handoff };
             rec.updatedAt = Date.now();
+            runtime.detailDirty = true;
             this.touchState();
-            void this.save();
+            this.saveInBackground();
             this.notifyWaiters(runtime);
           },
           onText: (chunk) => {
@@ -1054,7 +1094,8 @@ export class TaskManager {
             };
             signal.addEventListener('abort', onAbort, { once: true });
 
-            await this.save();
+            runtime.detailDirty = true;
+            await this.safeSave();
             this.notifyWaiters(runtime);
 
             try {
@@ -1144,9 +1185,10 @@ export class TaskManager {
       }
       rec.pendingApprovals = [];
       this.closeApprovalWait(runtime);
+      runtime.detailDirty = true;
       this.touchState();
       await this.finalizeRuntime(runtime, apiDurationMs);
-      await this.save();
+      await this.safeSave();
       this.notifyWaiters(runtime);
     }
   }
@@ -1334,6 +1376,7 @@ export class TaskManager {
           this.closeApprovalWait(runtime);
         }
         runtime.record.updatedAt = Date.now();
+        runtime.detailDirty = true;
         this.touchState();
         entry.resolve(decision);
         await this.save();
@@ -1469,6 +1512,7 @@ export class TaskManager {
     if (!this.hostBridge.complete(handoff.handoffId, outcome)) {
       this.hostBridge.complete(rec.taskId, outcome);
     }
+    runtime.detailDirty = true;
     await this.save();
     return await this.waitTask(input.taskId, clampWaitMs(input.waitMs, HOST_TASK_SETTLE_WAIT_MS));
   }
@@ -1527,6 +1571,7 @@ export class TaskManager {
     }
 
     await this.finalizeRuntime(runtime);
+    runtime.detailDirty = true;
     await this.save();
     this.notifyWaiters(runtime);
     return structuredClone(rec);
@@ -1540,6 +1585,9 @@ export class TaskManager {
     if (!runtime) {
       throw new Error(`Unknown taskId: ${taskId}`);
     }
+    if (!runtime.detailLoaded) {
+      await this.hydrateRuntime(runtime);
+    }
     const rec = runtime.record;
     const diff = await this.worktreeService.inspectTaskDiff(rec, options);
     if (!options?.file) {
@@ -1547,6 +1595,8 @@ export class TaskManager {
         ...diff,
         diffPreview: diff.diffPreview.slice(0, 16000),
       };
+      runtime.detailDirty = true;
+      runtime.hasDetailFile = true;
       this.touchState();
       await this.save();
     }
@@ -1565,6 +1615,9 @@ export class TaskManager {
     if (!runtime) {
       throw new Error(`Unknown taskId: ${taskId}`);
     }
+    if (!runtime.detailLoaded) {
+      await this.hydrateRuntime(runtime);
+    }
     const rec = runtime.record;
 
     const res = await this.worktreeService.mergeTask(rec, strategyOrOptions);
@@ -1578,6 +1631,10 @@ export class TaskManager {
     }
 
     rec.updatedAt = Date.now();
+    if (runtime.detailLoaded) {
+      runtime.detailDirty = true;
+      runtime.hasDetailFile = true;
+    }
     this.touchState();
     await this.save();
 
@@ -1591,6 +1648,9 @@ export class TaskManager {
     const runtime = this.runtimes.get(taskId);
     if (!runtime) {
       throw new Error(`Unknown taskId: ${taskId}`);
+    }
+    if (!runtime.detailLoaded) {
+      await this.hydrateRuntime(runtime);
     }
     const rec = runtime.record;
 
@@ -1609,6 +1669,10 @@ export class TaskManager {
 
     await this.worktreeService.discardTask(rec);
     rec.updatedAt = Date.now();
+    if (runtime.detailLoaded) {
+      runtime.detailDirty = true;
+      runtime.hasDetailFile = true;
+    }
     this.touchState();
     await this.save();
     return structuredClone(rec);
@@ -1649,6 +1713,8 @@ export class TaskManager {
     }
 
     this.runtimes.delete(taskId);
+    this.removeFromHydratedLru(taskId);
+    this.pendingDeletedDetailIds.add(taskId);
     this.touchState();
     await this.save();
     return { deleted: true, taskId, worktreeDiscarded };
@@ -1695,6 +1761,8 @@ export class TaskManager {
       }
 
       this.runtimes.delete(rec.taskId);
+      this.removeFromHydratedLru(rec.taskId);
+      this.pendingDeletedDetailIds.add(rec.taskId);
       removedTaskIds.push(rec.taskId);
     }
 
@@ -1773,32 +1841,144 @@ export class TaskManager {
     }
   }
 
+  private async hydrateRuntime(runtime: TaskRuntime): Promise<boolean> {
+    if (runtime.detailLoaded) return true;
+    if (!runtime.hasDetailFile) return false;
+    const detail = await this.taskStore.loadTaskDetail(runtime.record.taskId);
+    if (!detail) return false;
+
+    const current = runtime.record;
+    const merged: TaskRecord = {
+      ...detail,
+      status: current.status,
+      updatedAt: Math.max(detail.updatedAt, current.updatedAt),
+      ...(current.completedAt !== undefined ? { completedAt: current.completedAt } : {}),
+      ...(current.worktree !== undefined ? { worktree: structuredClone(current.worktree) } : {}),
+      ...(current.worktreeState !== undefined ? { worktreeState: current.worktreeState } : {}),
+      ...(current.error !== undefined && detail.error === undefined ? { error: current.error } : {}),
+      ...(detail.hostHandoff && current.hostHandoff
+        ? {
+            hostHandoff: {
+              ...detail.hostHandoff,
+              state: current.hostHandoff.state,
+              ...(current.hostHandoff.completedAt !== undefined
+                ? { completedAt: current.hostHandoff.completedAt }
+                : {}),
+              ...(current.hostHandoff.error !== undefined && detail.hostHandoff.error === undefined
+                ? { error: current.hostHandoff.error }
+                : {}),
+            },
+          }
+        : {}),
+      pendingApprovals: structuredClone(current.pendingApprovals),
+      detailLoaded: true,
+    };
+    runtime.record = merged;
+    runtime.detailLoaded = true;
+    this.touchHydratedLru(merged.taskId);
+    return true;
+  }
+
+  private removeFromHydratedLru(taskId: string): void {
+    const idx = this.hydratedDetailLru.indexOf(taskId);
+    if (idx >= 0) this.hydratedDetailLru.splice(idx, 1);
+  }
+
+  private touchHydratedLru(taskId: string): void {
+    this.removeFromHydratedLru(taskId);
+    this.hydratedDetailLru.push(taskId);
+    while (this.hydratedDetailLru.length > MAX_HYDRATED_COLD_DETAILS) {
+      const oldestId = this.hydratedDetailLru.shift();
+      if (!oldestId) break;
+      const candidate = this.runtimes.get(oldestId);
+      if (!candidate || !candidate.finalized || candidate.detailDirty || !candidate.detailLoaded) {
+        continue;
+      }
+      if (!candidate.hasDetailFile) continue;
+      const summary = indexEntryToSummaryTask(
+        taskRecordToIndexEntry(candidate.record, candidate.hasDetailFile),
+      );
+      candidate.record = summary;
+      candidate.detailLoaded = false;
+    }
+  }
+
   private trimOldHistory(): void {
-    if (this.runtimes.size <= MAX_PERSISTED_TASKS) return;
-    const sorted = [...this.runtimes.values()].sort(
-      (a, b) => a.record.createdAt - b.record.createdAt,
-    );
-    for (const item of sorted) {
-      if (this.runtimes.size <= MAX_PERSISTED_TASKS) break;
-      if (
-        item.record.status === 'queued' ||
-        item.record.status === 'running' ||
-        item.record.status === 'waiting_approval'
-      ) {
-        continue;
-      }
-      if (item.record.worktreeState === 'active' || item.record.worktreeState === 'conflict') {
-        continue;
-      }
-      this.runtimes.delete(item.record.taskId);
+    if (this.runtimes.size <= this.taskStore.maxActiveTasks) return;
+    const allRecords = [...this.runtimes.values()].map((rt) => rt.record);
+    const { archived } = this.taskStore.partitionRetention(allRecords);
+    if (archived.length === 0) return;
+
+    for (const item of archived) {
+      const rt = this.runtimes.get(item.taskId);
+      if (!rt) continue;
+      this.pendingArchivedEntries.push(taskRecordToIndexEntry(rt.record, false));
+      this.runtimes.delete(item.taskId);
+      this.removeFromHydratedLru(item.taskId);
+    }
+  }
+
+  private saveInBackground(): void {
+    if (this.disposed) return;
+    void this.save().catch((error) => {
+      if (this.disposed) return;
+      process.stderr.write(
+        `[agent-commander] Background task save failed: ${
+          error instanceof Error ? error.message : String(error)
+        }\n`,
+      );
+    });
+  }
+
+  private async safeSave(): Promise<void> {
+    if (this.disposed) return;
+    try {
+      await this.save();
+    } catch (error) {
+      if (this.disposed) return;
+      process.stderr.write(
+        `[agent-commander] Task persistence failed: ${
+          error instanceof Error ? error.message : String(error)
+        }\n`,
+      );
     }
   }
 
   private async save(): Promise<void> {
-    const records = this.listTasks().slice(0, MAX_PERSISTED_TASKS);
+    if (this.disposed) return;
+    this.trimOldHistory();
+
+    const orderedRuntimes = [...this.runtimes.values()].sort(
+      (a, b) => b.record.createdAt - a.record.createdAt || b.record.updatedAt - a.record.updatedAt,
+    );
+    const indexEntries: TaskIndexEntry[] = orderedRuntimes.map((rt) =>
+      taskRecordToIndexEntry(rt.record, rt.hasDetailFile),
+    );
+    const dirtyDetails: TaskRecord[] = [];
+    for (const rt of orderedRuntimes) {
+      if (rt.detailDirty && rt.detailLoaded) {
+        dirtyDetails.push(structuredClone(rt.record));
+        rt.detailDirty = false;
+      }
+    }
+
+    const archivedEntries =
+      this.pendingArchivedEntries.length > 0 ? this.pendingArchivedEntries.splice(0) : [];
+    const deletedTaskIds =
+      this.pendingDeletedDetailIds.size > 0 ? [...this.pendingDeletedDetailIds] : [];
+    this.pendingDeletedDetailIds.clear();
+
     this.writeQueue = this.writeQueue
       .catch(() => undefined)
-      .then(() => atomicWriteJson(this.tasksPath, records));
+      .then(async () => {
+        if (this.disposed) return;
+        await this.taskStore.persist({
+          indexEntries,
+          dirtyDetails,
+          archivedEntries,
+          deletedTaskIds,
+        });
+      });
     await this.writeQueue;
   }
 }

@@ -627,5 +627,242 @@ describe('agents tab decluttering', () => {
     const orchReasoning = renderHostReasoningSelectContent('Orchestrator (Neon)', 'High');
     expect(orchReasoning.disabled).toBe(true);
     expect(orchReasoning.optionsHtml).toBe('<option value="">跟随模型默认</option>');
+
+    // Renders MCP toolProfile segmented toggle defaulting to compact and highlighting full when set
+    expect(html).toContain('MCP 工具集');
+    expect(html).toContain('data-action="set-tool-profile" data-profile="compact"');
+    expect(html).toContain('data-action="set-tool-profile" data-profile="full"');
+    expect(html).toMatch(/ac-seg-btn is-active[^>]*data-profile="compact"/);
+
+    const fullProfileHtml = renderAgentsTabView(
+      { ...state, settings: { ...state.settings, toolProfile: 'full' } },
+      { busyAction: false, showAgentForm: false },
+    );
+    expect(fullProfileHtml).toMatch(/ac-seg-btn is-active[^>]*data-profile="full"/);
+  });
+});
+
+describe('agent preset verification tiers, folding and search', () => {
+  function makeTieredState(): DashboardState {
+    const agents = [
+      makeAgent({
+        id: 'dsh',
+        name: 'DeepSeek Harness (DSH)',
+        description: 'Local DeepSeek Harness over persistent ACP JSON-RPC stdio.',
+        installed: true,
+        connected: true,
+        builtin: true,
+        verificationTier: 'verified',
+        command: 'dsh',
+      }),
+      makeAgent({
+        id: 'claude-acp',
+        name: 'Claude Code (ACP)',
+        description: 'Claude Code ACP adapter if installed on PATH.',
+        builtin: true,
+        installed: true,
+        connected: true,
+        verificationTier: 'acp-standard',
+        command: 'claude-code-acp',
+      }),
+      makeAgent({
+        id: 'aider-cli',
+        name: 'Aider CLI',
+        description: 'Aider one-shot headless CLI.',
+        builtin: true,
+        installed: true,
+        enabled: true,
+        verificationTier: 'experimental',
+        command: 'aider',
+        protocol: 'cli',
+      }),
+      makeAgent({
+        id: 'claude-cli',
+        name: 'Claude Code (CLI)',
+        builtin: true,
+        installed: false,
+        enabled: false,
+        verificationTier: 'experimental',
+        command: 'claude',
+        protocol: 'cli',
+      }),
+      makeAgent({
+        id: 'codex-acp',
+        name: 'Codex ACP',
+        builtin: true,
+        installed: false,
+        verificationTier: 'acp-standard',
+        command: 'codex-acp',
+      }),
+      makeAgent({
+        id: 'my-custom',
+        name: 'My Custom',
+        builtin: false,
+        installed: false,
+        protocol: 'cli',
+        command: 'my-custom',
+      }),
+    ];
+    return makeState({
+      agents,
+      settings: {
+        defaultAgentId: 'dsh',
+        agents: agents.map((agent) =>
+          makeAgentConfig({
+            id: agent.id,
+            name: agent.name,
+            builtin: agent.builtin,
+            protocol: agent.protocol,
+            command: agent.command,
+            verificationTier: agent.verificationTier,
+          }),
+        ),
+      },
+    });
+  }
+
+  it('renders verification tier badges for verified, acp-standard, experimental and custom agents', () => {
+    const html = renderAgentsTabView(makeTieredState(), { busyAction: false });
+    expect(html).toMatch(/class="ac-badge ac-badge--ok ac-agent-tier">实机验证 · Tier 1</);
+    expect(html).toMatch(/class="ac-badge ac-badge--info ac-agent-tier">ACP 标准 · Tier 2</);
+    expect(html).toMatch(/class="ac-badge ac-badge--warn ac-agent-tier">未实机验证 · Community</);
+
+    const dshCardStart = html.indexOf('data-key="agent:dsh"');
+    expect(dshCardStart).toBeGreaterThan(-1);
+    const dshCard = html.slice(
+      dshCardStart,
+      html.indexOf('data-action="toggle-agent"', dshCardStart),
+    );
+    expect(dshCard).toContain('实机验证 · Tier 1');
+    expect(dshCard).not.toContain('自定义');
+
+    const customCardStart = html.indexOf('data-key="agent:my-custom"');
+    expect(customCardStart).toBeGreaterThan(-1);
+    const customCard = html.slice(
+      customCardStart,
+      html.indexOf('data-action="toggle-agent"', customCardStart),
+    );
+    expect(customCard).toMatch(/class="ac-badge ac-agent-tier">自定义</);
+  });
+
+  it('folds experimental presets by default while installed Tier 1/2 and custom agents stay visible', () => {
+    const html = renderAgentsTabView(makeTieredState(), { busyAction: false });
+
+    const expKeyIndex = html.indexOf('data-key="experimental-agents"');
+    expect(expKeyIndex).toBeGreaterThan(-1);
+    const expStart = html.lastIndexOf('<details', expKeyIndex);
+    const expEnd = html.indexOf('</details>', expKeyIndex);
+    const expHtml = html.slice(expStart, expEnd + '</details>'.length);
+    const expOpenTag = expHtml.slice(0, expHtml.indexOf('>') + 1);
+    expect(expOpenTag).toContain('data-key="experimental-agents"');
+    expect(/\sopen(?=[\s>])/.test(expOpenTag)).toBe(false);
+    expect(expHtml).toContain('未实机验证 / Community (2)');
+    expect(expHtml).toContain('已检测 1 · 已启用 1');
+    expect(expHtml).toContain('data-key="agent:aider-cli"');
+    expect(expHtml).toContain('data-key="agent:claude-cli"');
+    expect(expHtml).not.toContain('data-key="agent:dsh"');
+
+    const unKeyIndex = html.indexOf('data-key="uninstalled-agents"');
+    expect(unKeyIndex).toBeGreaterThan(-1);
+    const unStart = html.lastIndexOf('<details', unKeyIndex);
+    const unEnd = html.indexOf('</details>', unKeyIndex);
+    const unHtml = html.slice(unStart, unEnd + '</details>'.length);
+    expect(unHtml).toContain('其他内置预设 · 未检测到 (1)');
+    expect(unHtml).toContain('data-key="agent:codex-acp"');
+    expect(unHtml).not.toContain('data-key="agent:aider-cli"');
+    expect(unHtml).not.toContain('data-key="agent:claude-cli"');
+
+    const beforeUninstalled = html.slice(0, unStart);
+    expect(beforeUninstalled).toContain('已检测 / 自定义 Agent (3)');
+    expect(beforeUninstalled).toContain('data-key="agent:dsh"');
+    expect(beforeUninstalled).toContain('data-key="agent:claude-acp"');
+    expect(beforeUninstalled).toContain('data-key="agent:my-custom"');
+    expect(beforeUninstalled).not.toContain('data-key="agent:aider-cli"');
+    expect(beforeUninstalled).not.toContain('data-key="agent:claude-cli"');
+    expect(beforeUninstalled).not.toContain('data-key="agent:codex-acp"');
+  });
+
+  it('opens experimental-agents when experimentalExpanded is true', () => {
+    const html = renderAgentsTabView(makeTieredState(), {
+      busyAction: false,
+      experimentalExpanded: true,
+    });
+    const keyIndex = html.indexOf('data-key="experimental-agents"');
+    expect(keyIndex).toBeGreaterThan(-1);
+    const start = html.lastIndexOf('<details', keyIndex);
+    const openTag = html.slice(start, html.indexOf('>', keyIndex) + 1);
+    expect(/\sopen(?=[\s>])/.test(openTag)).toBe(true);
+  });
+
+  it('filters agents by searchQuery and auto-opens groups with matching toggle-agent buttons', () => {
+    const state = makeTieredState();
+
+    const aiderHtml = renderAgentsTabView(state, { busyAction: false, searchQuery: 'aider' });
+    expect(aiderHtml).toContain('id="agent-search-input"');
+    expect(aiderHtml).toContain('value="aider"');
+    expect(aiderHtml).toContain('匹配 1 个 Agent');
+    expect(aiderHtml).toContain('data-key="agent:aider-cli"');
+    expect(aiderHtml).not.toContain('data-key="agent:dsh"');
+    expect(aiderHtml).not.toContain('data-key="agent:claude-acp"');
+    expect(aiderHtml).not.toContain('data-key="agent:my-custom"');
+    expect(aiderHtml).not.toContain('data-key="uninstalled-agents"');
+
+    const aiderExpKey = aiderHtml.indexOf('data-key="experimental-agents"');
+    expect(aiderExpKey).toBeGreaterThan(-1);
+    const aiderExpStart = aiderHtml.lastIndexOf('<details', aiderExpKey);
+    const aiderExpEnd = aiderHtml.indexOf('</details>', aiderExpKey);
+    const aiderExpHtml = aiderHtml.slice(aiderExpStart, aiderExpEnd + '</details>'.length);
+    const aiderExpOpenTag = aiderExpHtml.slice(0, aiderExpHtml.indexOf('>') + 1);
+    expect(/\sopen(?=[\s>])/.test(aiderExpOpenTag)).toBe(true);
+    expect(aiderExpHtml).toContain('未实机验证 / Community (1)');
+    expect(aiderExpHtml).toContain('data-action="toggle-agent" data-id="aider-cli"');
+    expect(aiderExpHtml).not.toContain('data-key="agent:claude-cli"');
+
+    // Case-insensitive tier label search matches both Tier 2 presets and auto-opens the uninstalled group.
+    const tierHtml = renderAgentsTabView(state, { busyAction: false, searchQuery: 'TIER 2' });
+    expect(tierHtml).toContain('匹配 2 个 Agent');
+    expect(tierHtml).toContain('data-key="agent:claude-acp"');
+    expect(tierHtml).not.toContain('data-key="agent:dsh"');
+    expect(tierHtml).not.toContain('data-key="agent:my-custom"');
+    expect(tierHtml).not.toContain('data-key="agent:aider-cli"');
+    const tierUnKey = tierHtml.indexOf('data-key="uninstalled-agents"');
+    expect(tierUnKey).toBeGreaterThan(-1);
+    const tierUnStart = tierHtml.lastIndexOf('<details', tierUnKey);
+    const tierUnEnd = tierHtml.indexOf('</details>', tierUnKey);
+    const tierUnHtml = tierHtml.slice(tierUnStart, tierUnEnd + '</details>'.length);
+    const tierUnOpenTag = tierUnHtml.slice(0, tierUnHtml.indexOf('>') + 1);
+    expect(/\sopen(?=[\s>])/.test(tierUnOpenTag)).toBe(true);
+    expect(tierUnHtml).toContain('其他内置预设 · 未检测到 (1)');
+    expect(tierUnHtml).toContain('data-key="agent:codex-acp"');
+    expect(tierUnHtml).toContain('data-action="toggle-agent" data-id="codex-acp"');
+
+    // Searching by ID for an uninstalled experimental CLI preset also filters and auto-opens.
+    const claudeCliHtml = renderAgentsTabView(state, {
+      busyAction: false,
+      searchQuery: 'claude-cli',
+    });
+    expect(claudeCliHtml).toContain('匹配 1 个 Agent');
+    expect(claudeCliHtml).toContain('data-key="agent:claude-cli"');
+    expect(claudeCliHtml).not.toContain('data-key="agent:claude-acp"');
+    expect(claudeCliHtml).toContain('未实机验证 / Community (1)');
+
+    // Search also matches descriptions.
+    const descriptionHtml = renderAgentsTabView(state, {
+      busyAction: false,
+      searchQuery: 'adapter',
+    });
+    expect(descriptionHtml).toContain('匹配 1 个 Agent');
+    expect(descriptionHtml).toContain('data-key="agent:claude-acp"');
+
+    // Zero matches renders a clean empty state while keeping the search input available.
+    const emptyHtml = renderAgentsTabView(state, {
+      busyAction: false,
+      searchQuery: 'zzz-no-such-agent',
+    });
+    expect(emptyHtml).toContain('id="agent-search-input"');
+    expect(emptyHtml).toContain('未找到匹配');
+    expect(emptyHtml).not.toContain('data-key="agent:');
+    expect(emptyHtml).not.toContain('data-key="experimental-agents"');
+    expect(emptyHtml).not.toContain('data-key="uninstalled-agents"');
   });
 });

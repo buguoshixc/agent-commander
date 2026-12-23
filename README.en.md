@@ -2,7 +2,7 @@
 
 English | [简体中文](./README.md) | [QQ Group](#community)
 
-An MCP server/app shipped as an **Antigravity plugin** and a **Qoder / Qoder CN plugin**. It orchestrates external coding agents (DeepSeek Harness / DSH, Qoder Desktop, Qoder CLI, Claude Code, Codex, Gemini CLI, CodeBuddy, Qwen Code, Kimi CLI, Cursor Agent, GitHub Copilot CLI, OpenCode, Kiro, Junie, Goose, Auggie, Mistral Vibe, Cline, Factory Droid, Amp, Devin, OpenHands, Aider, Continue, Crush, Trae Agent, and more — 43 built-in presets including ACP, CLI, and an internal host subagent) from the host agent as commander, with tiered permissions, Git worktree isolation, multi-node workflow orchestration, and a unified control panel.
+An MCP server/app distributed in three forms — the **Antigravity full plugin**, the **Qoder / Qoder CN plugin**, and the **Agy Powertools companion adapter**. It orchestrates external coding agents (DeepSeek Harness / DSH, Qoder Desktop, Qoder CLI, Claude Code, Codex, Gemini CLI, CodeBuddy, Qwen Code, Kimi CLI, Cursor Agent, GitHub Copilot CLI, OpenCode, Kiro, Junie, Goose, Auggie, Mistral Vibe, Cline, Factory Droid, Amp, Devin, OpenHands, Aider, Continue, Crush, Trae Agent, and more — 43 built-in presets including ACP, CLI, and an internal host subagent) from the host agent as commander, with tiered permissions, Git worktree isolation, multi-node workflow orchestration, and a unified control panel.
 
 > **Recommended: install the full plugin for the best experience.** If you use [Agy Powertools](https://github.com/WhiteBr1ck/agy-powertools), the companion adapter (`agy-powertools-mods-agent-commander`) works standalone, but installing the **full Agent Commander plugin** (alone or side-by-side) unlocks the complete visual control panel, per-agent default model/reasoning and quota management, Git Worktree diff review and merge, interactive high-risk approvals, multi-task workflows, and the `antigravity-subagent` internal host subagent (Orchestrator mode).
 
@@ -12,84 +12,110 @@ Welcome to join the Agent Commander QQ Group (Group ID: `172400725`) for usage t
 
 <img src="./docs/assets/qq-group-qrcode.jpg" alt="Agent Commander QQ Group QR Code (Group ID: 172400725)" width="220" />
 
+## 30-Second Version Selection Guide
+
+| Distribution | What's included | Rules & loading | Best for |
+| --- | --- | --- | --- |
+| **Antigravity full edition** (`plugin/`) | Full MCP Server + single-file Commander panel (`dist/ui/commander.html`) + Worktree / Workflow / Quota / Usage management | Slim always-loaded `AGENTS.md` (~15–25 lines) + on-demand `SKILL.md` | Antigravity IDE / App users who want full multi-agent orchestration |
+| **Qoder / Qoder CN plugin** (`qoder-plugin/`) | Full MCP Server + Commander panel + on-demand `SKILL.md` and `/commander` slash command | **Zero always-loaded `AGENTS.md`** | Qoder Desktop / Qoder CN users |
+| **Agy Powertools companion** (`powertools-mod/`) | Lightweight Subagent Adapter (`dist/adapter.mjs`) + Companion Quota Protocol v1 + shared `usage-ledger.jsonl` sync with the full edition | **Zero rule injection**: no `AGENTS.md`, no `SKILL.md`, no `mcp_config.json` | Agy Powertools users who only need subagent routing and unified quota/usage pills without MCP tool or rule overhead |
+
+> **Installation entry points**: Antigravity full edition: [Option 1: Install via Antigravity Agent (Recommended)](#option-1-install-via-antigravity-agent-recommended) and [Option 2: Manual Installation from Source](#option-2-manual-installation-from-source); Qoder / Qoder CN hosts: [Install as a Qoder / Qoder CN Plugin](#install-as-a-qoder--qoder-cn-plugin); Agy Powertools users: [Install as an Agy Powertools Companion Mod](#install-as-an-agy-powertools-companion-mod).
+>
+> **Package notes**: The Antigravity full edition does not require a Release ZIP. Qoder hosts use `agent-commander-qoder-<version>.zip`; the Agy Powertools companion uses `agy-powertools-mods-agent-commander-<version>.zip` (the matching `.sha256` is an integrity checksum only, not the plugin package). GitHub's `Source code (zip)` / `Source code (tar.gz)` snapshots omit the compiled `dist/` and are not needed for normal installation.
+
 ## Key Features
 
 - **ACP & CLI Adapters**: Persistent Agent Client Protocol (ACP) JSON-RPC stdio sessions (with `session/resume` and `session/load` fallback) plus multi-dialect NDJSON (`dsh`, `claude`, `codex`, `gemini`, `opencode`, `generic`) headless CLI execution with tier-mapped CLI permission flags and `fallbackCommands` alias resolution.
 - **Internal Host Subagents (Orchestrator Mode)**: Built-in `antigravity-subagent` preset (protocol `host`) routes tasks back to the Commander host's own built-in subagents via `invoke_subagent`. `dispatch_task({ agentId: "antigravity-subagent", ... })` and workflow nodes with that `agentId` return a `HOST HANDOFF REQUIRED` block (suggested `TypeName`/`Model`/`cwd` + exact prompt); the Commander executes it and reports the real final report via `complete_host_task`. **Advantage over the official Orchestrator mode**: each subtask runs in a **fresh, isolated subagent session**, so it **does not break or invalidate the main session's prompt cache**; the main session stays focused on planning, dispatch, and review without context pollution or repeated cache rebuilds, while naturally supporting parallel multi-subtask handoffs. Worktree isolation, diff review, merge, retries, workflows, and pending-handoff waits work identically to external agents, and host tasks consume no external token quota. Supported Antigravity host models: `Gemini Neon`, `Gemini Carbon`, `Gemini Helium`, `Gemini Hydrogen` with `Low`–`XHigh` reasoning effort mapping (`Gemini Carbon` caps at `High`), plus `Orchestrator (Neon)`, `Orchestrator (Carbon)`, and `inherit` (follow the main session model).
 - **Antigravity CLI Presets (`agy`)**: `antigravity-acp` (`agy acp` over native ACP JSON-RPC stdio) and `antigravity-cli` (headless `agy -p` with `--model`, `--effort`, `--mode` / `--dangerously-skip-permissions` permission mapping, disabled by default). Both require a one-time interactive sign-in by running `agy` in a terminal first.
-- **Built-in Agent Presets (43 total)**:
-  - **Internal host subagent**:
-    - `antigravity-subagent` — Runs the task with Antigravity's own built-in subagents (`invoke_subagent`: `self` / `research` / `browser`), Orchestrator-style (`complete_host_task`). Host models: `Gemini Neon` / `Gemini Carbon` / `Gemini Helium` / `Gemini Hydrogen` (`Low`–`XHigh` reasoning effort mapping; `Gemini Carbon` up to `High`), `Orchestrator (Neon)` / `Orchestrator (Carbon)`, and `inherit`.
-  - **Locally verified on real runtimes**:
-    - `dsh` — DeepSeek Harness over persistent ACP (`dsh --profile acp`, default)
-    - `dsh-headless` — DeepSeek Harness one-shot CLI fallback (`--profile headless --json`, disabled by default)
-    - `qoder-desktop` — Qoder Desktop / Qoder CN Desktop bundled ACP runtime (`--acp`)
-    - `qoder-cli` — Qoder CLI / Qoder CN CLI (`qodercli --acp`, fallback `qoderclicn --acp`)
-  - **Preset per official specifications (verified with mock subprocess & protocol unit tests; community hardware feedback welcome)**:
-    - **ACP presets**:
-      - `antigravity-acp` — Antigravity CLI native ACP (`agy acp`; one-time interactive `agy` sign-in required)
-      - `claude-acp` — Claude Code ACP (`claude-code-acp`, fallback alias `claude-agent-acp`)
-      - `codex-acp` — OpenAI Codex ACP (`codex-acp`)
-      - `gemini-acp` — Google Gemini CLI native ACP (`gemini --acp`; legacy `--experimental-acp`)
-      - `codebuddy-acp` — Tencent CodeBuddy Code native ACP (`codebuddy --acp`)
-      - `qwen-acp` — Alibaba Qwen Code native ACP (`qwen --acp`; legacy `--experimental-acp`)
-      - `kimi-acp` — Moonshot AI Kimi Code CLI native ACP (`kimi acp`)
-      - `cursor-acp` — Cursor Agent CLI native ACP (`cursor-agent acp`, fallback `agent acp`)
-      - `copilot-acp` — GitHub Copilot CLI native ACP (`copilot --acp --stdio`)
-      - `opencode-acp` — OpenCode ACP (`opencode acp`)
-      - `kiro-acp` — AWS Kiro CLI native ACP (`kiro-cli acp`)
-      - `junie-acp` — JetBrains Junie CLI native ACP (`junie --acp true`)
-      - `goose-acp` — Block Goose native ACP (`goose acp`)
-      - `auggie-acp` — Augment Auggie CLI native ACP (`auggie --acp`)
-      - `vibe-acp` — Mistral Vibe ACP adapter (`vibe-acp`)
-      - `cline-acp` — Cline CLI native ACP (`cline --acp`)
-      - `droid-acp` — Factory Droid native ACP (`droid exec --output-format acp`)
-      - `amp-acp` — Sourcegraph Amp ACP adapter (`amp-acp`)
-      - `devin-acp` — Cognition Devin CLI native ACP (`devin acp`)
-      - `openhands-acp` — OpenHands CLI native ACP (`openhands acp`)
-    - **Standalone headless CLI presets**:
-      - `claude-cli` — Claude Code native headless CLI (`claude -p --output-format stream-json --verbose`, `--resume`, `--permission-mode`)
-      - `codex-cli` — OpenAI Codex native headless CLI (`codex --ask-for-approval never --sandbox ... exec --json`, `exec resume`)
-      - `gemini-cli` — Google Gemini CLI headless `stream-json` (`gemini -p --output-format stream-json`, `--resume`, `--approval-mode`)
-      - `amp-cli` — Sourcegraph Amp headless CLI (`amp --execute --stream-json`, `threads continue` resume)
-      - `aider-cli` — Aider one-shot headless CLI (`aider --message --yes-always --no-auto-commits`)
-      - `continue-cli` — Continue CLI `cn` headless mode (`cn -p --silent`)
-      - `crush-cli` — Charm Crush headless CLI (`crush run --session`)
-      - `trae-cli` — Trae Agent headless CLI (`trae-cli run`)
-    - **Headless CLI fallback presets (10 total, disabled by default alongside their enabled ACP counterparts)**:
-      - `antigravity-cli` — Antigravity CLI headless mode (`agy -p --model --effort --mode`, permission flags; one-time interactive `agy` sign-in required)
-      - `opencode-cli` — OpenCode headless CLI fallback (`opencode run --format json`, OpenCode NDJSON dialect)
-      - `qwen-cli` — Qwen Code headless `stream-json` fallback (`qwen -p --output-format stream-json`)
-      - `kimi-cli` — Kimi Code CLI headless `stream-json` fallback (`kimi -p --output-format stream-json`)
-      - `cursor-cli` — Cursor Agent headless `stream-json` fallback (`cursor-agent -p --output-format stream-json`)
-      - `copilot-cli` — GitHub Copilot CLI headless fallback (`copilot -p`)
-      - `codebuddy-cli` — CodeBuddy Code headless `stream-json` fallback (`codebuddy -p --output-format stream-json`)
-      - `qoder-cli-headless` — Qoder CLI headless `stream-json` fallback (`qodercli -p --output-format stream-json`)
-      - `droid-cli` — Factory Droid headless `stream-json` fallback (`droid exec --output-format stream-json`)
-      - `openhands-cli` — OpenHands headless JSON fallback (`openhands --headless --json`)
-  - Plus custom ACP/CLI agent registration via the control panel UI.
+- **43 built-in agent presets, grouped by real-runtime verification**: 5 verified (`verified`), 20 standard ACP adapters (`acp-standard`), and 18 unverified/Community (`experimental`) presets covering the internal host subagent, ACP, standalone headless CLI, and headless CLI fallbacks; see [Preset Verification Tiers](#preset-verification-tiers).
 - **Tiered Permission & Approval Policy**: Supports `read-only`, `workspace-write`, and `full-access` modes. Out-of-bounds writes or high-risk shell commands pause with `waiting_approval` for explicit `allow` or `deny` confirmation; pending approvals can be resolved individually or in batches by `approvalIds` or `workflowId`.
 - **Git Worktree Isolation & Diff Workflow**: Automatically creates per-task Git worktrees for write-capable tasks with configurable dirty policies (`dirtyPolicy`: `ask` / `snapshot-dirty` / `head` / `fail`), asset hydration (`copyFiles`, `symlinkDirs`, `setupCommands`), custom base refs/branches, and cross-task worktree reuse (`reuseFromTaskId`); supports parallel fan-out (`waitMs: 0`) with batch waiting (`wait_task({ taskIds, waitMode: "any" | "all" })`), unified diff inspection (`inspect_task_diff`), same-session rework (`sessionId`), multi-strategy integration (`merge_task`: `apply` / `merge_commit` / `squash` / `keep_branch`, selective `files`, `commitMessage`, `keepBranch`, `keepWorktree`), lifecycle governance (`manage_worktree`: `list` / `preflight` / `sync` / `prune`), and clean rollback (`discard_task`). `dispatch_task` also accepts optional `priority`, `timeoutMs`, and `worktreeOptions`.
-- **Multi-Task Workflow Orchestration**: Keeps all 12 existing single-task tools 100% backward compatible, adds `complete_host_task` for host handoffs, and adds 4 model-visible workflow tools (17 model-visible tools total):
+- **Multi-Task Workflow Orchestration**: Switch via `toolProfile` between the default compact profile (`compact`, 10 core model-visible tools) and the full profile (`full`, all 17 legacy model-visible tools: 12 existing single-task tools + `complete_host_task` + 4 workflow tools, 100% backward compatible) — see [MCP Tools](#mcp-tools):
   - `dispatch_workflow` — dynamic DAGs (`nodes` with `dependsOn`) or high-level patterns (`pattern`: `dag` / `maker_checker` / `best_of_n` / `map_reduce`). Supports per-node `workspaceMode` (`isolated` / `inherit` / `integrate` / `none`), dependency prompt templates (`{{deps.<nodeId>.output}}`, `{{deps.<nodeId>.diffStat}}`, `{{deps.<nodeId>.changedFiles}}`, `{{deps.<nodeId>.diff}}`, `{{item.*}}`), `onNodeError` (`continue_independent` / `fail_fast` / `pause_for_commander`), workflow `budget` (`maxTotalTokens`, `maxTotalCost`, `maxDurationMs`, `onExceed`: `pause` / `warn`), and per-node `timeoutMs`, `maxRetries`, `fallbackChain`, `priority`, plus human gate nodes.
   - `wait_workflow` — event-driven waiting (`mode`: `any_event` / `all_done`, `waitMs`) that yields immediately on pending approvals, gate pauses, budget pauses, failures, or completion.
   - `manage_workflow` — unified runtime control (`action`: `status`, `add_nodes`, `approve_gate`, `retry_node`, `resume`, `pause`, `cancel`, `select_winner`, `spawn_conflict_resolver`, `prune_worktrees`).
   - `merge_workflow` — cross-branch conflict matrix pre-check (`dryRun: true`) and atomic staging merge (`dryRun: false`, `strategy`: `apply` / `merge_commit`, optional `verifyCommand`), keeping the main workspace untouched on conflict or test failure.
 - **Scheduling, Resilience & Breakpoint Recovery**: Global + per-agent dual concurrency pools (`maxConcurrentTasks`, `perAgentMaxConcurrency`), a priority queue (rework and conflict-resolution nodes run at high priority), and rolling-window RPM soft backoff queuing. Failed workflow nodes retry in a clean worktree and then follow ordered `fallbackChain`s, auto-failing over on timeout, crash, or hard quota block — never on user-denied approval or explicit cancel. `workflows.json` preserves completed nodes and worktrees across server restarts, pausing interrupted workflows for `manage_workflow({ workflowId, action: "resume" })`, and `manage_workflow({ action: "prune_worktrees" })` garbage-collects orphan worktrees.
-- **Unified MCP App Control Panel**: Bundles into a single self-contained HTML UI (`dist/ui/commander.html`) launched via `open_commander_panel` to toggle commander mode, switch permission tiers, configure agents, and approve or merge tasks visually. Highlights include the scheduling pool bar, batch approval actions, Workflow cards with lightweight SVG DAG topology, Best-of-N Arena comparison and winner merge, conflict matrix pre-check and atomic merge, orphan worktree cleanup, and concurrency/fallback chain configuration in the Agents tab.
+- **Split Task Persistence**: Task state is split into a `tasks-index.json` index, per-task `tasks/<taskId>.json` files, and a rolling archive, all written atomically; legacy `tasks.json` migrates automatically and losslessly.
+- **Unified MCP App Control Panel**: Bundles into a single self-contained HTML UI (`dist/ui/commander.html`) launched via `open_commander_panel` to toggle commander mode, switch permission tiers, configure agents, and approve or merge tasks visually. Highlights include the scheduling pool bar, batch approval actions, Workflow cards with lightweight SVG DAG topology, Best-of-N Arena comparison and winner merge, conflict matrix pre-check and atomic merge, orphan worktree cleanup, and concurrency, fallback chain, and MCP tool profile configuration in the Agents tab.
+- **Lean Tool Profile & Response Budgeting**: `toolProfile` defaults to `compact` (10 core model-visible tools), while `full` keeps all 17 legacy tools; `list_agents` returns only locally installed and enabled agents plus `unavailableCount`, and oversized `wait_task` / diff outputs truncate gracefully with `diffStat` and a Commander panel pointer.
+
+## Preset Verification Tiers
+
+All 43 built-in agent presets are grouped into three tiers by real-runtime verification coverage. Tiers describe verification coverage only; preset IDs and invocation stay unchanged.
+
+> **Panel behavior**: In the Commander panel's **Agents** tab, `experimental` presets are collapsed by default under **未实机验证 / Community** (Unverified / Community); reveal them with one click or search by preset ID.
+
+### Tier 1 · `verified` (Verified on real runtimes, 5)
+
+Verified end-to-end on a real local runtime:
+
+- `antigravity-subagent` — Runs tasks with Antigravity's built-in subagents (`invoke_subagent`: `self` / `research` / `browser`), Orchestrator-style (`complete_host_task`). Host models: `Gemini Neon` / `Gemini Carbon` / `Gemini Helium` / `Gemini Hydrogen` (`Low`–`XHigh` reasoning effort mapping; `Gemini Carbon` up to `High`), `Orchestrator (Neon)` / `Orchestrator (Carbon)`, and `inherit`.
+- `dsh` — DeepSeek Harness over persistent ACP (`dsh --profile acp`, default)
+- `dsh-headless` — DeepSeek Harness one-shot CLI fallback (`--profile headless --json`, disabled by default)
+- `qoder-desktop` — Qoder Desktop / Qoder CN Desktop bundled ACP runtime (`--acp`)
+- `qoder-cli` — Qoder CLI / Qoder CN CLI (`qodercli --acp`, fallback `qoderclicn --acp`)
+
+### Tier 2 · `acp-standard` (Standard ACP protocol adapters, 20)
+
+Generic adapters built to the standard ACP protocol; covered by mock-subprocess and protocol unit tests, but not individually verified on real local runtimes — community hardware feedback welcome:
+
+- `claude-acp` — Claude Code ACP (`claude-code-acp`, fallback alias `claude-agent-acp`)
+- `codex-acp` — OpenAI Codex ACP (`codex-acp`)
+- `gemini-acp` — Google Gemini CLI native ACP (`gemini --acp`; legacy `--experimental-acp`)
+- `antigravity-acp` — Antigravity CLI native ACP (`agy acp`; one-time interactive `agy` sign-in required)
+- `codebuddy-acp` — Tencent CodeBuddy Code native ACP (`codebuddy --acp`)
+- `qwen-acp` — Alibaba Qwen Code native ACP (`qwen --acp`; legacy `--experimental-acp`)
+- `kimi-acp` — Moonshot AI Kimi Code CLI native ACP (`kimi acp`)
+- `cursor-acp` — Cursor Agent CLI native ACP (`cursor-agent acp`, fallback `agent acp`)
+- `copilot-acp` — GitHub Copilot CLI native ACP (`copilot --acp --stdio`)
+- `opencode-acp` — OpenCode ACP (`opencode acp`)
+- `kiro-acp` — AWS Kiro CLI native ACP (`kiro-cli acp`)
+- `junie-acp` — JetBrains Junie CLI native ACP (`junie --acp true`)
+- `goose-acp` — Block Goose native ACP (`goose acp`)
+- `auggie-acp` — Augment Auggie CLI native ACP (`auggie --acp`)
+- `vibe-acp` — Mistral Vibe ACP adapter (`vibe-acp`)
+- `cline-acp` — Cline CLI native ACP (`cline --acp`)
+- `droid-acp` — Factory Droid native ACP (`droid exec --output-format acp`)
+- `amp-acp` — Sourcegraph Amp ACP adapter (`amp-acp`)
+- `devin-acp` — Cognition Devin CLI native ACP (`devin acp`)
+- `openhands-acp` — OpenHands CLI native ACP (`openhands acp`)
+
+### Tier 3 · `experimental` (Unverified / Community, 18)
+
+Community presets not individually verified on real local runtimes; specific CLI versions, flags, or sign-in flows may need adjustment.
+
+#### Standalone headless CLI presets (8)
+
+- `claude-cli` — Claude Code native headless CLI (`claude -p --output-format stream-json --verbose`, `--resume`, `--permission-mode`)
+- `codex-cli` — OpenAI Codex native headless CLI (`codex --ask-for-approval never --sandbox ... exec --json`, `exec resume`)
+- `gemini-cli` — Google Gemini CLI headless `stream-json` (`gemini -p --output-format stream-json`, `--resume`, `--approval-mode`)
+- `amp-cli` — Sourcegraph Amp headless CLI (`amp --execute --stream-json`, `threads continue` resume)
+- `aider-cli` — Aider one-shot headless CLI (`aider --message --yes-always --no-auto-commits`)
+- `continue-cli` — Continue CLI `cn` headless mode (`cn -p --silent`)
+- `crush-cli` — Charm Crush headless CLI (`crush run --session`)
+- `trae-cli` — Trae Agent headless CLI (`trae-cli run`)
+
+#### Headless CLI fallback presets (10, disabled by default alongside their enabled ACP counterparts)
+
+- `antigravity-cli` — Antigravity CLI headless mode (`agy -p --model --effort --mode`, permission flags; one-time interactive `agy` sign-in required)
+- `opencode-cli` — OpenCode headless CLI fallback (`opencode run --format json`, OpenCode NDJSON dialect)
+- `qwen-cli` — Qwen Code headless `stream-json` fallback (`qwen -p --output-format stream-json`)
+- `kimi-cli` — Kimi Code CLI headless `stream-json` fallback (`kimi -p --output-format stream-json`)
+- `cursor-cli` — Cursor Agent headless `stream-json` fallback (`cursor-agent -p --output-format stream-json`)
+- `copilot-cli` — GitHub Copilot CLI headless fallback (`copilot -p`)
+- `codebuddy-cli` — CodeBuddy Code headless `stream-json` fallback (`codebuddy -p --output-format stream-json`)
+- `qoder-cli-headless` — Qoder CLI headless `stream-json` fallback (`qodercli -p --output-format stream-json`)
+- `droid-cli` — Factory Droid headless `stream-json` fallback (`droid exec --output-format stream-json`)
+- `openhands-cli` — OpenHands headless JSON fallback (`openhands --headless --json`)
+
+You can also register and edit custom ACP / CLI agents in the control panel.
 
 ## Installation
 
-### Which Package Should I Choose?
-
-| Your situation | What to choose |
-| --- | --- |
-| **Antigravity + Agy Powertools users** | Download `agy-powertools-mods-agent-commander-<version>.zip` and the matching `*.zip.sha256` from [GitHub Releases](https://github.com/buguoshixc/agent-commander/releases/latest) (`.sha256` is a checksum file only, not a plugin package; used to verify ZIP integrity). See [Install as an Agy Powertools Companion Mod](#install-as-an-agy-powertools-companion-mod). |
-| **Standalone Antigravity users** (without Powertools, or wanting the full control panel & MCP tools) | **Do NOT download any Release ZIP**; use [Option 1: Install via Antigravity Agent (Recommended)](#option-1-install-via-antigravity-agent-recommended) or build from source with `npm run install:plugin`. |
-| **Qoder / Qoder CN host users** | Download `agent-commander-qoder-<version>.zip` from [GitHub Releases](https://github.com/buguoshixc/agent-commander/releases/latest), unzip it, and run `qoder plugins install <unzipped-dir>` (or `qoderclicn plugins install <unzipped-dir>` for Qoder CN). **Note: if you are using Antigravity and only want to invoke Qoder as an external worker, you do NOT need this ZIP.** See [Install as a Qoder / Qoder CN Plugin](#install-as-a-qoder--qoder-cn-plugin). |
-| `Source code (zip)` / `Source code (tar.gz)` | Auto-generated by GitHub with raw source only (no compiled `dist/`); normal installation does not need them. |
-
-> In short: pick row 1 for the Agy Powertools companion mod, row 2 for standalone Antigravity use, and row 3 when installing Agent Commander into a Qoder host. The source snapshots are only for building it yourself.
+Choose a distribution from the [30-Second Version Selection Guide](#30-second-version-selection-guide) above, then follow the matching section below.
 
 ### Prerequisites
 
@@ -122,7 +148,7 @@ npm install
 npm run install:plugin
 ```
 
-`npm run install:plugin` builds the server bundle (`dist/server/index.mjs`) and the single-file UI (`dist/ui/commander.html`) via `scripts/build.mjs`, then copies the plugin files into `~/.gemini/config/plugins/agent-commander` via `scripts/install-plugin.mjs`. Persistent settings and task state are stored separately under `~/.gemini/config/plugin-data/agent-commander` (or `${PLUGIN_DATA}` when launched by Antigravity) and are preserved across rebuilds.
+`npm run install:plugin` builds the server bundle (`dist/server/index.mjs`) and the single-file UI (`dist/ui/commander.html`) via `scripts/build.mjs`, then copies the plugin files into `~/.gemini/config/plugins/agent-commander` via `scripts/install-plugin.mjs`. Persistent settings, task state, and workflow state are stored separately under `~/.gemini/config/plugin-data/agent-commander` (or `${PLUGIN_DATA}` when launched by Antigravity); tasks are persisted as split files (`tasks-index.json` index, `tasks/<taskId>.json` details, and a rolling archive) with atomic writes, and legacy `tasks.json` migrates automatically and losslessly. Existing data is preserved across rebuilds and reinstalls.
 
 ### Enable in Antigravity
 
@@ -181,17 +207,17 @@ If you use [Agy Powertools](https://github.com/WhiteBr1ck/agy-powertools) (`v2.2
 
 #### Option 1: Prebuilt Release ZIP (Recommended, zero `npm install`)
 
-1. Download `agy-powertools-mods-agent-commander-<version>.zip` and `agy-powertools-mods-agent-commander-<version>.zip.sha256` (e.g., `0.6.0`) from [GitHub Releases](https://github.com/buguoshixc/agent-commander/releases/latest).
+1. Download `agy-powertools-mods-agent-commander-<version>.zip` and `agy-powertools-mods-agent-commander-<version>.zip.sha256` (e.g., `0.7.0`) from [GitHub Releases](https://github.com/buguoshixc/agent-commander/releases/latest).
 2. Verify the SHA-256 checksum:
    ```powershell
    # Windows PowerShell
-   Get-FileHash -Algorithm SHA256 .\agy-powertools-mods-agent-commander-0.6.0.zip
-   Get-Content .\agy-powertools-mods-agent-commander-0.6.0.zip.sha256
+   Get-FileHash -Algorithm SHA256 .\agy-powertools-mods-agent-commander-0.7.0.zip
+   Get-Content .\agy-powertools-mods-agent-commander-0.7.0.zip.sha256
    ```
    ```bash
    # Linux / macOS
-   sha256sum -c agy-powertools-mods-agent-commander-0.6.0.zip.sha256
-   # macOS fallback: shasum -a 256 -c agy-powertools-mods-agent-commander-0.6.0.zip.sha256
+   sha256sum -c agy-powertools-mods-agent-commander-0.7.0.zip.sha256
+   # macOS fallback: shasum -a 256 -c agy-powertools-mods-agent-commander-0.7.0.zip.sha256
    ```
 3. The archive has a **flat root** (it directly contains `plugin.json`, `subagent-adapter.json`, `LICENSE`, and `dist/adapter.mjs`), so extract its contents directly **into** `~/.gemini/config/plugins/agy-powertools-mods-agent-commander/` (not loosely into `~/.gemini/config/plugins/`).
 4. Optional: pre-warm the ACP model probe cache:
@@ -291,11 +317,35 @@ In the control panel header and tabs:
 
 ## MCP Tools
 
-The server exposes 17 model-visible tools (12 existing single-task tools plus `complete_host_task` and 4 workflow tools); panel-only operations are handled by app-only helper tools.
+The server uses `toolProfile` to control the model-visible toolset: the default compact profile exposes 10 core tools, while the full profile keeps all 17 legacy model-visible tools (12 existing single-task tools + `complete_host_task` + 4 workflow tools). Panel-only operations are handled by app-only helper tools.
+
+### Tool Profiles (`toolProfile`)
+
+`toolProfile` defaults to `"compact"`.
+
+| Profile | Model-visible tools | Notes |
+| --- | --- | --- |
+| `"compact"` (default) | **10** core tools: `list_agents`, `dispatch_task`, `wait_task`, `manage_task`, `dispatch_workflow`, `wait_workflow`, `manage_workflow`, `manage_worktree`, `resolve_approval`, `open_commander_panel` | Lean default context; covers task dispatch/waiting, workflows, worktrees, approvals, and panel access. |
+| `"full"` | **17** legacy model-visible tools (see tool table below) | Keeps the full legacy toolset, 100% backward compatible. |
+
+Switch live:
+
+- **Commander panel**: **Agents** tab → runtime config → `MCP 工具集: 精简 (10) | 完整 (17)`.
+- **`config.json`**: set `"toolProfile": "compact"` (default) or `"full"`.
+
+### Response Budgeting & On-Demand Loading
+
+- **Lean `list_agents` by default**: returns only locally installed and enabled agents plus `unavailableCount`; pass `includeUnavailable: true` to include unavailable agents and `includeUsage: true` for quota/usage data.
+- **Graceful truncation for oversized output**: oversized `wait_task` and diff outputs are truncated gracefully with a `diffStat` summary and a pointer to the Commander panel instead of flooding the context.
+- **On-demand rule loading**: the Antigravity full plugin keeps a slim always-loaded `AGENTS.md` (~15–25 lines) and loads `SKILL.md` on demand; the Qoder plugin has zero always-loaded `AGENTS.md` and uses on-demand `SKILL.md` plus `/commander`; the Agy Powertools companion performs zero rule injection (no `AGENTS.md`, no `SKILL.md`, no `mcp_config.json`).
+
+### Tool Reference (17 Legacy Tools in the `full` Profile)
+
+The table below lists the 17 legacy model-visible tools preserved in the `full` profile. The `compact` profile uses the 10 core tools above; `manage_task` is its centralized task-management entry, and the other 9 tools are shared with `full`.
 
 | Tool | Description |
 | --- | --- |
-| `list_agents` | Inspect commander status, default settings, active tasks, approvals, and live agent models/reasoning options. |
+| `list_agents` | Inspect commander status, default settings, active tasks, approvals, and live agent models/reasoning options; by default returns only locally installed and enabled agents plus `unavailableCount` (optional `includeUnavailable` / `includeUsage`). |
 | `get_usage_stats` | Read-only usage, cost, speed/TTFT, live RPM/TPM, per-agent quota status, per-model breakdown, and 14-day series (`range`: `today` / `7d` / `30d` / `all`). |
 | `dispatch_task` | Dispatch a task to an external agent or the host subagent (`agentId="antigravity-subagent"`) (or resume an existing `sessionId`), optionally running asynchronously (`waitMs: 0`) with optional `priority`, `timeoutMs`, and `worktreeOptions` (dirty policy, base ref/branch, reuse, asset hydration, setup commands). |
 | `wait_task` | Wait for a running or resumed task, or batch-wait parallel tasks via `taskIds` with `waitMode` (`any` or `all`). |

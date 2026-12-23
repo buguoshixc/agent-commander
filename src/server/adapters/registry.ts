@@ -49,8 +49,10 @@ function adapterConfigsMatch(a: AgentConfig, b: AgentConfig): boolean {
   const bComparable: Record<string, unknown> = { ...b };
   delete aComparable.defaultModel;
   delete aComparable.defaultReasoningEffort;
+  delete aComparable.verificationTier;
   delete bComparable.defaultModel;
   delete bComparable.defaultReasoningEffort;
+  delete bComparable.verificationTier;
   return JSON.stringify(aComparable) === JSON.stringify(bComparable);
 }
 
@@ -359,6 +361,9 @@ export class AdapterRegistry {
       ...(cfg.defaultModel !== undefined ? { defaultModel: cfg.defaultModel } : {}),
       ...(cfg.defaultReasoningEffort !== undefined
         ? { defaultReasoningEffort: cfg.defaultReasoningEffort }
+        : {}),
+      ...(cfg.verificationTier !== undefined
+        ? { verificationTier: cfg.verificationTier }
         : {}),
     };
   }

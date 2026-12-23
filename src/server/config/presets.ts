@@ -18,6 +18,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: ['--profile', 'acp'],
     enabled: true,
     builtin: true,
+    verificationTier: 'verified',
   },
   // Internal host subagents (Orchestrator mode) — tasks are handed back to the Commander host
   {
@@ -30,6 +31,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: [],
     enabled: true,
     builtin: true,
+    verificationTier: 'verified',
   },
   // DeepSeek Harness Headless CLI — verified locally (`dsh --profile headless --json -`)
   {
@@ -41,6 +43,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: [],
     enabled: false,
     builtin: true,
+    verificationTier: 'verified',
     cliOptions: {
       promptVia: 'stdin',
       argsTemplate: ['--profile', 'headless', '--json', '-'],
@@ -60,6 +63,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: ['--acp'],
     enabled: true,
     builtin: true,
+    verificationTier: 'verified',
   },
   // Qoder CLI / Qoder CN CLI (ACP) — verified per official CLI flags (`qodercli` / `qoderclicn --acp`)
   {
@@ -72,6 +76,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: ['--acp'],
     enabled: true,
     builtin: true,
+    verificationTier: 'verified',
   },
   // Claude Code ACP adapter — preset per official ACP wrapper (`claude-code-acp`)
   {
@@ -84,6 +89,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: [],
     enabled: true,
     builtin: true,
+    verificationTier: 'acp-standard',
   },
   // Claude Code native headless CLI — preset per official docs (`claude -p --output-format stream-json --verbose`, `--resume`, `--permission-mode`)
   {
@@ -95,6 +101,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: [],
     enabled: true,
     builtin: true,
+    verificationTier: 'experimental',
     cliOptions: {
       promptVia: 'stdin',
       argsTemplate: [
@@ -138,6 +145,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: [],
     enabled: true,
     builtin: true,
+    verificationTier: 'acp-standard',
   },
   // OpenAI Codex native headless CLI — preset per openai/codex docs (global `--ask-for-approval` / `--sandbox` precede `exec` and `exec resume`)
   {
@@ -149,6 +157,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: [],
     enabled: true,
     builtin: true,
+    verificationTier: 'experimental',
     cliOptions: {
       promptVia: 'stdin',
       argsTemplate: [
@@ -200,6 +209,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: ['--acp'],
     enabled: true,
     builtin: true,
+    verificationTier: 'acp-standard',
   },
   // Google Gemini CLI headless CLI — upgraded per geminicli.com docs (`-p`, `--output-format stream-json`, `--resume`, `--approval-mode`)
   {
@@ -211,6 +221,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: [],
     enabled: true,
     builtin: true,
+    verificationTier: 'experimental',
     cliOptions: {
       promptVia: 'arg',
       argsTemplate: [
@@ -255,6 +266,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: ['acp'],
     enabled: true,
     builtin: true,
+    verificationTier: 'acp-standard',
   },
   // Antigravity CLI (agy) headless — disabled fallback alongside enabled Antigravity ACP preset
   {
@@ -267,6 +279,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: [],
     enabled: false,
     builtin: true,
+    verificationTier: 'experimental',
     cliOptions: {
       promptVia: 'arg',
       argsTemplate: [
@@ -297,6 +310,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: ['--acp'],
     enabled: true,
     builtin: true,
+    verificationTier: 'acp-standard',
   },
   // Alibaba Qwen Code native ACP — preset per QwenLM/qwen-code docs (`qwen --acp`; legacy `--experimental-acp`)
   {
@@ -308,6 +322,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: ['--acp'],
     enabled: true,
     builtin: true,
+    verificationTier: 'acp-standard',
   },
   // Moonshot AI Kimi Code CLI native ACP — preset per MoonshotAI/kimi-cli docs (`kimi acp`)
   {
@@ -319,6 +334,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: ['acp'],
     enabled: true,
     builtin: true,
+    verificationTier: 'acp-standard',
   },
   // Cursor Agent CLI native ACP — preset per cursor.com/docs/cli (`cursor-agent acp` with `agent` alias fallback)
   {
@@ -331,6 +347,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: ['acp'],
     enabled: true,
     builtin: true,
+    verificationTier: 'acp-standard',
   },
   // GitHub Copilot CLI native ACP — preset per GitHub Copilot CLI ACP docs (`copilot --acp --stdio`)
   {
@@ -342,6 +359,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: ['--acp', '--stdio'],
     enabled: true,
     builtin: true,
+    verificationTier: 'acp-standard',
   },
   // OpenCode native ACP — preset per OpenCode docs (`opencode acp`)
   {
@@ -353,6 +371,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: ['acp'],
     enabled: true,
     builtin: true,
+    verificationTier: 'acp-standard',
   },
   // AWS Kiro CLI native ACP — preset per Kiro CLI docs (`kiro-cli acp`)
   {
@@ -364,6 +383,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: ['acp'],
     enabled: true,
     builtin: true,
+    verificationTier: 'acp-standard',
   },
   // JetBrains Junie CLI native ACP — preset per Junie docs (`junie --acp true`)
   {
@@ -375,6 +395,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: ['--acp', 'true'],
     enabled: true,
     builtin: true,
+    verificationTier: 'acp-standard',
   },
   // Block Goose native ACP — preset per Goose docs (`goose acp`)
   {
@@ -386,6 +407,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: ['acp'],
     enabled: true,
     builtin: true,
+    verificationTier: 'acp-standard',
   },
   // Augment Auggie CLI native ACP — preset per Auggie docs (`auggie --acp`)
   {
@@ -397,6 +419,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: ['--acp'],
     enabled: true,
     builtin: true,
+    verificationTier: 'acp-standard',
   },
   // Mistral Vibe ACP adapter — preset per Mistral Vibe docs (`vibe-acp`)
   {
@@ -408,6 +431,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: [],
     enabled: true,
     builtin: true,
+    verificationTier: 'acp-standard',
   },
   // Cline CLI native ACP — preset per Cline CLI docs (`cline --acp`)
   {
@@ -419,6 +443,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: ['--acp'],
     enabled: true,
     builtin: true,
+    verificationTier: 'acp-standard',
   },
   // Factory Droid native ACP — preset per Droid docs (`droid exec --output-format acp`)
   {
@@ -430,6 +455,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: ['exec', '--output-format', 'acp'],
     enabled: true,
     builtin: true,
+    verificationTier: 'acp-standard',
   },
   // Sourcegraph Amp ACP adapter — preset per Amp docs (`amp-acp`)
   {
@@ -441,6 +467,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: [],
     enabled: true,
     builtin: true,
+    verificationTier: 'acp-standard',
   },
   // Cognition Devin CLI native ACP — preset per Devin CLI docs (`devin acp`)
   {
@@ -452,6 +479,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: ['acp'],
     enabled: true,
     builtin: true,
+    verificationTier: 'acp-standard',
   },
   // OpenHands CLI native ACP — preset per OpenHands docs (`openhands acp`)
   {
@@ -463,6 +491,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: ['acp'],
     enabled: true,
     builtin: true,
+    verificationTier: 'acp-standard',
   },
   // Sourcegraph Amp headless CLI — preset per Amp docs (`amp --execute --stream-json`)
   {
@@ -474,6 +503,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: [],
     enabled: true,
     builtin: true,
+    verificationTier: 'experimental',
     cliOptions: {
       promptVia: 'stdin',
       argsTemplate: ['--execute', '--stream-json', '{{permissionArgs}}'],
@@ -506,6 +536,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: [],
     enabled: true,
     builtin: true,
+    verificationTier: 'experimental',
     cliOptions: {
       promptVia: 'arg',
       argsTemplate: [
@@ -536,6 +567,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: [],
     enabled: true,
     builtin: true,
+    verificationTier: 'experimental',
     cliOptions: {
       promptVia: 'arg',
       argsTemplate: ['-p', '{{prompt}}', '--silent', '--model', '{{model}}', '{{permissionArgs}}'],
@@ -558,6 +590,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: [],
     enabled: true,
     builtin: true,
+    verificationTier: 'experimental',
     cliOptions: {
       promptVia: 'arg',
       argsTemplate: ['run', '{{permissionArgs}}', '{{prompt}}'],
@@ -581,6 +614,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: [],
     enabled: true,
     builtin: true,
+    verificationTier: 'experimental',
     cliOptions: {
       promptVia: 'arg',
       argsTemplate: [
@@ -604,6 +638,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: [],
     enabled: false,
     builtin: true,
+    verificationTier: 'experimental',
     cliOptions: {
       promptVia: 'arg',
       argsTemplate: ['run', '--format', 'json', '--model', '{{model}}', '{{prompt}}'],
@@ -632,6 +667,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: [],
     enabled: false,
     builtin: true,
+    verificationTier: 'experimental',
     cliOptions: {
       promptVia: 'arg',
       argsTemplate: [
@@ -675,6 +711,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: [],
     enabled: false,
     builtin: true,
+    verificationTier: 'experimental',
     cliOptions: {
       promptVia: 'arg',
       argsTemplate: [
@@ -719,6 +756,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: [],
     enabled: false,
     builtin: true,
+    verificationTier: 'experimental',
     cliOptions: {
       promptVia: 'arg',
       argsTemplate: [
@@ -762,6 +800,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: [],
     enabled: false,
     builtin: true,
+    verificationTier: 'experimental',
     cliOptions: {
       promptVia: 'arg',
       argsTemplate: ['-p', '{{prompt}}', '--model', '{{model}}', '{{permissionArgs}}'],
@@ -784,6 +823,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: [],
     enabled: false,
     builtin: true,
+    verificationTier: 'experimental',
     cliOptions: {
       promptVia: 'arg',
       argsTemplate: [
@@ -828,6 +868,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: [],
     enabled: false,
     builtin: true,
+    verificationTier: 'experimental',
     cliOptions: {
       promptVia: 'arg',
       argsTemplate: ['-p', '{{prompt}}', '--output-format', 'stream-json', '{{permissionArgs}}'],
@@ -852,6 +893,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: [],
     enabled: false,
     builtin: true,
+    verificationTier: 'experimental',
     cliOptions: {
       promptVia: 'arg',
       argsTemplate: [
@@ -895,6 +937,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     args: [],
     enabled: false,
     builtin: true,
+    verificationTier: 'experimental',
     cliOptions: {
       promptVia: 'arg',
       argsTemplate: ['--headless', '--json', '--exit-without-confirmation', '-t', '{{prompt}}'],

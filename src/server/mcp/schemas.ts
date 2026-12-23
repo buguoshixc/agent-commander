@@ -2,6 +2,7 @@ import { z } from 'zod';
 
 export const PermissionTierSchema = z.enum(['read-only', 'workspace-write', 'full-access']);
 export const IsolationModeSchema = z.enum(['auto', 'worktree', 'none']);
+export const ToolProfileInputSchema = z.enum(['compact', 'full']);
 export const UsageTimeRangeSchema = z.enum(['today', '7d', '30d', 'all']);
 export const DirtyWorkspacePolicySchema = z.enum(['ask', 'snapshot-dirty', 'head', 'fail']);
 export const WorktreeMergeStrategySchema = z.enum(['apply', 'merge_commit', 'squash', 'keep_branch']);
@@ -32,6 +33,21 @@ export const WorktreeDefaultsInputSchema = z.object({
 export const ListAgentsInputSchema = z.object({
   cwd: z.string().optional().describe('Optional absolute workspace path used when probing ACP agents.'),
   forceProbe: z.boolean().optional().describe('Bypass 60s probe cache and re-query live models.'),
+  includeUnavailable: z
+    .boolean()
+    .optional()
+    .describe('Include uninstalled or disabled presets (default false; omitted presets are summarized via unavailableCount).'),
+  includeUsage: z
+    .boolean()
+    .optional()
+    .describe('Include token/cost/speed/quota usage statistics summary (absorbs get_usage_stats).'),
+  usageRange: UsageTimeRangeSchema
+    .optional()
+    .describe('Usage time range when includeUsage=true: today (default), 7d, 30d, or all.'),
+  agentId: z
+    .string()
+    .optional()
+    .describe('Optional agent ID filter for usage statistics when includeUsage=true.'),
 });
 
 export const DispatchTaskInputSchema = z.object({
@@ -67,6 +83,47 @@ export const WaitTaskInputSchema = z.object({
     .optional()
     .describe('Batch wait mode: any (first stop point) or all (default).'),
   waitMs: z.number().int().min(0).max(150000).optional().describe('Wait timeout in ms (0 to poll immediately).'),
+  maxOutputChars: z
+    .number()
+    .int()
+    .min(500)
+    .max(24000)
+    .optional()
+    .describe('Optional character budget cap for returned task output text (defaults to compact budget).'),
+});
+
+export const ManageTaskInputSchema = z.object({
+  action: z
+    .enum(['status', 'cancel', 'discard', 'complete_host'])
+    .describe('Task lifecycle action: status (non-blocking check), cancel, discard (delete worktree), or complete_host (report host subagent result).'),
+  taskId: z
+    .string()
+    .min(1)
+    .optional()
+    .describe('Target task ID (optional for action="status" to list recent tasks and approvals; required for cancel, discard, complete_host).'),
+  status: z
+    .enum(['completed', 'failed'])
+    .optional()
+    .describe('Outcome for action="complete_host" (default: completed).'),
+  outputText: z
+    .string()
+    .optional()
+    .describe('Host subagent actual final report for action="complete_host" when status="completed".'),
+  error: z
+    .string()
+    .optional()
+    .describe('Failure reason for action="complete_host" when status="failed".'),
+  subagentConversationId: z
+    .string()
+    .optional()
+    .describe('Optional host subagent conversation ID for action="complete_host".'),
+  waitMs: z
+    .number()
+    .int()
+    .min(0)
+    .max(150000)
+    .optional()
+    .describe('Optional wait budget in ms for action="complete_host" to settle (default 30000).'),
 });
 
 export const GetTaskStatusInputSchema = z.object({
@@ -163,6 +220,7 @@ export const AppUpdateSettingsInputSchema = z.object({
   defaultReasoningEffort: z.string().nullable().optional(),
   autoWorktree: z.boolean().optional(),
   defaultWaitMs: z.number().int().min(0).max(150000).optional(),
+  toolProfile: ToolProfileInputSchema.optional(),
   worktreeDefaults: WorktreeDefaultsInputSchema.nullable().optional(),
   usageRange: UsageTimeRangeSchema.optional(),
   includeUsage: z.boolean().optional(),
@@ -172,6 +230,7 @@ export const AppSaveAgentInputSchema = z.object({
   id: z.string().min(1).regex(/^[a-zA-Z0-9_-]+$/),
   name: z.string().min(1),
   description: z.string().optional(),
+  verificationTier: z.enum(['verified', 'acp-standard', 'experimental']).optional(),
   protocol: z.enum(['acp', 'cli', 'host']),
   command: z.string().min(1),
   fallbackCommands: z.array(z.string().min(1)).optional(),
@@ -273,11 +332,10 @@ export {
   WorkflowNodeInputSchema,
 } from './workflow-tools.js';
 
-export const ManageWorktreeInputSchema = z.object({
-  action: z.enum(['list', 'preflight', 'sync', 'prune']).describe('Worktree management action: list, preflight, sync, or prune.'),
+const BaseManageWorktreeFields = {
   repoRoot: z.string().min(1).optional().describe('Optional repository root filter for list, preflight, or prune.'),
   cwd: z.string().min(1).optional().describe('Optional working directory inside a Git repo for list, preflight, or prune.'),
-  taskId: z.string().min(1).optional().describe('Target taskId for action="sync".'),
+  taskId: z.string().min(1).optional().describe('Target taskId for action="sync", "diff", or "merge".'),
   taskIds: z.array(z.string().min(1)).optional().describe('Optional list of taskIds for action="preflight".'),
   mode: WorktreeSyncModeSchema.optional().describe('Sync mode for action="sync": rebase (default) or merge.'),
   targetRef: z.string().min(1).optional().describe('Target ref to sync onto (defaults to current main repo branch/HEAD).'),
@@ -287,6 +345,35 @@ export const ManageWorktreeInputSchema = z.object({
   maxAgeHours: z.number().finite().min(0).max(8760).optional().describe('Minimum age in hours before clean/orphan worktrees are pruned.'),
   force: z.boolean().optional().describe('Include dirty/unmerged inactive worktrees when pruning (alias for includeDirty; default false).'),
   includeDirty: z.boolean().optional().describe('Include dirty/unmerged inactive worktrees when pruning (default false).'),
+};
+
+export const ManageWorktreeInputSchema = z.object({
+  action: z
+    .enum(['list', 'preflight', 'sync', 'prune', 'diff', 'merge'])
+    .describe('Worktree action: list, preflight, sync, prune, diff (inspect task diff), or merge (merge task worktree).'),
+  ...BaseManageWorktreeFields,
+  file: z.string().optional().describe('Optional relative file path filter for action="diff".'),
+  maxChars: z
+    .number()
+    .int()
+    .min(500)
+    .max(60000)
+    .optional()
+    .describe('Max diff preview character budget for action="diff" (defaults to 12000).'),
+  strategy: WorktreeMergeStrategySchema
+    .optional()
+    .describe('Merge strategy for action="merge": apply (default 3-way patch), merge_commit, squash, or keep_branch.'),
+  files: z
+    .array(z.string().min(1))
+    .optional()
+    .describe('Optional relative file paths for selective merge when action="merge".'),
+  commitMessage: z
+    .string()
+    .min(1)
+    .optional()
+    .describe('Optional commit message for action="merge" (merge_commit, squash, or keep_branch).'),
+  keepBranch: z.boolean().optional().describe('Keep the worktree Git branch after action="merge".'),
+  keepWorktree: z.boolean().optional().describe('Keep the worktree directory active after action="merge".'),
 });
 
 export const AppResolveApprovalInputSchema = ResolveApprovalInputSchema.extend({
@@ -307,6 +394,10 @@ export const AppMergeTaskInputSchema = MergeTaskInputSchema.extend({
 export const AppDiscardTaskInputSchema = DiscardTaskInputSchema.extend({
   usageRange: UsageTimeRangeSchema.optional(),
   includeUsage: z.boolean().optional(),
+});
+
+export const AppGetTaskDetailInputSchema = z.object({
+  taskId: z.string().min(1).describe('Task ID to lazy-load full task detail for.'),
 });
 
 export const AppDeleteTaskInputSchema = z.object({
@@ -336,7 +427,9 @@ export const AppClearTaskHistoryInputSchema = z.object({
   includeUsage: z.boolean().optional(),
 });
 
-export const AppManageWorktreeInputSchema = ManageWorktreeInputSchema.extend({
+export const AppManageWorktreeInputSchema = z.object({
+  action: z.enum(['list', 'preflight', 'sync', 'prune']).describe('Worktree management action: list, preflight, sync, or prune.'),
+  ...BaseManageWorktreeFields,
   usageRange: UsageTimeRangeSchema.optional(),
   includeUsage: z.boolean().optional(),
 });

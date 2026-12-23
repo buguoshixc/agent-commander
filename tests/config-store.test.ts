@@ -3,12 +3,19 @@ import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { AdapterRegistry } from '../src/server/adapters/registry.js';
+import type {
+  AdapterProbeResult,
+  AdapterTurnResult,
+  ExternalAgentAdapter,
+} from '../src/server/adapters/types.js';
 import {
   AgentConfigSchema,
   AgentQuotaConfigSchema,
   ConfigStore,
   DEFAULT_SCHEDULING_SETTINGS,
   FallbackTargetSchema,
+  PresetVerificationTierSchema,
   PricingConfigSchema,
   resolveAgentDefaultModel,
   SchedulingSettingsSchema,
@@ -666,5 +673,387 @@ describe('ConfigStore per-agent default model & reasoning', () => {
     expect(loaded.agents.find((a) => a.id === 'dsh')?.defaultModel).toBe('legacy-model');
     expect(loaded.agents.find((a) => a.id === 'dsh')?.defaultReasoningEffort).toBe('medium');
     expect(resolveAgentDefaultModel(loaded, 'antigravity-subagent')).toEqual({});
+  });
+
+  it('defaults toolProfile to compact, persists full/compact updates, and rejects invalid profiles', async () => {
+    const dir = await makeTempDir();
+    const store = new ConfigStore(dir);
+    const initial = await store.load();
+    expect(initial.toolProfile).toBe('compact');
+
+    const switchedFull = await store.updateSettings({ toolProfile: 'full' });
+    expect(switchedFull.toolProfile).toBe('full');
+
+    const reloaded = new ConfigStore(dir);
+    const loadedFull = await reloaded.load();
+    expect(loadedFull.toolProfile).toBe('full');
+
+    const switchedCompact = await reloaded.updateSettings({ toolProfile: 'compact' });
+    expect(switchedCompact.toolProfile).toBe('compact');
+
+    await expect(
+      reloaded.updateSettings({ toolProfile: 'invalid' as never }),
+    ).rejects.toThrow();
+  });
+});
+
+class StubAdapter implements ExternalAgentAdapter {
+  constructor(readonly config: AgentConfig) {}
+
+  isConnected(): boolean {
+    return true;
+  }
+
+  async probe(): Promise<AdapterProbeResult> {
+    return {
+      installed: true,
+      connected: true,
+      models: [],
+      reasoningOptions: [],
+      probedAt: Date.now(),
+    };
+  }
+
+  async runTurn(): Promise<AdapterTurnResult> {
+    throw new Error('StubAdapter.runTurn is not used in config-store tests');
+  }
+
+  async cancel(): Promise<void> {}
+
+  async closeSession(): Promise<void> {}
+
+  async dispose(): Promise<void> {}
+}
+
+describe('Preset verification tiers', () => {
+  const expectedVerifiedIds = [
+    'dsh',
+    'antigravity-subagent',
+    'dsh-headless',
+    'qoder-desktop',
+    'qoder-cli',
+  ];
+  const expectedAcpStandardIds = [
+    'claude-acp',
+    'codex-acp',
+    'gemini-acp',
+    'antigravity-acp',
+    'codebuddy-acp',
+    'qwen-acp',
+    'kimi-acp',
+    'cursor-acp',
+    'copilot-acp',
+    'opencode-acp',
+    'kiro-acp',
+    'junie-acp',
+    'goose-acp',
+    'auggie-acp',
+    'vibe-acp',
+    'cline-acp',
+    'droid-acp',
+    'amp-acp',
+    'devin-acp',
+    'openhands-acp',
+  ];
+  const expectedExperimentalIds = [
+    'claude-cli',
+    'codex-cli',
+    'gemini-cli',
+    'amp-cli',
+    'aider-cli',
+    'continue-cli',
+    'crush-cli',
+    'trae-cli',
+    'antigravity-cli',
+    'opencode-cli',
+    'qwen-cli',
+    'kimi-cli',
+    'cursor-cli',
+    'copilot-cli',
+    'codebuddy-cli',
+    'qoder-cli-headless',
+    'droid-cli',
+    'openhands-cli',
+  ];
+
+  it('tags all 43 built-in presets with valid verification tiers and protocol invariants', () => {
+    expect(BUILTIN_AGENT_PRESETS).toHaveLength(43);
+    expect(BUILTIN_AGENT_PRESETS).toHaveLength(
+      expectedVerifiedIds.length +
+        expectedAcpStandardIds.length +
+        expectedExperimentalIds.length,
+    );
+
+    for (const preset of BUILTIN_AGENT_PRESETS) {
+      expect(preset.verificationTier, preset.id).toBeDefined();
+      expect(PresetVerificationTierSchema.safeParse(preset.verificationTier).success, preset.id).toBe(
+        true,
+      );
+      expect(
+        AgentConfigSchema.parse(structuredClone(preset)).verificationTier,
+        preset.id,
+      ).toBe(preset.verificationTier);
+    }
+
+    const verified = BUILTIN_AGENT_PRESETS.filter((p) => p.verificationTier === 'verified');
+    const acpStandard = BUILTIN_AGENT_PRESETS.filter(
+      (p) => p.verificationTier === 'acp-standard',
+    );
+    const experimental = BUILTIN_AGENT_PRESETS.filter(
+      (p) => p.verificationTier === 'experimental',
+    );
+
+    expect(verified).toHaveLength(5);
+    expect(acpStandard).toHaveLength(20);
+    expect(experimental).toHaveLength(18);
+    expect([...verified, ...acpStandard, ...experimental]).toHaveLength(43);
+
+    expect(verified.map((p) => p.id).sort()).toEqual([...expectedVerifiedIds].sort());
+    expect(acpStandard.map((p) => p.id).sort()).toEqual([...expectedAcpStandardIds].sort());
+    expect(experimental.map((p) => p.id).sort()).toEqual([...expectedExperimentalIds].sort());
+
+    for (const preset of acpStandard) {
+      expect(preset.protocol, preset.id).toBe('acp');
+    }
+    for (const preset of experimental) {
+      expect(preset.protocol, preset.id).toBe('cli');
+    }
+  });
+
+  it('backfills verificationTier onto legacy saved built-ins while preserving customizations', async () => {
+    const dir = await makeTempDir();
+    await writeFile(
+      path.join(dir, 'config.json'),
+      JSON.stringify({
+        defaultAgentId: 'dsh',
+        agents: [
+          {
+            id: 'dsh',
+            name: 'My Custom DSH',
+            description: 'Customized built-in description',
+            protocol: 'acp',
+            command: 'dsh',
+            args: ['--profile', 'acp'],
+            enabled: false,
+            builtin: true,
+            defaultModel: 'custom-model',
+          },
+          {
+            id: 'claude-acp',
+            name: 'Claude Code (ACP)',
+            protocol: 'acp',
+            command: 'claude-code-acp',
+            args: [],
+            enabled: true,
+            builtin: true,
+          },
+          {
+            id: 'claude-cli',
+            name: 'Claude Code (CLI)',
+            protocol: 'cli',
+            command: 'claude',
+            args: [],
+            enabled: true,
+            builtin: true,
+          },
+          {
+            id: 'custom-plain',
+            name: 'Custom Plain',
+            protocol: 'cli',
+            command: 'node',
+            args: ['-v'],
+            enabled: true,
+          },
+          {
+            id: 'custom-tiered',
+            name: 'Custom Tiered',
+            protocol: 'cli',
+            command: 'node',
+            args: [],
+            enabled: true,
+            verificationTier: 'experimental',
+          },
+        ],
+      }),
+      'utf8',
+    );
+
+    const store = new ConfigStore(dir);
+    const loaded = await store.load();
+    const byId = new Map(loaded.agents.map((a) => [a.id, a]));
+
+    const dsh = byId.get('dsh');
+    expect(dsh?.builtin).toBe(true);
+    expect(dsh?.verificationTier).toBe('verified');
+    expect(dsh?.name).toBe('My Custom DSH');
+    expect(dsh?.description).toBe('Customized built-in description');
+    expect(dsh?.enabled).toBe(false);
+    expect(dsh?.defaultModel).toBe('custom-model');
+
+    expect(byId.get('claude-acp')?.verificationTier).toBe('acp-standard');
+    expect(byId.get('claude-cli')?.verificationTier).toBe('experimental');
+    expect(byId.get('claude-cli')?.cliOptions?.promptVia).toBe('stdin');
+    expect(byId.get('custom-plain')?.verificationTier).toBeUndefined();
+    expect(byId.get('custom-tiered')?.verificationTier).toBe('experimental');
+  });
+
+  it('preserves built-in verificationTier in saveAgent and accepts optional tiers on custom agents', async () => {
+    const dir = await makeTempDir();
+    const store = new ConfigStore(dir);
+    await store.load();
+
+    const dsh = store.getAgent('dsh')!;
+    expect(dsh.verificationTier).toBe('verified');
+    const { verificationTier: _omitted, ...dshWithoutTier } = dsh;
+    const savedDsh = await store.saveAgent({
+      ...dshWithoutTier,
+      name: 'Renamed DSH',
+      enabled: false,
+    });
+    const savedDshAgent = savedDsh.agents.find((a) => a.id === 'dsh');
+    expect(savedDshAgent?.verificationTier).toBe('verified');
+    expect(savedDshAgent?.name).toBe('Renamed DSH');
+    expect(savedDshAgent?.enabled).toBe(false);
+
+    const claudeAcp = store.getAgent('claude-acp')!;
+    const savedAcp = await store.saveAgent({
+      ...claudeAcp,
+      verificationTier: 'experimental',
+    });
+    expect(savedAcp.agents.find((a) => a.id === 'claude-acp')?.verificationTier).toBe(
+      'acp-standard',
+    );
+
+    const savedCustomTiered = await store.saveAgent({
+      id: 'custom-tiered',
+      name: 'Custom Tiered',
+      protocol: 'cli',
+      command: 'node',
+      args: [],
+      enabled: true,
+      verificationTier: 'acp-standard',
+    });
+    expect(savedCustomTiered.agents.find((a) => a.id === 'custom-tiered')?.verificationTier).toBe(
+      'acp-standard',
+    );
+
+    const savedCustomPlain = await store.saveAgent({
+      id: 'custom-plain',
+      name: 'Custom Plain',
+      protocol: 'cli',
+      command: 'node',
+      args: [],
+      enabled: true,
+    });
+    expect(
+      savedCustomPlain.agents.find((a) => a.id === 'custom-plain')?.verificationTier,
+    ).toBeUndefined();
+
+    const parsedMcp = AppSaveAgentInputSchema.parse({
+      id: 'custom-mcp-tier',
+      name: 'Custom MCP Tier',
+      protocol: 'cli',
+      command: 'node',
+      args: [],
+      verificationTier: 'experimental',
+    });
+    expect(parsedMcp.verificationTier).toBe('experimental');
+    expect(() =>
+      AppSaveAgentInputSchema.parse({
+        id: 'custom-mcp-bad-tier',
+        name: 'Custom MCP Bad Tier',
+        protocol: 'cli',
+        command: 'node',
+        verificationTier: 'bogus',
+      }),
+    ).toThrow();
+    expect(() =>
+      AgentConfigSchema.parse({
+        id: 'custom-bad-tier',
+        name: 'Custom Bad Tier',
+        protocol: 'cli',
+        command: 'node',
+        args: [],
+        verificationTier: 'bogus',
+      }),
+    ).toThrow();
+
+    const reloaded = new ConfigStore(dir);
+    const loaded = await reloaded.load();
+    const byId = new Map(loaded.agents.map((a) => [a.id, a]));
+    expect(byId.get('dsh')?.verificationTier).toBe('verified');
+    expect(byId.get('dsh')?.name).toBe('Renamed DSH');
+    expect(byId.get('claude-acp')?.verificationTier).toBe('acp-standard');
+    expect(byId.get('custom-tiered')?.verificationTier).toBe('acp-standard');
+    expect(byId.get('custom-plain')?.verificationTier).toBeUndefined();
+  });
+
+  it('propagates verificationTier onto AgentRuntimeInfo and ignores it in adapter config matching', async () => {
+    const dir = await makeTempDir();
+    const store = new ConfigStore(dir);
+    await store.load();
+    const createdAdapters: StubAdapter[] = [];
+    const registry = new AdapterRegistry(store, (cfg) => {
+      const adapter = new StubAdapter(cfg);
+      createdAdapters.push(adapter);
+      return adapter;
+    });
+
+    try {
+      await store.saveAgent({
+        id: 'custom-tiered',
+        name: 'Custom Tiered',
+        protocol: 'cli',
+        command: 'node',
+        args: [],
+        enabled: true,
+        verificationTier: 'experimental',
+      });
+      await store.saveAgent({
+        id: 'custom-plain',
+        name: 'Custom Plain',
+        protocol: 'cli',
+        command: 'node',
+        args: [],
+        enabled: true,
+      });
+
+      const runtimeInfo = await registry.listRuntimeInfo();
+      const byId = new Map(runtimeInfo.map((info) => [info.id, info]));
+      expect(byId.get('dsh')?.verificationTier).toBe('verified');
+      expect(byId.get('claude-acp')?.verificationTier).toBe('acp-standard');
+      expect(byId.get('claude-cli')?.verificationTier).toBe('experimental');
+      expect(byId.get('custom-tiered')?.verificationTier).toBe('experimental');
+      expect(byId.get('custom-plain')?.verificationTier).toBeUndefined();
+
+      const tieredCreates = () =>
+        createdAdapters.filter((adapter) => adapter.config.id === 'custom-tiered');
+      expect(tieredCreates()).toHaveLength(1);
+      const existingAdapter = registry.getAdapter('custom-tiered');
+      expect(existingAdapter).toBe(tieredCreates()[0]);
+
+      const customTiered = store.getAgent('custom-tiered')!;
+      await store.saveAgent({
+        ...customTiered,
+        verificationTier: 'verified',
+      });
+      expect(registry.getAdapter('custom-tiered')).toBe(existingAdapter);
+      expect(tieredCreates()).toHaveLength(1);
+
+      const runtimeAfterTierChange = await registry.listRuntimeInfo();
+      expect(
+        runtimeAfterTierChange.find((info) => info.id === 'custom-tiered')?.verificationTier,
+      ).toBe('verified');
+
+      await store.saveAgent({
+        ...customTiered,
+        verificationTier: 'verified',
+        name: 'Custom Tiered Renamed',
+      });
+      expect(registry.getAdapter('custom-tiered')).not.toBe(existingAdapter);
+      expect(tieredCreates()).toHaveLength(2);
+    } finally {
+      await registry.dispose();
+    }
   });
 });

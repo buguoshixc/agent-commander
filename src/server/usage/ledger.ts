@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
-import { appendFile, mkdir, open, readFile, rename, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, open, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import type {
   AgentProtocol,
@@ -19,6 +19,7 @@ import type {
   UsageTimeRange,
   UsageTotalsSummary,
 } from '../../shared/types.js';
+import { atomicWriteText, cleanupOrphanTmpFiles } from '../storage/atomic-fs.js';
 
 export const MAX_LEDGER_ENTRIES = 10_000;
 const ROLLING_WINDOW_MS = 60_000;
@@ -460,6 +461,7 @@ export class UsageLedger {
     this.revision += 1;
 
     await mkdir(this.dataDir, { recursive: true });
+    await cleanupOrphanTmpFiles(this.dataDir).catch(() => undefined);
     if (!existsSync(this.ledgerPath)) {
       this.captureFileStats();
       return;
@@ -1171,11 +1173,7 @@ export class UsageLedger {
     await mkdir(this.dataDir, { recursive: true });
     const content =
       entries.length > 0 ? `${entries.map((entry) => JSON.stringify(entry)).join('\n')}\n` : '';
-    const tmpPath = `${this.ledgerPath}.tmp.${process.pid}.${Date.now()}.${Math.random()
-      .toString(16)
-      .slice(2, 8)}`;
-    await writeFile(tmpPath, content, 'utf8');
-    await rename(tmpPath, this.ledgerPath);
+    await atomicWriteText(this.ledgerPath, content);
     this.fileEndsWithNewline = true;
     this.captureFileStats();
   }

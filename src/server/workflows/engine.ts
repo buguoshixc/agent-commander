@@ -25,10 +25,10 @@ import type {
   WorktreeInfo,
 } from '../../shared/types.js';
 import {
-  atomicWriteJson,
   resolveAgentDefaultModel,
   type ConfigStore,
 } from '../config/store.js';
+import { atomicWriteJson, cleanupOrphanTmpFiles } from '../storage/atomic-fs.js';
 import {
   detectGitContext,
   normalizePathForCompare,
@@ -502,6 +502,7 @@ export class WorkflowEngine {
 
   async load(): Promise<void> {
     this.workflows.clear();
+    await cleanupOrphanTmpFiles(this.configStore.dataDir).catch(() => undefined);
     if (!existsSync(this.workflowsPath)) return;
 
     let parsed: unknown;
@@ -950,6 +951,7 @@ export class WorkflowEngine {
   }
 
   private async save(): Promise<void> {
+    if (this.disposed) return;
     const records = [...this.workflows.values()]
       .sort((a, b) => b.createdAt - a.createdAt)
       .slice(0, MAX_PERSISTED_WORKFLOWS)
@@ -957,23 +959,8 @@ export class WorkflowEngine {
     this.writeQueue = this.writeQueue
       .catch(() => undefined)
       .then(async () => {
-        let attempt = 0;
-        for (;;) {
-          try {
-            await atomicWriteJson(this.workflowsPath, records);
-            return;
-          } catch (error) {
-            attempt += 1;
-            const code = (error as NodeJS.ErrnoException).code;
-            if (
-              attempt >= 5 ||
-              (code !== 'EPERM' && code !== 'EACCES' && code !== 'EBUSY')
-            ) {
-              throw error;
-            }
-            await new Promise((resolve) => setTimeout(resolve, 15 * attempt));
-          }
-        }
+        if (this.disposed) return;
+        await atomicWriteJson(this.workflowsPath, records);
       });
     await this.writeQueue;
   }

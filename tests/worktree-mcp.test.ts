@@ -104,6 +104,7 @@ describe('Worktree enhancement MCP tools', () => {
     repoDir = await initRepo();
     configStore = new ConfigStore(dataDir);
     await configStore.load();
+    await configStore.updateSettings({ toolProfile: 'full' });
     const registry = new AdapterRegistry(configStore, (cfg) => new McpFakeAdapter(cfg));
     taskManager = new TaskManager(configStore, registry);
     await taskManager.load();

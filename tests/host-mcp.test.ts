@@ -226,6 +226,7 @@ describe('Host subagent MCP tools', () => {
       autoWorktree: false,
       defaultPermission: 'workspace-write',
       defaultAgentId: 'dsh',
+      toolProfile: 'full',
       scheduling: {
         maxConcurrentTasks: 8,
         perAgentMaxConcurrency: { dsh: 8, 'antigravity-subagent': 8 },

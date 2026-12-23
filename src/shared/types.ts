@@ -6,7 +6,11 @@ export type CliNdjsonDialect = 'dsh' | 'claude' | 'codex' | 'gemini' | 'opencode
 
 export type IsolationMode = 'auto' | 'worktree' | 'none';
 
+export type ToolProfile = 'compact' | 'full';
+
 export type AgentProtocol = 'acp' | 'cli' | 'host';
+
+export type PresetVerificationTier = 'verified' | 'acp-standard' | 'experimental';
 
 export type HostHandoffState = 'pending' | 'completed' | 'failed' | 'cancelled';
 
@@ -60,6 +64,7 @@ export interface AgentConfig {
   cliOptions?: CliAdapterOptions;
   defaultModel?: string;
   defaultReasoningEffort?: string;
+  verificationTier?: PresetVerificationTier;
 }
 
 export interface ModelOption {
@@ -104,6 +109,7 @@ export interface AgentRuntimeInfo {
   quotaStatus?: AgentQuotaStatus;
   defaultModel?: string;
   defaultReasoningEffort?: string;
+  verificationTier?: PresetVerificationTier;
 }
 
 export interface CommanderSettings {
@@ -114,6 +120,7 @@ export interface CommanderSettings {
   defaultReasoningEffort?: string;
   autoWorktree: boolean;
   defaultWaitMs: number;
+  toolProfile?: ToolProfile;
   agents: AgentConfig[];
   quotas?: Record<string, AgentQuotaConfig>;
   scheduling?: SchedulingSettings;
@@ -360,6 +367,7 @@ export interface TaskRecord {
   reasoningEffort?: string;
   permission: PermissionTier;
   prompt: string;
+  promptLength?: number;
   requestedCwd: string;
   effectiveCwd: string;
   isolation: IsolationMode;
@@ -376,6 +384,7 @@ export interface TaskRecord {
   thoughtSummary?: string;
   error?: string;
   toolActivities: ToolActivity[];
+  toolActivityCount?: number;
   pendingApprovals: PendingApproval[];
   diffSummary?: DiffSummary;
   usage?: UsageInfo;
@@ -395,6 +404,73 @@ export interface TaskRecord {
   interruptedByRestart?: boolean;
   deniedByApproval?: boolean;
   hostHandoff?: HostHandoff;
+  detailLoaded?: boolean;
+}
+
+export interface TaskIndexDiffSummary {
+  changedFiles: ChangedFileEntry[];
+  statText: string;
+  truncated: boolean;
+}
+
+export interface TaskIndexEntry {
+  taskId: string;
+  sessionId?: string;
+  agentId: string;
+  agentName: string;
+  model?: string;
+  reasoningEffort?: string;
+  permission: PermissionTier;
+  promptPreview: string;
+  promptLength: number;
+  requestedCwd: string;
+  effectiveCwd: string;
+  isolation: IsolationMode;
+  isolationFallbackReason?: string;
+  worktree?: WorktreeInfo;
+  worktreeState?: TaskRecord['worktreeState'];
+  requiresDirtyDecision?: boolean;
+  dirtyDecision?: DirtyWorkspaceDecision;
+  status: TaskStatus;
+  stopReason?: string;
+  outputTextLength: number;
+  error?: string;
+  toolActivityCount: number;
+  diffSummary?: TaskIndexDiffSummary;
+  usage?: UsageInfo;
+  metrics?: TaskMetrics;
+  createdAt: number;
+  updatedAt: number;
+  completedAt?: number;
+  workflowId?: string;
+  nodeId?: string;
+  priority?: number;
+  queuePosition?: number;
+  queueReason?: TaskRecord['queueReason'];
+  attempt?: number;
+  maxAttempts?: number;
+  fallbackHistory?: TaskRecord['fallbackHistory'];
+  timeoutMs?: number;
+  interruptedByRestart?: boolean;
+  deniedByApproval?: boolean;
+  hostHandoff?: HostHandoff;
+  hasDetail: boolean;
+}
+
+export interface TaskIndexFile {
+  schemaVersion: 1;
+  updatedAt: number;
+  activeLimit: number;
+  tasks: TaskIndexEntry[];
+}
+
+export interface TaskDetailFile {
+  schemaVersion: 1;
+  task: TaskRecord;
+}
+
+export interface TaskArchiveEntry extends TaskIndexEntry {
+  archivedAt: number;
 }
 
 export interface DashboardState {

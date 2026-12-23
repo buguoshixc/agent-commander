@@ -46,7 +46,7 @@ const passthroughErrorSchema = {
 
 // autoResize must stay off: Qoder only wants explicit size-changed notifications while inline.
 const app = new App(
-  { name: 'Agent Commander', version: '0.6.0' },
+  { name: 'Agent Commander', version: '0.7.0' },
   { availableDisplayModes: ['inline', 'fullscreen'] },
   { autoResize: false },
 );
@@ -65,6 +65,8 @@ let toastMessage: { text: string; isError?: boolean } | undefined;
 let diffModal: { taskId: string; diff: DiffSummary; worktreePath?: string } | undefined;
 let showAgentForm = false;
 let editingAgentId: string | undefined;
+let agentSearchQuery = '';
+let experimentalAgentsExpanded = false;
 let hostContext: McpUiHostContext | undefined;
 let closed = false;
 let selectedWorkflowNode: { workflowId: string; nodeId: string } | undefined;
@@ -78,6 +80,8 @@ const expandedTaskIds = new Set<string>();
 const collapsedTaskIds = new Set<string>();
 const expandedWorkflowIds = new Set<string>();
 const collapsedWorkflowIds = new Set<string>();
+const taskDetailCache = new Map<string, TaskRecord>();
+const loadingTaskDetailIds = new Set<string>();
 let serverTimeOffsetMs = 0;
 let loadedUsageVersion: string | undefined;
 let elapsedTimer: number | undefined;
@@ -638,6 +642,41 @@ function renderPendingApprovals(approvals: PendingApproval[]): string {
   `;
 }
 
+function mergeTaskWithCachedDetail(task: TaskRecord): TaskRecord {
+  if (task.detailLoaded !== false) return task;
+  const cached = taskDetailCache.get(task.taskId);
+  if (!cached) return task;
+  return {
+    ...cached,
+    status: task.status,
+    updatedAt: Math.max(cached.updatedAt, task.updatedAt),
+    ...(task.completedAt !== undefined ? { completedAt: task.completedAt } : {}),
+    ...(task.worktree !== undefined ? { worktree: task.worktree } : {}),
+    ...(task.worktreeState !== undefined ? { worktreeState: task.worktreeState } : {}),
+    pendingApprovals: task.pendingApprovals,
+    detailLoaded: true,
+  };
+}
+
+async function loadTaskDetail(taskId: string): Promise<void> {
+  if (closed || !taskId || loadingTaskDetailIds.has(taskId) || taskDetailCache.has(taskId)) {
+    return;
+  }
+  loadingTaskDetailIds.add(taskId);
+  render();
+  try {
+    const sc = await callServer('app_get_task_detail', { taskId });
+    if (sc && sc.task && typeof sc.task === 'object') {
+      taskDetailCache.set(taskId, sc.task as TaskRecord);
+    }
+  } catch {
+    // Non-fatal: summary fields remain visible and user can retry via button.
+  } finally {
+    loadingTaskDetailIds.delete(taskId);
+    render();
+  }
+}
+
 function renderWorkersTab(state: DashboardState): string {
   const workflows = state.workflows ?? [];
   const workflowTasks = state.tasks.filter((task) => Boolean(task.workflowId));
@@ -665,10 +704,12 @@ function renderWorkersTab(state: DashboardState): string {
     const expanded = attention
       ? !collapsedTaskIds.has(task.taskId)
       : expandedTaskIds.has(task.taskId);
-    return renderTaskCardView(task, state.serverTime, {
+    const viewTask = expanded ? mergeTaskWithCachedDetail(task) : task;
+    return renderTaskCardView(viewTask, state.serverTime, {
       busyAction,
       expanded,
       confirmDelete: confirmDeleteTaskId === task.taskId,
+      detailLoading: loadingTaskDetailIds.has(task.taskId),
     });
   };
 
@@ -756,6 +797,8 @@ function renderAgentsTab(state: DashboardState): string {
     busyAction,
     showAgentForm,
     editingAgentId,
+    searchQuery: agentSearchQuery,
+    experimentalExpanded: experimentalAgentsExpanded,
   });
 }
 
@@ -1297,6 +1340,8 @@ function pruneDeletedState(removedTaskIds?: unknown, removedWorkflowIds?: unknow
       if (typeof entry !== 'string') continue;
       expandedTaskIds.delete(entry);
       collapsedTaskIds.delete(entry);
+      taskDetailCache.delete(entry);
+      loadingTaskDetailIds.delete(entry);
       if (confirmDeleteTaskId === entry) confirmDeleteTaskId = undefined;
     }
   }
@@ -1322,6 +1367,8 @@ async function deleteTaskRecord(taskId: string, discardWorktree: boolean): Promi
     if (!sc) return;
     expandedTaskIds.delete(taskId);
     collapsedTaskIds.delete(taskId);
+    taskDetailCache.delete(taskId);
+    loadingTaskDetailIds.delete(taskId);
     await applyMutationState(sc);
     const deleted = sc.deleted !== false;
     setToast(deleted ? '已删除任务记录' : `任务 ${taskId} 未被删除`, !deleted);
@@ -1473,15 +1520,28 @@ document.addEventListener('click', (event) => {
   if (action === 'toggle-task-expand') {
     const task = currentState?.tasks.find((item) => item.taskId === id);
     if (!task) return;
+    let nowExpanded = false;
     if (isAttentionTask(task)) {
-      if (collapsedTaskIds.has(id)) collapsedTaskIds.delete(id);
-      else collapsedTaskIds.add(id);
+      if (collapsedTaskIds.has(id)) {
+        collapsedTaskIds.delete(id);
+        nowExpanded = true;
+      } else {
+        collapsedTaskIds.add(id);
+      }
     } else if (expandedTaskIds.has(id)) {
       expandedTaskIds.delete(id);
     } else {
       expandedTaskIds.add(id);
+      nowExpanded = true;
     }
     render();
+    if (nowExpanded && task.detailLoaded === false && !taskDetailCache.has(id)) {
+      void loadTaskDetail(id);
+    }
+    return;
+  }
+  if (action === 'load-task-detail') {
+    if (id) void loadTaskDetail(id);
     return;
   }
   if (action === 'toggle-wf-expand') {
@@ -1673,6 +1733,26 @@ document.addEventListener('click', (event) => {
       if (sc) {
         applyPayload(sc);
         setToast(`默认权限已切换为 ${tier}`);
+      }
+    });
+    return;
+  }
+
+  if (action === 'set-tool-profile') {
+    const profile = target.dataset.profile;
+    if (profile !== 'compact' && profile !== 'full') return;
+    void runAction(async () => {
+      const sc = await callServer('app_update_settings', {
+        toolProfile: profile,
+        ...usageQueryArgs(),
+      });
+      if (sc) {
+        applyPayload(sc);
+        setToast(
+          profile === 'compact'
+            ? 'MCP 工具集已切换为精简模式 (10 工具)'
+            : 'MCP 工具集已切换为完整兼容模式 (17 工具)',
+        );
       }
     });
     return;
@@ -2030,6 +2110,29 @@ document.addEventListener('click', (event) => {
     });
   }
 });
+
+document.addEventListener('input', (event) => {
+  const el = event.target as HTMLInputElement | null;
+  if (!el || el.id !== 'agent-search-input') return;
+  if (agentSearchQuery === el.value) return;
+  agentSearchQuery = el.value;
+  render();
+});
+
+document.addEventListener(
+  'toggle',
+  (event) => {
+    const target = event.target as (HTMLElement & { open?: boolean }) | null;
+    if (!target || target.tagName !== 'DETAILS') return;
+    if (target.getAttribute('data-key') !== 'experimental-agents') return;
+    // While searching, open state is derived from matches; only persist explicit user toggles.
+    if (agentSearchQuery.trim()) return;
+    const open = Boolean(target.open);
+    if (experimentalAgentsExpanded === open) return;
+    experimentalAgentsExpanded = open;
+  },
+  true,
+);
 
 document.addEventListener('change', (event) => {
   const el = event.target as HTMLSelectElement | null;

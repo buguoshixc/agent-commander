@@ -7,11 +7,13 @@ import {
   registerAppResource,
   registerAppTool,
 } from '@modelcontextprotocol/ext-apps/server';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { McpServer, type RegisteredTool } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type {
   AgentQuotaStatus,
+  DiffSummary,
   ManageWorktreeResult,
   TaskRecord,
+  ToolProfile,
   UsageDashboardSummary,
 } from '../../shared/types.js';
 import type { AdapterRegistry } from '../adapters/registry.js';
@@ -27,6 +29,7 @@ import {
   AppDiscardTaskInputSchema,
   AppExportUsageLedgerInputSchema,
   AppGetStateInputSchema,
+  AppGetTaskDetailInputSchema,
   AppManageWorktreeInputSchema,
   AppMergeTaskInputSchema,
   AppResolveApprovalInputSchema,
@@ -42,6 +45,7 @@ import {
   GetUsageStatsInputSchema,
   InspectTaskDiffInputSchema,
   ListAgentsInputSchema,
+  ManageTaskInputSchema,
   ManageWorktreeInputSchema,
   MergeTaskInputSchema,
   OpenCommanderPanelInputSchema,
@@ -52,6 +56,43 @@ import { formatHostHandoffBlock, HOST_PROMPT_TEXT_LIMIT } from './host-handoff-t
 import { registerWorkflowMcpTools } from './workflow-tools.js';
 
 export const PANEL_URI = 'ui://agent-commander/panel.html';
+
+export const MODEL_TASK_OUTPUT_TEXT_LIMIT = 8000;
+export const MODEL_TASK_OUTPUT_STRUCTURED_LIMIT = 12000;
+export const MODEL_DIFF_DEFAULT_MAX_CHARS = 12000;
+
+export const COMPACT_MODEL_TOOLS = [
+  'list_agents',
+  'dispatch_task',
+  'wait_task',
+  'manage_task',
+  'dispatch_workflow',
+  'wait_workflow',
+  'manage_workflow',
+  'manage_worktree',
+  'resolve_approval',
+  'open_commander_panel',
+] as const;
+
+export const FULL_MODEL_TOOLS = [
+  'list_agents',
+  'get_usage_stats',
+  'dispatch_task',
+  'wait_task',
+  'get_task_status',
+  'cancel_task',
+  'complete_host_task',
+  'resolve_approval',
+  'inspect_task_diff',
+  'merge_task',
+  'discard_task',
+  'manage_worktree',
+  'open_commander_panel',
+  'dispatch_workflow',
+  'wait_workflow',
+  'manage_workflow',
+  'merge_workflow',
+] as const;
 
 /**
  * Shared UI resource metadata. Qoder reads display-mode capabilities from
@@ -93,7 +134,16 @@ const SETTINGS_TOOL_META = {
 
 const READ_ONLY_ANNOTATIONS = { readOnlyHint: true };
 
-function compactTaskForModel(task: TaskRecord): Record<string, unknown> {
+function compactTaskForModel(
+  task: TaskRecord,
+  maxOutputChars: number = MODEL_TASK_OUTPUT_STRUCTURED_LIMIT,
+): Record<string, unknown> {
+  const outputTotalChars = task.outputTextLength ?? task.outputText.length;
+  const outputTruncated = task.outputText.length > maxOutputChars || Boolean(task.outputTextTruncated);
+  const outputText =
+    task.outputText.length > maxOutputChars
+      ? `${task.outputText.slice(0, maxOutputChars)}\n... [output truncated (${maxOutputChars}/${outputTotalChars} chars); inspect full output/diff in Agent Commander panel via open_commander_panel]`
+      : task.outputText;
   return {
     taskId: task.taskId,
     sessionId: task.sessionId,
@@ -138,10 +188,14 @@ function compactTaskForModel(task: TaskRecord): Record<string, unknown> {
           suggestedOptions: task.dirtyDecision.suggestedOptions,
         }
       : {}),
-    outputText:
-      task.outputText.length > 24000
-        ? `${task.outputText.slice(0, 24000)}\n... [output truncated for trajectory limit]`
-        : task.outputText,
+    outputText,
+    ...(outputTruncated
+      ? {
+          outputTruncated: true,
+          outputTotalChars,
+          panelHint: 'Open Agent Commander panel via open_commander_panel to view full output and diff.',
+        }
+      : {}),
     error: task.error,
     recentTools: task.toolActivities.slice(-15).map((t) => ({
       callId: t.callId,
@@ -259,7 +313,13 @@ function formatUsageSummaryText(summary: UsageDashboardSummary): string {
   return lines.join('\n');
 }
 
-function summarizeTaskText(task: TaskRecord): string {
+function summarizeTaskText(
+  task: TaskRecord,
+  options?: { toolProfile?: ToolProfile; maxOutputChars?: number },
+): string {
+  const toolProfile = options?.toolProfile ?? 'compact';
+  const maxOutputChars = options?.maxOutputChars ?? MODEL_TASK_OUTPUT_TEXT_LIMIT;
+
   if (task.requiresDirtyDecision && task.dirtyDecision) {
     const decision = task.dirtyDecision;
     const filesText = decision.dirtyFiles
@@ -281,7 +341,7 @@ function summarizeTaskText(task: TaskRecord): string {
       ? `\nSkipped untrusted repo setupCommands: ${task.worktree.skippedSetupCommands.join(' ; ')} (add repo to worktreeDefaults.trustedSetupRepos or pass worktreeOptions.allowRepoSetupCommands=true to execute).`
       : '';
   if (task.hostHandoff?.state === 'pending') {
-    return `${header}${skippedSetupNote}\n${formatHostHandoffBlock(task.hostHandoff)}`;
+    return `${header}${skippedSetupNote}\n${formatHostHandoffBlock(task.hostHandoff, toolProfile)}`;
   }
   if (task.status === 'waiting_approval' && task.pendingApprovals.length > 0) {
     const first = task.pendingApprovals[0]!;
@@ -299,9 +359,56 @@ function summarizeTaskText(task: TaskRecord): string {
           .map((f) => `${f.status}:${f.path}`)
           .join(', ')}`
       : '';
-  const body = task.outputText ? `\n\n${task.outputText.slice(0, 12000)}` : '';
+  const totalChars = task.outputTextLength ?? task.outputText.length;
+  const truncated = task.outputText.length > maxOutputChars || Boolean(task.outputTextTruncated);
+  const diffStatBlock =
+    truncated && task.diffSummary?.statText ? `\nDiffStat:\n${task.diffSummary.statText}` : '';
+  const body = task.outputText
+    ? truncated
+      ? `\n\n${task.outputText.slice(0, maxOutputChars)}\n... [output truncated (${Math.min(task.outputText.length, maxOutputChars)}/${totalChars} chars); open Agent Commander panel via open_commander_panel to inspect full output/diff]`
+      : `\n\n${task.outputText}`
+    : '';
   const usageLine = formatTaskUsageLine(task);
-  return `${header}${skippedSetupNote}${filesInfo}${body}${usageLine ? `\n${usageLine}` : ''}`;
+  return `${header}${skippedSetupNote}${filesInfo}${diffStatBlock}${body}${usageLine ? `\n${usageLine}` : ''}`;
+}
+
+function formatDiffResultForModel(
+  res: { taskId: string; worktree?: TaskRecord['worktree']; diff: DiffSummary },
+  maxChars: number,
+): { content: Array<{ type: 'text'; text: string }>; structuredContent: Record<string, unknown> } {
+  const needsClamp = res.diff.diffPreview.length > maxChars;
+  const truncated = Boolean(res.diff.truncated || needsClamp);
+  const diffPreview = needsClamp
+    ? `${res.diff.diffPreview.slice(0, maxChars)}\n... [diff truncated at ${maxChars} chars]`
+    : res.diff.diffPreview;
+  const diff: DiffSummary = {
+    ...res.diff,
+    diffPreview,
+    truncated,
+  };
+  const panelHint = truncated
+    ? 'Diff truncated for response budget. Pass file="<path>" to inspect one file or open Agent Commander panel via open_commander_panel to view the full diff.'
+    : undefined;
+  const text = [
+    `Task ${res.taskId} diff (${diff.changedFiles.length} file(s)):`,
+    diff.statText,
+    diff.diffPreview ? `\n${diff.diffPreview}` : '',
+    panelHint ? `\n${panelHint}` : '',
+  ]
+    .filter((part) => part !== '')
+    .join('\n');
+
+  return {
+    content: [{ type: 'text', text }],
+    structuredContent: {
+      taskId: res.taskId,
+      ...(res.worktree ? { worktree: res.worktree } : {}),
+      diff,
+      diffStat: diff.statText,
+      truncated,
+      ...(panelHint ? { panelHint } : {}),
+    },
+  };
 }
 
 function formatManageWorktreeText(res: ManageWorktreeResult): string {
@@ -385,10 +492,12 @@ export interface CommanderServerDeps {
 
 export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
   const { configStore, registry, taskManager, workflowEngine } = deps;
+  const resolveToolProfile = (): ToolProfile =>
+    configStore.getSettings().toolProfile ?? 'compact';
 
   const server = new McpServer({
     name: 'agent-commander',
-    version: '0.6.0',
+    version: '0.7.0',
   });
 
   // 1. Register MCP App UI HTML resource
@@ -413,91 +522,131 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
     }),
   );
 
-  // 2. Model-visible tools (11 single-task tools; 6 more workflow tools registered below)
+  // 2. Model-visible tools (compact profile: 10 tools; full profile: 17 legacy tools)
+  const compactOnlyTools: RegisteredTool[] = [];
+  const fullOnlyTools: RegisteredTool[] = [];
+
+  const applyToolProfile = (profile: ToolProfile): void => {
+    const isFull = profile === 'full';
+    for (const tool of compactOnlyTools) {
+      if (isFull) tool.disable();
+      else tool.enable();
+    }
+    for (const tool of fullOnlyTools) {
+      if (isFull) tool.enable();
+      else tool.disable();
+    }
+  };
+
   server.registerTool(
     'list_agents',
     {
       title: 'List External Agents',
       description:
-        'Check commander mode status, default permission tier, installed external agents (DSH, Qoder Desktop / Qoder CN, and other ACP or CLI agents), live available models/reasoning options, and active tasks. Agent agentId="antigravity-subagent" (protocol host) routes work back to the host\'s own built-in subagents via host handoffs.',
+        'Check commander mode status, default permission tier, locally available & enabled external agents (DSH, Qoder Desktop / Qoder CN, and other ACP/CLI agents), live models/reasoning options, compact quota status, and active tasks. Defaults to available & enabled agents with unavailableCount summary (pass includeUnavailable=true for all presets). Pass includeUsage=true (with optional usageRange/agentId) to include token/cost/speed usage statistics. Agent agentId="antigravity-subagent" (protocol host) routes work back to the host\'s own built-in subagents via host handoffs.',
       inputSchema: ListAgentsInputSchema,
       annotations: READ_ONLY_ANNOTATIONS,
     },
     async (args) => {
       const settings = configStore.getSettings();
+      const toolProfile = settings.toolProfile ?? 'compact';
       const runtimeAgents = await registry.listRuntimeInfo({
         cwd: args.cwd,
         forceProbe: args.forceProbe,
       });
-      const agents = runtimeAgents.map((agent) => {
+      const allAgents = runtimeAgents.map((agent) => {
         const quotaStatus = taskManager.getAgentQuotaStatus?.(agent.id);
         return quotaStatus ? { ...agent, quotaStatus } : agent;
       });
+      const availableAgents = allAgents.filter((agent) => agent.enabled && agent.installed);
+      const unavailableCount = allAgents.length - availableAgents.length;
+      const agents = args.includeUnavailable ? allAgents : availableAgents;
+
       const activeTasks = taskManager
         .listTasks()
         .filter((t) => t.status === 'running' || t.status === 'waiting_approval')
-        .map(compactTaskForModel);
+        .map((task) => compactTaskForModel(task));
       const pendingApprovals = taskManager.listPendingApprovals();
 
-      const payload = {
+      const usageRange = args.usageRange ?? 'today';
+      const usageSummary = args.includeUsage
+        ? taskManager.getUsageSummary?.(usageRange, args.agentId)
+        : undefined;
+
+      const payload: Record<string, unknown> = {
         commanderEnabled: settings.commanderEnabled,
         defaultPermission: settings.defaultPermission,
         defaultAgentId: settings.defaultAgentId,
         defaultModel: settings.defaultModel,
         defaultReasoningEffort: settings.defaultReasoningEffort,
         autoWorktree: settings.autoWorktree,
+        toolProfile,
         ...(settings.worktreeDefaults ? { worktreeDefaults: settings.worktreeDefaults } : {}),
         agents,
+        unavailableCount,
         activeTasks,
         pendingApprovals,
+        ...(usageSummary ? { usageSummary } : {}),
       };
 
-      const summary = [
-        `commanderEnabled=${settings.commanderEnabled} defaultAgent=${settings.defaultAgentId} defaultPermission=${settings.defaultPermission} autoWorktree=${settings.autoWorktree}`,
+      const summaryLines = [
+        `commanderEnabled=${settings.commanderEnabled} defaultAgent=${settings.defaultAgentId} defaultPermission=${settings.defaultPermission} autoWorktree=${settings.autoWorktree} toolProfile=${toolProfile}`,
         ...agents.map(
           (a) =>
             `- ${a.id} (${a.protocol}): installed=${a.installed} enabled=${a.enabled} models=${a.models.length}${
               a.probeError ? ` error="${a.probeError}"` : ''
             }${a.quotaStatus ? ` ${formatQuotaBrief(a.quotaStatus)}` : ''}`,
         ),
+        ...(unavailableCount > 0 && !args.includeUnavailable
+          ? [`unavailableAgents=${unavailableCount} (pass includeUnavailable=true to list all presets)`]
+          : []),
         `activeTasks=${activeTasks.length} pendingApprovals=${pendingApprovals.length}`,
-      ].join('\n');
+      ];
+      if (args.includeUsage) {
+        summaryLines.push(
+          usageSummary
+            ? formatUsageSummaryText(usageSummary)
+            : 'Usage statistics are unavailable for the configured task manager.',
+        );
+      }
 
       return {
-        content: [{ type: 'text', text: summary }],
+        content: [{ type: 'text', text: summaryLines.join('\n') }],
         structuredContent: payload,
       };
     },
   );
 
-  server.registerTool(
-    'get_usage_stats',
-    {
-      title: 'Get Agent Usage Statistics',
-      description:
-        'Inspect token, cost, speed, request-rate, and quota usage statistics for external agents across today, 7d, 30d, or all time.',
-      inputSchema: GetUsageStatsInputSchema,
-      annotations: READ_ONLY_ANNOTATIONS,
-    },
-    async (args) => {
-      const range = args.range ?? args.usageRange ?? 'today';
-      const summary = taskManager.getUsageSummary?.(range, args.agentId);
-      if (!summary) {
+  fullOnlyTools.push(
+    server.registerTool(
+      'get_usage_stats',
+      {
+        title: 'Get Agent Usage Statistics',
+        description:
+          'Inspect token, cost, speed, request-rate, and quota usage statistics for external agents across today, 7d, 30d, or all time.',
+        inputSchema: GetUsageStatsInputSchema,
+        annotations: READ_ONLY_ANNOTATIONS,
+      },
+      async (args) => {
+        const range = args.range ?? args.usageRange ?? 'today';
+        const summary = taskManager.getUsageSummary?.(range, args.agentId);
+        if (!summary) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: 'Usage statistics are unavailable for the configured task manager.',
+              },
+            ],
+            structuredContent: { range } as unknown as Record<string, unknown>,
+          };
+        }
         return {
-          content: [
-            {
-              type: 'text',
-              text: 'Usage statistics are unavailable for the configured task manager.',
-            },
-          ],
-          structuredContent: { range } as unknown as Record<string, unknown>,
+          content: [{ type: 'text', text: formatUsageSummaryText(summary) }],
+          structuredContent: summary as unknown as Record<string, unknown>,
         };
-      }
-      return {
-        content: [{ type: 'text', text: formatUsageSummaryText(summary) }],
-        structuredContent: summary as unknown as Record<string, unknown>,
-      };
-    },
+      },
+    ),
   );
 
   server.registerTool(
@@ -505,7 +654,7 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
     {
       title: 'Dispatch Task to External Agent',
       description:
-        'Delegate a coding, refactoring, debugging, or shell task to an external agent (such as DSH, Qoder Desktop / Qoder CN, or another ACP or CLI worker). Supports hybrid async wait (waitMs=0 for parallel fan-out), Git worktree isolation, model overrides, and multi-turn sessionId follow-ups. Use agentId="antigravity-subagent" to route work back to the host\'s own built-in subagents (Orchestrator mode): the response contains a HOST HANDOFF block to run with invoke_subagent, then report back via complete_host_task.',
+        'Delegate a coding, refactoring, debugging, or shell task to an external agent (such as DSH, Qoder Desktop / Qoder CN, or another ACP or CLI worker). Supports hybrid async wait (waitMs=0 for parallel fan-out), Git worktree isolation, model overrides, and multi-turn sessionId follow-ups. Use agentId="antigravity-subagent" to route work back to the host\'s own built-in subagents (Orchestrator mode): the response contains a HOST HANDOFF block to run with invoke_subagent, then report back via manage_task(action="complete_host") (or complete_host_task in full profile).',
       inputSchema: DispatchTaskInputSchema,
     },
     async (args) => {
@@ -515,7 +664,9 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
         ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
       });
       return {
-        content: [{ type: 'text', text: summarizeTaskText(task) }],
+        content: [
+          { type: 'text', text: summarizeTaskText(task, { toolProfile: resolveToolProfile() }) },
+        ],
         structuredContent: compactTaskForModel(task),
       };
     },
@@ -526,19 +677,25 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
     {
       title: 'Wait for Running External Task',
       description:
-        'Wait for an in-progress external agent task to complete, fail, or pause for high-risk permission approval without re-sending the prompt.',
+        'Wait for one or more in-progress external agent tasks to complete, fail, or pause for high-risk permission approval without re-sending the prompt. Oversized outputs are capped with a diffStat summary and panel pointer.',
       inputSchema: WaitTaskInputSchema,
     },
     async (args) => {
+      const toolProfile = resolveToolProfile();
       if (args.taskIds && args.taskIds.length > 0) {
         const waitMode = args.waitMode ?? 'all';
         const tasks = await taskManager.waitTasks(args.taskIds, {
           waitMode: args.waitMode,
           waitMs: args.waitMs,
         });
+        const perTaskCap =
+          args.maxOutputChars ??
+          Math.max(2000, Math.floor(MODEL_TASK_OUTPUT_STRUCTURED_LIMIT / tasks.length));
+        const compactTasks = tasks.map((task) => compactTaskForModel(task, perTaskCap));
+        const anyTruncated = compactTasks.some((entry) => entry.outputTruncated === true);
         const pendingHostBlocks = tasks
           .filter((task) => task.hostHandoff?.state === 'pending')
-          .map((task) => formatHostHandoffBlock(task.hostHandoff!));
+          .map((task) => formatHostHandoffBlock(task.hostHandoff!, toolProfile));
         const summary = [
           `Waited for ${tasks.length} task(s) (waitMode=${waitMode}):`,
           ...tasks.map((task) => {
@@ -547,15 +704,31 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
                 ? ` approvals=${task.pendingApprovals.map((a) => a.approvalId).join(',')}`
                 : '';
             const error = task.error ? ` error="${task.error}"` : '';
-            return `- [${task.taskId}] agent=${task.agentId} status=${task.status}${approvals}${error}`;
+            const diffFiles =
+              task.diffSummary && task.diffSummary.changedFiles.length > 0
+                ? ` changedFiles=${task.diffSummary.changedFiles.length}`
+                : '';
+            return `- [${task.taskId}] agent=${task.agentId} status=${task.status}${diffFiles}${approvals}${error}`;
           }),
+          ...(anyTruncated
+            ? [
+                'Note: One or more task outputs were truncated for response budget; open Agent Commander panel via open_commander_panel to inspect full output/diff.',
+              ]
+            : []),
           ...(pendingHostBlocks.length > 0 ? ['', ...pendingHostBlocks] : []),
         ].join('\n');
         return {
           content: [{ type: 'text', text: summary }],
           structuredContent: {
-            tasks: tasks.map(compactTaskForModel),
+            tasks: compactTasks,
             waitMode,
+            ...(anyTruncated
+              ? {
+                  outputTruncated: true,
+                  panelHint:
+                    'Open Agent Commander panel via open_commander_panel to view full task output and diff.',
+                }
+              : {}),
           },
         };
       }
@@ -563,85 +736,190 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
         throw new Error('Either taskId or taskIds must be provided.');
       }
       const task = await taskManager.waitTask(args.taskId, args.waitMs);
-      return {
-        content: [{ type: 'text', text: summarizeTaskText(task) }],
-        structuredContent: compactTaskForModel(task),
-      };
-    },
-  );
-
-  server.registerTool(
-    'get_task_status',
-    {
-      title: 'Get External Task Status',
-      description:
-        'Non-blocking status check for one task or all recent tasks and pending approvals.',
-      inputSchema: GetTaskStatusInputSchema,
-      annotations: READ_ONLY_ANNOTATIONS,
-    },
-    async (args) => {
-      if (args.taskId) {
-        const task = taskManager.getTask(args.taskId);
-        if (!task) {
-          throw new Error(`Unknown taskId: ${args.taskId}`);
-        }
-        return {
-          content: [{ type: 'text', text: summarizeTaskText(task) }],
-          structuredContent: compactTaskForModel(task),
-        };
-      }
-      const tasks = taskManager.listTasks().slice(0, 20).map(compactTaskForModel);
-      const pendingApprovals = taskManager.listPendingApprovals();
+      const textCap = args.maxOutputChars ?? MODEL_TASK_OUTPUT_TEXT_LIMIT;
+      const structuredCap = args.maxOutputChars ?? MODEL_TASK_OUTPUT_STRUCTURED_LIMIT;
       return {
         content: [
           {
             type: 'text',
-            text: `Tasks: ${tasks.length}, pendingApprovals: ${pendingApprovals.length}`,
+            text: summarizeTaskText(task, { toolProfile, maxOutputChars: textCap }),
           },
         ],
-        structuredContent: { tasks, pendingApprovals },
+        structuredContent: compactTaskForModel(task, structuredCap),
       };
     },
   );
 
-  server.registerTool(
-    'cancel_task',
-    {
-      title: 'Cancel External Task',
-      description: 'Cancel an active external agent task and release pending approvals.',
-      inputSchema: CancelTaskInputSchema,
-    },
-    async (args) => {
-      const task = await taskManager.cancelTask(args.taskId);
-      return {
-        content: [{ type: 'text', text: summarizeTaskText(task) }],
-        structuredContent: compactTaskForModel(task),
-      };
-    },
+  compactOnlyTools.push(
+    server.registerTool(
+      'manage_task',
+      {
+        title: 'Manage External Task',
+        description:
+          'Manage task lifecycle with flat actions: status (non-blocking check for one taskId or recent tasks), cancel (stop an active task), discard (cancel and remove task worktree/branch), or complete_host (submit host subagent final report for agentId="antigravity-subagent"; never fabricate outputText).',
+        inputSchema: ManageTaskInputSchema,
+      },
+      async (args) => {
+        const toolProfile = resolveToolProfile();
+        switch (args.action) {
+          case 'status': {
+            if (args.taskId) {
+              const task =
+                typeof taskManager.getTaskDetail === 'function'
+                  ? await taskManager.getTaskDetail(args.taskId)
+                  : taskManager.getTask(args.taskId);
+              if (!task) {
+                throw new Error(`Unknown taskId: ${args.taskId}`);
+              }
+              return {
+                content: [{ type: 'text', text: summarizeTaskText(task, { toolProfile }) }],
+                structuredContent: compactTaskForModel(task),
+              };
+            }
+            const tasks = taskManager
+              .listTasks()
+              .slice(0, 20)
+              .map((task) => compactTaskForModel(task, 2000));
+            const pendingApprovals = taskManager.listPendingApprovals();
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: `Tasks: ${tasks.length}, pendingApprovals: ${pendingApprovals.length}`,
+                },
+              ],
+              structuredContent: { tasks, pendingApprovals },
+            };
+          }
+          case 'cancel': {
+            if (!args.taskId) {
+              throw new Error('taskId is required for action="cancel".');
+            }
+            const task = await taskManager.cancelTask(args.taskId);
+            return {
+              content: [{ type: 'text', text: summarizeTaskText(task, { toolProfile }) }],
+              structuredContent: compactTaskForModel(task),
+            };
+          }
+          case 'discard': {
+            if (!args.taskId) {
+              throw new Error('taskId is required for action="discard".');
+            }
+            const task = await taskManager.discardTask(args.taskId);
+            return {
+              content: [{ type: 'text', text: `Discarded worktree for task ${args.taskId}.` }],
+              structuredContent: compactTaskForModel(task),
+            };
+          }
+          case 'complete_host': {
+            if (!args.taskId) {
+              throw new Error('taskId is required for action="complete_host".');
+            }
+            const task = await taskManager.completeHostTask({
+              taskId: args.taskId,
+              status: args.status,
+              outputText: args.outputText,
+              error: args.error,
+              subagentConversationId: args.subagentConversationId,
+              waitMs: args.waitMs,
+            });
+            return {
+              content: [{ type: 'text', text: summarizeTaskText(task, { toolProfile }) }],
+              structuredContent: compactTaskForModel(task),
+            };
+          }
+        }
+      },
+    ),
   );
 
-  server.registerTool(
-    'complete_host_task',
-    {
-      title: 'Complete Host Handoff Task',
-      description:
-        'Submit the result of a host handoff after running it with your own built-in subagent (invoke_subagent). Required to finish tasks routed to agentId="antigravity-subagent". Never fabricate outputText — pass the subagent\'s actual final report.',
-      inputSchema: CompleteHostTaskInputSchema,
-    },
-    async (args) => {
-      const task = await taskManager.completeHostTask({
-        taskId: args.taskId,
-        status: args.status,
-        outputText: args.outputText,
-        error: args.error,
-        subagentConversationId: args.subagentConversationId,
-        waitMs: args.waitMs,
-      });
-      return {
-        content: [{ type: 'text', text: summarizeTaskText(task) }],
-        structuredContent: compactTaskForModel(task),
-      };
-    },
+  fullOnlyTools.push(
+    server.registerTool(
+      'get_task_status',
+      {
+        title: 'Get External Task Status',
+        description:
+          'Non-blocking status check for one task or all recent tasks and pending approvals.',
+        inputSchema: GetTaskStatusInputSchema,
+        annotations: READ_ONLY_ANNOTATIONS,
+      },
+      async (args) => {
+        if (args.taskId) {
+          const task =
+            typeof taskManager.getTaskDetail === 'function'
+              ? await taskManager.getTaskDetail(args.taskId)
+              : taskManager.getTask(args.taskId);
+          if (!task) {
+            throw new Error(`Unknown taskId: ${args.taskId}`);
+          }
+          return {
+            content: [
+              { type: 'text', text: summarizeTaskText(task, { toolProfile: resolveToolProfile() }) },
+            ],
+            structuredContent: compactTaskForModel(task),
+          };
+        }
+        const tasks = taskManager.listTasks().slice(0, 20).map((task) => compactTaskForModel(task));
+        const pendingApprovals = taskManager.listPendingApprovals();
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Tasks: ${tasks.length}, pendingApprovals: ${pendingApprovals.length}`,
+            },
+          ],
+          structuredContent: { tasks, pendingApprovals },
+        };
+      },
+    ),
+  );
+
+  fullOnlyTools.push(
+    server.registerTool(
+      'cancel_task',
+      {
+        title: 'Cancel External Task',
+        description: 'Cancel an active external agent task and release pending approvals.',
+        inputSchema: CancelTaskInputSchema,
+      },
+      async (args) => {
+        const task = await taskManager.cancelTask(args.taskId);
+        return {
+          content: [
+            { type: 'text', text: summarizeTaskText(task, { toolProfile: resolveToolProfile() }) },
+          ],
+          structuredContent: compactTaskForModel(task),
+        };
+      },
+    ),
+  );
+
+  fullOnlyTools.push(
+    server.registerTool(
+      'complete_host_task',
+      {
+        title: 'Complete Host Handoff Task',
+        description:
+          'Submit the result of a host handoff after running it with your own built-in subagent (invoke_subagent). Required to finish tasks routed to agentId="antigravity-subagent". Never fabricate outputText — pass the subagent\'s actual final report.',
+        inputSchema: CompleteHostTaskInputSchema,
+      },
+      async (args) => {
+        const task = await taskManager.completeHostTask({
+          taskId: args.taskId,
+          status: args.status,
+          outputText: args.outputText,
+          error: args.error,
+          subagentConversationId: args.subagentConversationId,
+          waitMs: args.waitMs,
+        });
+        return {
+          content: [
+            { type: 'text', text: summarizeTaskText(task, { toolProfile: resolveToolProfile() }) },
+          ],
+          structuredContent: compactTaskForModel(task),
+        };
+      },
+    ),
   );
 
   server.registerTool(
@@ -702,79 +980,78 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
     },
   );
 
-  server.registerTool(
-    'inspect_task_diff',
-    {
-      title: 'Inspect Task Worktree Diff',
-      description:
-        'Review changed files and unified git diff produced by an external agent task before merging or requesting rework.',
-      inputSchema: InspectTaskDiffInputSchema,
-      annotations: READ_ONLY_ANNOTATIONS,
-    },
-    async (args) => {
-      const res = await taskManager.inspectTaskDiff(args.taskId, {
-        file: args.file,
-        maxChars: args.maxChars,
-      });
-      const text = [
-        `Task ${res.taskId} diff (${res.diff.changedFiles.length} file(s)):`,
-        res.diff.statText,
-        res.diff.diffPreview ? `\n${res.diff.diffPreview}` : '',
-      ].join('\n');
-      return {
-        content: [{ type: 'text', text }],
-        structuredContent: res,
-      };
-    },
+  fullOnlyTools.push(
+    server.registerTool(
+      'inspect_task_diff',
+      {
+        title: 'Inspect Task Worktree Diff',
+        description:
+          'Review changed files and unified git diff produced by an external agent task before merging or requesting rework.',
+        inputSchema: InspectTaskDiffInputSchema,
+        annotations: READ_ONLY_ANNOTATIONS,
+      },
+      async (args) => {
+        const maxChars = args.maxChars ?? MODEL_DIFF_DEFAULT_MAX_CHARS;
+        const res = await taskManager.inspectTaskDiff(args.taskId, {
+          file: args.file,
+          maxChars,
+        });
+        return formatDiffResultForModel(res, maxChars);
+      },
+    ),
   );
 
-  server.registerTool(
-    'merge_task',
-    {
-      title: 'Merge Worktree Task Changes',
-      description:
-        'Merge a verified worktree task back into the main workspace and clean up the temporary worktree. Preserves worktree intact if a merge conflict occurs.',
-      inputSchema: MergeTaskInputSchema,
-    },
-    async (args) => {
-      const res = await taskManager.mergeTask(args.taskId, {
-        strategy: args.strategy,
-        files: args.files,
-        commitMessage: args.commitMessage,
-        keepBranch: args.keepBranch,
-        keepWorktree: args.keepWorktree,
-      });
-      const conflictSuffix =
-        res.conflictFiles && res.conflictFiles.length > 0
-          ? ` Conflict files: ${res.conflictFiles.join(', ')}.`
-          : '';
-      const summary = res.merged
-        ? `Merged task ${args.taskId} (${res.changedFiles.length} file(s)). ${res.note ?? ''}`
-        : `Merge blocked for task ${args.taskId}: ${res.error ?? 'conflict'}${conflictSuffix}`;
-      return {
-        content: [{ type: 'text', text: summary }],
-        structuredContent: {
-          ...res,
-          task: compactTaskForModel(res.task),
-        },
-      };
-    },
+  fullOnlyTools.push(
+    server.registerTool(
+      'merge_task',
+      {
+        title: 'Merge Worktree Task Changes',
+        description:
+          'Merge a verified worktree task back into the main workspace and clean up the temporary worktree. Preserves worktree intact if a merge conflict occurs.',
+        inputSchema: MergeTaskInputSchema,
+      },
+      async (args) => {
+        const res = await taskManager.mergeTask(args.taskId, {
+          strategy: args.strategy,
+          files: args.files,
+          commitMessage: args.commitMessage,
+          keepBranch: args.keepBranch,
+          keepWorktree: args.keepWorktree,
+        });
+        const conflictSuffix =
+          res.conflictFiles && res.conflictFiles.length > 0
+            ? ` Conflict files: ${res.conflictFiles.join(', ')}.`
+            : '';
+        const summary = res.merged
+          ? `Merged task ${args.taskId} (${res.changedFiles.length} file(s)). ${res.note ?? ''}`
+          : `Merge blocked for task ${args.taskId}: ${res.error ?? 'conflict'}${conflictSuffix}`;
+        return {
+          content: [{ type: 'text', text: summary }],
+          structuredContent: {
+            ...res,
+            task: compactTaskForModel(res.task),
+          },
+        };
+      },
+    ),
   );
 
-  server.registerTool(
-    'discard_task',
-    {
-      title: 'Discard Worktree Task',
-      description: 'Cancel (if active) and delete a task worktree and temporary branch.',
-      inputSchema: DiscardTaskInputSchema,
-    },
-    async (args) => {
-      const task = await taskManager.discardTask(args.taskId);
-      return {
-        content: [{ type: 'text', text: `Discarded worktree for task ${args.taskId}.` }],
-        structuredContent: compactTaskForModel(task),
-      };
-    },
+  fullOnlyTools.push(
+    server.registerTool(
+      'discard_task',
+      {
+        title: 'Discard Worktree Task',
+        description: 'Cancel (if active) and delete a task worktree and temporary branch.',
+        inputSchema: DiscardTaskInputSchema,
+      },
+      async (args) => {
+        const task = await taskManager.discardTask(args.taskId);
+        return {
+          content: [{ type: 'text', text: `Discarded worktree for task ${args.taskId}.` }],
+          structuredContent: compactTaskForModel(task),
+        };
+      },
+    ),
   );
 
   server.registerTool(
@@ -782,11 +1059,62 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
     {
       title: 'Manage Git Worktrees',
       description:
-        'Inventory, preflight conflict-check, sync (rebase/merge from main), or prune managed and orphan Git worktrees.',
+        'Inventory (list), preflight conflict-check, sync (rebase/merge from main), prune stale/orphan worktrees, inspect task diff (action="diff"), or merge a verified task worktree (action="merge").',
       inputSchema: ManageWorktreeInputSchema,
     },
     async (args) => {
-      const result = await taskManager.manageWorktree(args);
+      if (args.action === 'diff') {
+        if (!args.taskId) {
+          throw new Error('taskId is required for action="diff".');
+        }
+        const maxChars = args.maxChars ?? MODEL_DIFF_DEFAULT_MAX_CHARS;
+        const res = await taskManager.inspectTaskDiff(args.taskId, {
+          file: args.file,
+          maxChars,
+        });
+        return formatDiffResultForModel(res, maxChars);
+      }
+      if (args.action === 'merge') {
+        if (!args.taskId) {
+          throw new Error('taskId is required for action="merge".');
+        }
+        const res = await taskManager.mergeTask(args.taskId, {
+          strategy: args.strategy,
+          files: args.files,
+          commitMessage: args.commitMessage,
+          keepBranch: args.keepBranch,
+          keepWorktree: args.keepWorktree,
+        });
+        const conflictSuffix =
+          res.conflictFiles && res.conflictFiles.length > 0
+            ? ` Conflict files: ${res.conflictFiles.join(', ')}.`
+            : '';
+        const summary = res.merged
+          ? `Merged task ${args.taskId} (${res.changedFiles.length} file(s)). ${res.note ?? ''}`
+          : `Merge blocked for task ${args.taskId}: ${res.error ?? 'conflict'}${conflictSuffix}`;
+        return {
+          content: [{ type: 'text', text: summary }],
+          structuredContent: {
+            ...res,
+            task: compactTaskForModel(res.task),
+          },
+        };
+      }
+      const result = await taskManager.manageWorktree({
+        action: args.action,
+        repoRoot: args.repoRoot,
+        cwd: args.cwd,
+        taskId: args.taskId,
+        taskIds: args.taskIds,
+        mode: args.mode,
+        targetRef: args.targetRef,
+        leaveConflicts: args.leaveConflicts,
+        abortSync: args.abortSync,
+        dryRun: args.dryRun,
+        maxAgeHours: args.maxAgeHours,
+        force: args.force,
+        includeDirty: args.includeDirty,
+      });
       return {
         content: [{ type: 'text', text: formatManageWorktreeText(result) }],
         structuredContent: result as unknown as Record<string, unknown>,
@@ -907,6 +1235,9 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
     },
     async (args) => {
       const settings = await configStore.updateSettings(args);
+      if (args.toolProfile !== undefined) {
+        applyToolProfile(settings.toolProfile ?? 'compact');
+      }
       await registry.syncFromConfig();
       const needModelReprobe =
         args.defaultModel !== undefined || args.defaultAgentId !== undefined;
@@ -918,7 +1249,12 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
         includeUsage: args.includeUsage,
       });
       return {
-        content: [{ type: 'text', text: `Updated settings (permission=${settings.defaultPermission})` }],
+        content: [
+          {
+            type: 'text',
+            text: `Updated settings (permission=${settings.defaultPermission}, toolProfile=${settings.toolProfile ?? 'compact'})`,
+          },
+        ],
         structuredContent: state as unknown as Record<string, unknown>,
       };
     },
@@ -1226,6 +1562,31 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
 
   registerAppTool(
     server,
+    'app_get_task_detail',
+    {
+      title: 'App Get Task Detail',
+      description: 'Lazy-load full persisted task detail (output, tools, prompt, diff summary) when a task is expanded in the panel.',
+      inputSchema: AppGetTaskDetailInputSchema.shape,
+      annotations: READ_ONLY_ANNOTATIONS,
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      const task =
+        typeof taskManager.getTaskDetail === 'function'
+          ? await taskManager.getTaskDetail(args.taskId)
+          : taskManager.getTask(args.taskId);
+      if (!task) {
+        throw new Error(`Unknown taskId: ${args.taskId}`);
+      }
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: { task } as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
     'app_get_task_diff',
     {
       title: 'App Get Task Diff',
@@ -1358,7 +1719,12 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
     },
   );
 
-  registerWorkflowMcpTools(server, { configStore, taskManager, workflowEngine });
+  const workflowTools = registerWorkflowMcpTools(server, {
+    configStore,
+    taskManager,
+    workflowEngine,
+  });
+  fullOnlyTools.push(...workflowTools.fullOnlyTools);
 
   registerAppTool(
     server,
@@ -1387,6 +1753,8 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
       };
     },
   );
+
+  applyToolProfile(resolveToolProfile());
 
   return server;
 }

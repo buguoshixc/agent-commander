@@ -17,7 +17,10 @@ import type {
   ExternalAgentAdapter,
 } from '../src/server/adapters/types.js';
 import { ConfigStore } from '../src/server/config/store.js';
-import { createCommanderMcpServer } from '../src/server/mcp/server.js';
+import {
+  COMPACT_MODEL_TOOLS,
+  createCommanderMcpServer,
+} from '../src/server/mcp/server.js';
 import { TaskManager } from '../src/server/tasks/manager.js';
 import { WorkflowEngine } from '../src/server/workflows/engine.js';
 import type {
@@ -871,21 +874,33 @@ describe('WorkflowEngine history deletion', () => {
 });
 
 describe('History deletion MCP tools', () => {
-  it('registers four app-only tools and leaves the 17 model-visible tools untouched', async () => {
+  it('registers four app-only tools and leaves compact (10) / full (17) model-visible tools untouched', async () => {
     const { client } = await createMcpHarness();
     const { tools } = await client.listTools();
     const byName = new Map(tools.map((tool) => [tool.name, tool]));
 
-    const modelVisible = tools
-      .filter((tool) => {
-        const meta = tool._meta as unknown as Record<string, unknown> | undefined;
-        const uiMeta = meta?.['ui'] as Record<string, unknown> | undefined;
-        const visibility = uiMeta?.['visibility'];
-        return !(Array.isArray(visibility) && visibility.includes('app'));
-      })
-      .map((tool) => tool.name);
-    expect(modelVisible).toHaveLength(17);
-    expect([...modelVisible].sort()).toEqual([...MODEL_VISIBLE_TOOLS].sort());
+    const extractModelVisible = (list: typeof tools) =>
+      list
+        .filter((tool) => {
+          const meta = tool._meta as unknown as Record<string, unknown> | undefined;
+          const uiMeta = meta?.['ui'] as Record<string, unknown> | undefined;
+          const visibility = uiMeta?.['visibility'];
+          return !(Array.isArray(visibility) && visibility.includes('app'));
+        })
+        .map((tool) => tool.name);
+
+    const compactModelVisible = extractModelVisible(tools);
+    expect(compactModelVisible).toHaveLength(10);
+    expect([...compactModelVisible].sort()).toEqual([...COMPACT_MODEL_TOOLS].sort());
+
+    await client.callTool({
+      name: 'app_update_settings',
+      arguments: { toolProfile: 'full' },
+    });
+    const fullList = await client.listTools();
+    const fullModelVisible = extractModelVisible(fullList.tools);
+    expect(fullModelVisible).toHaveLength(17);
+    expect([...fullModelVisible].sort()).toEqual([...MODEL_VISIBLE_TOOLS].sort());
 
     const expectedProps: Record<string, string[]> = {
       app_delete_task: ['discardWorktree', 'includeUsage', 'taskId', 'usageRange'],
