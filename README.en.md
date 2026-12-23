@@ -6,6 +6,12 @@ An MCP server/app shipped as an **Antigravity plugin** and a **Qoder / Qoder CN 
 
 > **Recommended: install the full plugin for the best experience.** If you use [Agy Powertools](https://github.com/WhiteBr1ck/agy-powertools), the companion adapter (`agy-powertools-mods-agent-commander`) works standalone, but installing the **full Agent Commander plugin** (alone or side-by-side) unlocks the complete visual control panel, per-agent default model/reasoning and quota management, Git Worktree diff review and merge, interactive high-risk approvals, multi-task workflows, and the `antigravity-subagent` internal host subagent (Orchestrator mode).
 
+## Community
+
+Welcome to join the Agent Commander QQ Group (Group ID: `172400725`) for usage tips, plugin setup, and feedback:
+
+<img src="./docs/assets/qq-group-qrcode.jpg" alt="Agent Commander QQ Group QR Code (Group ID: 172400725)" width="220" />
+
 ## Key Features
 
 - **ACP & CLI Adapters**: Persistent Agent Client Protocol (ACP) JSON-RPC stdio sessions (with `session/resume` and `session/load` fallback) plus multi-dialect NDJSON (`dsh`, `claude`, `codex`, `gemini`, `opencode`, `generic`) headless CLI execution with tier-mapped CLI permission flags and `fallbackCommands` alias resolution.
@@ -369,9 +375,3 @@ npm run smoke:dsh         # Run end-to-end ACP smoke test against a local dsh in
 npm run smoke:qoder       # Run the Qoder MCP Apps protocol smoke test against dist/qoder-plugin/
 npm run smoke:powertools  # Run the Powertools Companion Adapter v1 smoke test
 ```
-
-## Community
-
-Welcome to join the Agent Commander QQ Group (Group ID: `172400725`) for usage tips, plugin setup, and feedback:
-
-<img src="./docs/assets/qq-group-qrcode.jpg" alt="Agent Commander QQ Group QR Code (Group ID: 172400725)" width="260" />

@@ -6,6 +6,12 @@
 
 > **建议安装完整版插件以获得最佳体验**：如果你也在使用 [Agy Powertools](https://github.com/WhiteBr1ck/agy-powertools)，虽然可以单独安装伴生适配器（`agy-powertools-mods-agent-commander`），但仍**强烈建议安装（或并排安装）完整版 Agent Commander 插件**，以解锁完整可视化控制面板、单 Agent 默认模型/推理强度与配额管理、Git Worktree Diff 审查与合并、交互式高危审批、多任务工作流，以及 `antigravity-subagent` 内部宿主子代理（Orchestrator 模式）。
 
+## 交流群
+
+欢迎加入 Agent Commander QQ 交流群（群号：`172400725`），交流使用经验、插件配置与问题反馈：
+
+<img src="./docs/assets/qq-group-qrcode.jpg" alt="Agent Commander QQ 交流群二维码（群号：172400725）" width="220" />
+
 ## 核心特性
 
 - **ACP 与 CLI 双适配器**：支持基于 Agent Client Protocol（ACP）JSON-RPC stdio 的持久化会话（支持 `session/resume` 与 `session/load` 回退），并支持多方言 NDJSON（`dsh`、`claude`、`codex`、`gemini`、`opencode`、`generic`）无头 CLI、权限档位参数映射与 `fallbackCommands` 命令别名回退。
@@ -369,9 +375,3 @@ npm run smoke:dsh            # 针对本地 dsh 运行端到端 ACP 冒烟测试
 npm run smoke:qoder          # 针对 dist/qoder-plugin/ 运行 Qoder MCP Apps 协议冒烟测试
 npm run smoke:powertools     # 针对伴生适配器包运行 Companion Protocol v1 冒烟测试
 ```
-
-## 交流群
-
-欢迎加入 Agent Commander QQ 交流群（群号：`172400725`），交流使用经验、插件配置与问题反馈：
-
-<img src="./docs/assets/qq-group-qrcode.jpg" alt="Agent Commander QQ 交流群二维码（群号：172400725）" width="260" />
