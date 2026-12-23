@@ -20,6 +20,46 @@ import type {
 
 export const PROBE_CACHE_HEALTHY_TTL_MS = 300_000;
 export const PROBE_CACHE_NEGATIVE_TTL_MS = 600_000;
+export const PROBE_CACHE_TIMEOUT_TTL_MS = 15_000;
+
+export function isTransientProbeTimeoutError(error?: string): boolean {
+  return Boolean(error && /timed out|timeout|aborted|cancelled/i.test(error));
+}
+
+function createAbortError(message: string): Error {
+  const error = new Error(message);
+  error.name = 'AbortError';
+  return error;
+}
+
+function raceAgainstAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  message: string,
+): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    void promise.catch(() => undefined);
+    return Promise.reject(createAbortError(message));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      signal.removeEventListener('abort', onAbort);
+      reject(createAbortError(message));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+}
 
 function matchModelChoice(models: ModelOption[], requested: string): string | undefined {
   const needle = requested.trim();
@@ -105,16 +145,21 @@ async function requestLegacySetModel(
   agent: ClientContext,
   sessionId: string,
   modelId: string,
+  signal?: AbortSignal,
 ): Promise<void> {
   const sessionMethods = methods.agent.session as typeof methods.agent.session & {
     setModel?: string;
   };
   const method =
     typeof sessionMethods.setModel === 'string' ? sessionMethods.setModel : 'session/set_model';
-  await agent.request<unknown, { sessionId: string; modelId: string }>(method, {
-    sessionId,
-    modelId,
-  });
+  await agent.request<unknown, { sessionId: string; modelId: string }>(
+    method,
+    {
+      sessionId,
+      modelId,
+    },
+    signal ? { cancellationSignal: signal } : undefined,
+  );
 }
 
 async function applySessionModelChoice(
@@ -124,23 +169,28 @@ async function applySessionModelChoice(
   parsed: ParsedConfigOptions,
   configOptions: SessionConfigOption[] | null | undefined,
   legacyModels: LegacyAcpSessionModels | undefined,
+  signal?: AbortSignal,
 ): Promise<ParsedConfigOptions> {
   try {
-    const updated = await agent.request(methods.agent.session.setConfigOption, {
-      sessionId,
-      configId: 'model',
-      value: matchedModel,
-    });
+    const updated = await agent.request(
+      methods.agent.session.setConfigOption,
+      {
+        sessionId,
+        configId: 'model',
+        value: matchedModel,
+      },
+      signal ? { cancellationSignal: signal } : undefined,
+    );
     const next = parseAcpConfigOptions(updated.configOptions, legacyModels);
     if (!updated.configOptions?.length && next.models.length > 0) {
       next.currentModel = matchedModel;
     }
     return next;
   } catch (error) {
-    if (!shouldUseLegacyModelFallback(configOptions, legacyModels)) {
+    if (signal?.aborted || !shouldUseLegacyModelFallback(configOptions, legacyModels)) {
       throw error;
     }
-    await requestLegacySetModel(agent, sessionId, matchedModel);
+    await requestLegacySetModel(agent, sessionId, matchedModel, signal);
     return { ...parsed, currentModel: matchedModel };
   }
 }
@@ -168,6 +218,7 @@ export class AcpAdapter implements ExternalAgentAdapter {
   private readonly client: AcpClientManager;
   private cachedProbe: AdapterProbeResult | undefined;
   private lastProbedPreferredModel: string | undefined;
+  private lastDetected: { installed: boolean; resolvedExecutable?: string } | undefined;
   private readonly transportFactory?: AcpTransportFactory;
 
   constructor(config: AgentConfig, transportFactory?: AcpTransportFactory, dataDir?: string) {
@@ -186,7 +237,9 @@ export class AcpAdapter implements ExternalAgentAdapter {
     const ttl =
       this.cachedProbe.installed && !this.cachedProbe.error
         ? PROBE_CACHE_HEALTHY_TTL_MS
-        : PROBE_CACHE_NEGATIVE_TTL_MS;
+        : isTransientProbeTimeoutError(this.cachedProbe.error)
+          ? PROBE_CACHE_TIMEOUT_TTL_MS
+          : PROBE_CACHE_NEGATIVE_TTL_MS;
     return now - this.cachedProbe.probedAt < ttl;
   }
 
@@ -194,7 +247,16 @@ export class AcpAdapter implements ExternalAgentAdapter {
     return this.cachedProbe;
   }
 
-  async probe(cwd?: string, force = false, preferredModel?: string): Promise<AdapterProbeResult> {
+  getKnownInstallInfo(): { installed: boolean; resolvedExecutable?: string } | undefined {
+    return this.lastDetected;
+  }
+
+  async probe(
+    cwd?: string,
+    force = false,
+    preferredModel?: string,
+    signal?: AbortSignal,
+  ): Promise<AdapterProbeResult> {
     const now = Date.now();
     if (!force && this.hasFreshProbeCache(preferredModel, now) && this.cachedProbe) {
       return {
@@ -215,6 +277,14 @@ export class AcpAdapter implements ExternalAgentAdapter {
       const detection = await detectCommand(this.config.command, this.config.fallbackCommands);
       installed = detection.installed;
       resolvedExecutable = detection.resolvedExecutable;
+      this.lastDetected = {
+        installed: detection.installed,
+        ...(detection.resolvedExecutable !== undefined
+          ? { resolvedExecutable: detection.resolvedExecutable }
+          : {}),
+      };
+    } else {
+      this.lastDetected = { installed: true };
     }
 
     if (!installed) {
@@ -242,13 +312,25 @@ export class AcpAdapter implements ExternalAgentAdapter {
       return this.cachedProbe;
     }
 
+    const abortMessage = `ACP probe for ${this.config.id} was aborted.`;
     try {
-      const agent = await this.client.ensureConnected();
+      if (signal?.aborted) {
+        throw createAbortError(abortMessage);
+      }
+      const agent = await this.client.ensureConnected(signal);
       const probeCwd = path.resolve(cwd ?? os.tmpdir());
-      const created = await agent.request(methods.agent.session.new, {
-        cwd: probeCwd,
-        mcpServers: [],
-      });
+      const created = await raceAgainstAbort(
+        agent.request(
+          methods.agent.session.new,
+          {
+            cwd: probeCwd,
+            mcpServers: [],
+          },
+          signal ? { cancellationSignal: signal } : undefined,
+        ),
+        signal,
+        abortMessage,
+      );
       const legacyModels = (created as SessionResponseWithLegacyModels).models ?? undefined;
       let parsed = parseAcpConfigOptions(created.configOptions, legacyModels);
 
@@ -256,23 +338,41 @@ export class AcpAdapter implements ExternalAgentAdapter {
         const matched = matchModelChoice(parsed.models, preferredModel);
         if (matched && matched !== parsed.currentModel) {
           try {
-            parsed = await applySessionModelChoice(
-              agent,
-              created.sessionId,
-              matched,
-              parsed,
-              created.configOptions,
-              legacyModels,
+            parsed = await raceAgainstAbort(
+              applySessionModelChoice(
+                agent,
+                created.sessionId,
+                matched,
+                parsed,
+                created.configOptions,
+                legacyModels,
+                signal,
+              ),
+              signal,
+              abortMessage,
             );
-          } catch {
+          } catch (error) {
+            if (signal?.aborted) {
+              throw error;
+            }
             // Keep baseline options if setting preferredModel fails
           }
         }
       }
 
-      await agent
-        .request(methods.agent.session.close, { sessionId: created.sessionId })
+      await raceAgainstAbort(
+        agent.request(
+          methods.agent.session.close,
+          { sessionId: created.sessionId },
+          signal ? { cancellationSignal: signal } : undefined,
+        ),
+        signal,
+        abortMessage,
+      )
         .catch(() => undefined);
+      if (signal?.aborted) {
+        throw createAbortError(abortMessage);
+      }
 
       this.lastProbedPreferredModel = preferredModel;
       this.cachedProbe = {
@@ -287,6 +387,9 @@ export class AcpAdapter implements ExternalAgentAdapter {
       };
       return this.cachedProbe;
     } catch (error) {
+      if (signal?.aborted && !this.client.hasActiveSessions()) {
+        await this.client.resetConnection().catch(() => undefined);
+      }
       const authProbeError = this.formatAuthProbeError(error);
       this.lastProbedPreferredModel = preferredModel;
       this.cachedProbe = {

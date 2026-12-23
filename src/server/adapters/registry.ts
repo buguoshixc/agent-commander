@@ -1,6 +1,6 @@
 import type { AgentConfig, AgentRuntimeInfo } from '../../shared/types.js';
 import type { ConfigStore } from '../config/store.js';
-import { AcpAdapter } from './acp-adapter.js';
+import { AcpAdapter, isTransientProbeTimeoutError } from './acp-adapter.js';
 import { CliAdapter } from './cli-adapter.js';
 import { HostAdapter } from './host-adapter.js';
 import { HostBridge } from './host-bridge.js';
@@ -22,15 +22,18 @@ export interface ListRuntimeInfoOptions {
 
 export const PROBE_CACHE_HEALTHY_TTL_MS = 300_000;
 export const PROBE_CACHE_NEGATIVE_TTL_MS = 600_000;
+export const PROBE_CACHE_TIMEOUT_TTL_MS = 15_000;
 export const MAX_CONCURRENT_PROBES = 4;
-export const PROBE_TIMEOUT_MS = 10_000;
+export const PROBE_TIMEOUT_MS = 20_000;
 
 function isProbeResultFresh(probe: AdapterProbeResult | undefined, now: number): boolean {
   if (!probe) return false;
   const ttl =
     probe.installed && !probe.error
       ? PROBE_CACHE_HEALTHY_TTL_MS
-      : PROBE_CACHE_NEGATIVE_TTL_MS;
+      : isTransientProbeTimeoutError(probe.error)
+        ? PROBE_CACHE_TIMEOUT_TTL_MS
+        : PROBE_CACHE_NEGATIVE_TTL_MS;
   return now - probe.probedAt < ttl;
 }
 
@@ -412,11 +415,18 @@ export class AdapterRegistry {
       let acquired = false;
       let released = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
+      const controller = new AbortController();
 
       const releaseSlotOnce = (): void => {
         if (!acquired || released) return;
         released = true;
         this.releaseProbeSlot();
+      };
+
+      const abortProbe = (): void => {
+        if (!controller.signal.aborted) {
+          controller.abort();
+        }
       };
 
       const finish = (result: AdapterProbeResult): void => {
@@ -432,47 +442,87 @@ export class AdapterRegistry {
       };
 
       const onDispose = (): void => {
-        finish(this.buildProbeFailureResult(agentId, 'Probe cancelled: registry disposed'));
+        abortProbe();
+        finish(
+          this.buildProbeFailureResult(agentId, 'Probe cancelled: registry disposed', adapter),
+        );
       };
       this.disposeProbeHandlers.add(onDispose);
 
-      timer = setTimeout(() => {
-        finish(
-          this.buildProbeFailureResult(agentId, `Probe timed out after ${PROBE_TIMEOUT_MS}ms`),
-        );
-      }, PROBE_TIMEOUT_MS);
-      unrefTimerIfPossible(timer);
+      const backfillLateHealthyResult = (result: AdapterProbeResult): void => {
+        if (!result.installed || result.error) return;
+        if (this.disposed) return;
+        if (this.adapters.get(agentId) !== adapter) return;
+        if (this.inFlightProbes.has(agentId)) return;
+        this.lastProbes.set(agentId, result);
+        this.lastProbePreferredModels.set(agentId, preferredModel);
+        this.probeRevision += 1;
+        this.notifyProbeListeners();
+      };
+
+      const scheduleLateHealthyBackfill = (result: AdapterProbeResult): void => {
+        if (!result.installed || result.error) return;
+        // Defer past the timed-out outer promise's bookkeeping so its old
+        // inFlightProbes entry is not mistaken for a newer in-flight probe.
+        queueMicrotask(() => {
+          backfillLateHealthyResult(result);
+        });
+      };
 
       void (async () => {
         try {
           const granted = await this.acquireProbeSlot();
           acquired = granted;
           if (!granted) {
-            finish(this.buildProbeFailureResult(agentId, 'Probe cancelled: registry disposed'));
+            finish(
+              this.buildProbeFailureResult(agentId, 'Probe cancelled: registry disposed', adapter),
+            );
             return;
           }
           if (settled) {
             releaseSlotOnce();
             return;
           }
+
+          timer = setTimeout(() => {
+            abortProbe();
+            finish(
+              this.buildProbeFailureResult(
+                agentId,
+                `Probe timed out after ${PROBE_TIMEOUT_MS}ms`,
+                adapter,
+              ),
+            );
+          }, PROBE_TIMEOUT_MS);
+          unrefTimerIfPossible(timer);
+
           try {
-            const result = await adapter.probe(cwd, force, preferredModel);
+            const result = await adapter.probe(cwd, force, preferredModel, controller.signal);
+            if (settled) {
+              scheduleLateHealthyBackfill(result);
+              return;
+            }
             finish(result);
           } catch (error) {
+            if (settled) return;
             finish(
               this.buildProbeFailureResult(
                 agentId,
                 error instanceof Error ? error.message : String(error),
+                adapter,
               ),
             );
           }
         } catch (error) {
-          finish(
-            this.buildProbeFailureResult(
-              agentId,
-              error instanceof Error ? error.message : String(error),
-            ),
-          );
+          if (!settled) {
+            finish(
+              this.buildProbeFailureResult(
+                agentId,
+                error instanceof Error ? error.message : String(error),
+                adapter,
+              ),
+            );
+          }
         } finally {
           releaseSlotOnce();
         }
@@ -480,19 +530,28 @@ export class AdapterRegistry {
     });
   }
 
-  private buildProbeFailureResult(agentId: string, error: string): AdapterProbeResult {
+  private buildProbeFailureResult(
+    agentId: string,
+    error: string,
+    adapter?: ExternalAgentAdapter,
+  ): AdapterProbeResult {
     const prev = this.lastProbes.get(agentId);
+    const cached = adapter?.getCachedProbe?.();
+    const known = adapter?.getKnownInstallInfo?.();
+    const installed =
+      prev?.installed === true || cached?.installed === true || known?.installed === true;
+    const resolvedExecutable =
+      prev?.resolvedExecutable ?? cached?.resolvedExecutable ?? known?.resolvedExecutable;
+    const base = prev?.installed ? prev : cached?.installed ? cached : undefined;
     return {
-      installed: prev?.installed ?? false,
-      ...(prev?.resolvedExecutable !== undefined
-        ? { resolvedExecutable: prev.resolvedExecutable }
-        : {}),
+      installed,
+      ...(resolvedExecutable !== undefined ? { resolvedExecutable } : {}),
       connected: false,
-      models: prev?.models ?? [],
-      ...(prev?.currentModel !== undefined ? { currentModel: prev.currentModel } : {}),
-      reasoningOptions: prev?.reasoningOptions ?? [],
-      ...(prev?.currentReasoningEffort !== undefined
-        ? { currentReasoningEffort: prev.currentReasoningEffort }
+      models: base?.models ?? [],
+      ...(base?.currentModel !== undefined ? { currentModel: base.currentModel } : {}),
+      reasoningOptions: base?.reasoningOptions ?? [],
+      ...(base?.currentReasoningEffort !== undefined
+        ? { currentReasoningEffort: base.currentReasoningEffort }
         : {}),
       error,
       probedAt: Date.now(),

@@ -81,9 +81,15 @@ export interface AdapterProbeResult {
 export interface ExternalAgentAdapter {
   readonly config: AgentConfig;
   isConnected(): boolean;
-  probe(cwd?: string, force?: boolean, preferredModel?: string): Promise<AdapterProbeResult>;
+  probe(
+    cwd?: string,
+    force?: boolean,
+    preferredModel?: string,
+    signal?: AbortSignal,
+  ): Promise<AdapterProbeResult>;
   hasFreshProbeCache?(preferredModel?: string): boolean;
   getCachedProbe?(): AdapterProbeResult | undefined;
+  getKnownInstallInfo?(): { installed: boolean; resolvedExecutable?: string } | undefined;
   runTurn(request: AdapterTurnRequest, callbacks: AdapterTurnCallbacks): Promise<AdapterTurnResult>;
   cancel(sessionId: string): Promise<void>;
   closeSession(sessionId: string): Promise<void>;

@@ -62,6 +62,41 @@ export interface LegacyAcpSessionModels {
   currentModelId?: string;
 }
 
+function createAbortError(message: string): Error {
+  const error = new Error(message);
+  error.name = 'AbortError';
+  return error;
+}
+
+function raceWithAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  message: string,
+): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    void promise.catch(() => undefined);
+    return Promise.reject(createAbortError(message));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      signal.removeEventListener('abort', onAbort);
+      reject(createAbortError(message));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 export function parseAcpConfigOptions(
   options?: SessionConfigOption[] | null,
   legacyModels?: LegacyAcpSessionModels | null,
@@ -223,6 +258,10 @@ export class AcpClientManager {
     return this.activeSessions.has(sessionId) && this.isConnected();
   }
 
+  hasActiveSessions(): boolean {
+    return this.activeSessions.size > 0;
+  }
+
   markSessionActive(sessionId: string): void {
     this.activeSessions.add(sessionId);
   }
@@ -253,20 +292,50 @@ export class AcpClientManager {
     if (this.disposed) {
       throw new Error(`ACP client for ${this.config.id} has been disposed.`);
     }
+    const abortMessage = `ACP connection for ${this.config.id} was aborted.`;
+    if (signal?.aborted) {
+      throw createAbortError(abortMessage);
+    }
     if (this.connection) {
       return this.connection.agent;
     }
     if (this.connectingPromise) {
-      return await this.connectingPromise;
+      return await raceWithAbort(this.connectingPromise, signal, abortMessage);
     }
 
-    this.connectingPromise = this.openConnection(signal).finally(() => {
-      this.connectingPromise = undefined;
-    });
-    return await this.connectingPromise;
+    const connecting = this.openConnection(signal);
+    this.connectingPromise = connecting;
+    const clearConnecting = (): void => {
+      if (this.connectingPromise === connecting) {
+        this.connectingPromise = undefined;
+      }
+    };
+    let detachAbortClear: (() => void) | undefined;
+    if (signal) {
+      const onAbort = (): void => {
+        clearConnecting();
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      detachAbortClear = () => signal.removeEventListener('abort', onAbort);
+    }
+    connecting.then(
+      () => {
+        detachAbortClear?.();
+        clearConnecting();
+      },
+      () => {
+        detachAbortClear?.();
+        clearConnecting();
+      },
+    );
+    return await raceWithAbort(connecting, signal, abortMessage);
   }
 
   private async openConnection(signal?: AbortSignal): Promise<ClientContext> {
+    const abortMessage = `ACP connection for ${this.config.id} was aborted.`;
+    if (signal?.aborted) {
+      throw createAbortError(abortMessage);
+    }
     this.stderrLines.length = 0;
 
     const app = createAcpClientApp({ name: `agent-commander-${this.config.id}` })
@@ -280,7 +349,10 @@ export class AcpClientManager {
     let conn: ClientConnection;
 
     if (this.transportFactory) {
-      const target = await this.transportFactory();
+      const target = await raceWithAbort(this.transportFactory(), signal, abortMessage);
+      if (signal?.aborted) {
+        throw createAbortError(abortMessage);
+      }
       if (target.agentApp) {
         conn = app.connect(target.agentApp);
       } else if (target.stream) {
@@ -291,20 +363,27 @@ export class AcpClientManager {
     } else {
       let launchArgs = [...this.config.args];
       if (this.dataDir && isDshAcpCommand(this.config)) {
-        const overlay = await buildDshLlmOverlay({
-          dataDir: this.dataDir,
-          targetProfile: resolveDshTargetProfile(this.config.args),
-        });
+        const overlay = await raceWithAbort(
+          buildDshLlmOverlay({
+            dataDir: this.dataDir,
+            targetProfile: resolveDshTargetProfile(this.config.args),
+          }),
+          signal,
+          abortMessage,
+        );
         this.activeOverlayHash = overlay.hash;
         if (overlay.overlayPath) {
           launchArgs = [...launchArgs, '--patch', overlay.overlayPath];
         }
       }
-      const spec = await resolveSpawnSpec(
-        this.config.command,
-        launchArgs,
-        this.config.fallbackCommands,
+      const spec = await raceWithAbort(
+        resolveSpawnSpec(this.config.command, launchArgs, this.config.fallbackCommands),
+        signal,
+        abortMessage,
       );
+      if (signal?.aborted) {
+        throw createAbortError(abortMessage);
+      }
       const child = spawn(spec.executable, spec.args, {
         stdio: ['pipe', 'pipe', 'pipe'],
         shell: false,
@@ -358,7 +437,22 @@ export class AcpClientManager {
         }
       });
 
+    let abortListener: (() => void) | undefined;
     try {
+      if (signal?.aborted) {
+        throw createAbortError(abortMessage);
+      }
+      if (signal) {
+        abortListener = () => {
+          if (!this.hasActiveSessions()) {
+            void this.resetConnection(conn);
+          }
+        };
+        signal.addEventListener('abort', abortListener, { once: true });
+        if (signal.aborted) {
+          abortListener();
+        }
+      }
       const init = await conn.agent.request(
         methods.agent.initialize,
         {
@@ -368,10 +462,16 @@ export class AcpClientManager {
         },
         signal ? { cancellationSignal: signal } : undefined,
       );
+      if (signal?.aborted) {
+        throw createAbortError(abortMessage);
+      }
       this.initResponse = init;
       return conn.agent;
     } catch (error) {
-      await this.resetConnection();
+      await this.resetConnection(conn);
+      if (signal?.aborted) {
+        throw createAbortError(abortMessage);
+      }
       const tail = this.getStderrTail();
       const suffix = tail ? `\n[stderr tail]\n${tail}` : '';
       throw new Error(
@@ -379,6 +479,10 @@ export class AcpClientManager {
           error instanceof Error ? error.message : String(error)
         }${suffix}`,
       );
+    } finally {
+      if (signal && abortListener) {
+        signal.removeEventListener('abort', abortListener);
+      }
     }
   }
 
@@ -559,7 +663,10 @@ export class AcpClientManager {
     this.child = undefined;
   }
 
-  async resetConnection(): Promise<void> {
+  async resetConnection(expectedConnection?: ClientConnection): Promise<void> {
+    if (expectedConnection !== undefined && this.connection !== expectedConnection) {
+      return;
+    }
     const conn = this.connection;
     const child = this.child;
     this.cleanupConnectionState('reset');

@@ -8,7 +8,11 @@ import {
   type SessionConfigOption,
 } from '@agentclientprotocol/sdk';
 import { describe, expect, it } from 'vitest';
-import { AcpAdapter } from '../src/server/adapters/acp-adapter.js';
+import {
+  AcpAdapter,
+  PROBE_CACHE_TIMEOUT_TTL_MS,
+} from '../src/server/adapters/acp-adapter.js';
+import { AcpClientManager } from '../src/server/adapters/acp-client.js';
 import { BUILTIN_AGENT_PRESETS } from '../src/server/config/presets.js';
 import type { AgentConfig, UsageInfo } from '../src/shared/types.js';
 
@@ -714,5 +718,286 @@ describe('AcpAdapter', () => {
     ]);
     expect(res.usage).toEqual(usageEvents[0]);
     await adapter.dispose();
+  });
+
+  it('aborts a hung ACP initialize, tears down the connection, and keeps later probes healthy', async () => {
+    let markInitializeStarted!: () => void;
+    const initializeStarted = new Promise<void>((resolve) => {
+      markInitializeStarted = resolve;
+    });
+    let markFirstClosed!: () => void;
+    const firstClosed = new Promise<void>((resolve) => {
+      markFirstClosed = resolve;
+    });
+    const hungApp = createAcpAgentApp({ name: 'mock-hung-init' })
+      .onConnect((conn) => {
+        void conn.closed.then(() => markFirstClosed());
+      })
+      .onRequest(methods.agent.initialize, async () => {
+        markInitializeStarted();
+        return await new Promise<never>(() => {});
+      });
+    const healthy = createMockDshLikeAgent();
+    let transportCalls = 0;
+    const adapter = new AcpAdapter(MOCK_CFG, async () => {
+      transportCalls += 1;
+      return { agentApp: transportCalls === 1 ? hungApp : healthy.app };
+    });
+
+    try {
+      const controller = new AbortController();
+      const probePromise = adapter.probe(path.resolve('.'), true, undefined, controller.signal);
+      await initializeStarted;
+      controller.abort();
+
+      const result = await probePromise;
+      expect(result.installed).toBe(true);
+      expect(result.connected).toBe(false);
+      expect(result.error).toMatch(/aborted/i);
+      expect(adapter.isConnected()).toBe(false);
+      await firstClosed;
+      expect(
+        adapter.hasFreshProbeCache(undefined, result.probedAt + PROBE_CACHE_TIMEOUT_TTL_MS - 1),
+      ).toBe(true);
+      expect(
+        adapter.hasFreshProbeCache(undefined, result.probedAt + PROBE_CACHE_TIMEOUT_TTL_MS),
+      ).toBe(false);
+
+      const second = await adapter.probe(path.resolve('.'), true);
+      expect(second.installed).toBe(true);
+      expect(second.connected).toBe(true);
+      expect(second.error).toBeUndefined();
+      expect(second.models).toHaveLength(2);
+      expect(transportCalls).toBe(2);
+    } finally {
+      await adapter.dispose();
+    }
+  });
+
+  it('ensureConnected rejects with AbortError and allows an immediate reconnect after aborting a hung initialize', async () => {
+    let markInitializeStarted!: () => void;
+    const initializeStarted = new Promise<void>((resolve) => {
+      markInitializeStarted = resolve;
+    });
+    const hungApp = createAcpAgentApp({ name: 'mock-hung-client-init' }).onRequest(
+      methods.agent.initialize,
+      async () => {
+        markInitializeStarted();
+        return await new Promise<never>(() => {});
+      },
+    );
+    const healthy = createMockDshLikeAgent();
+    let transportCalls = 0;
+    const client = new AcpClientManager(MOCK_CFG, async () => {
+      transportCalls += 1;
+      return { agentApp: transportCalls === 1 ? hungApp : healthy.app };
+    });
+
+    try {
+      const preAborted = new AbortController();
+      preAborted.abort();
+      await expect(client.ensureConnected(preAborted.signal)).rejects.toMatchObject({
+        name: 'AbortError',
+      });
+      expect(transportCalls).toBe(0);
+
+      const controller = new AbortController();
+      const first = client.ensureConnected(controller.signal);
+      await initializeStarted;
+      controller.abort();
+      await expect(first).rejects.toMatchObject({ name: 'AbortError' });
+      expect(client.isConnected()).toBe(false);
+
+      const ctx = await client.ensureConnected();
+      expect(ctx).toBeDefined();
+      expect(client.isConnected()).toBe(true);
+      expect(transportCalls).toBe(2);
+    } finally {
+      await client.dispose();
+    }
+  });
+
+  it('races callers awaiting an existing connection attempt against their AbortSignal', async () => {
+    let releaseFactory!: () => void;
+    const factoryGate = new Promise<void>((resolve) => {
+      releaseFactory = resolve;
+    });
+    const healthy = createMockDshLikeAgent();
+    let transportCalls = 0;
+    const client = new AcpClientManager(MOCK_CFG, async () => {
+      transportCalls += 1;
+      if (transportCalls === 1) {
+        await factoryGate;
+      }
+      return { agentApp: healthy.app };
+    });
+
+    try {
+      const owner = client.ensureConnected();
+      const controller = new AbortController();
+      const joiner = client.ensureConnected(controller.signal);
+      controller.abort();
+      await expect(joiner).rejects.toMatchObject({ name: 'AbortError' });
+      expect(transportCalls).toBe(1);
+
+      releaseFactory();
+      const ctx = await owner;
+      expect(ctx).toBeDefined();
+      expect(client.isConnected()).toBe(true);
+      expect(transportCalls).toBe(1);
+    } finally {
+      await client.dispose();
+    }
+  });
+
+  it('aborts a hung ACP session/new, resets the probe connection, and recovers on later probes', async () => {
+    let markSessionNewStarted!: () => void;
+    const sessionNewStarted = new Promise<void>((resolve) => {
+      markSessionNewStarted = resolve;
+    });
+    let markFirstClosed!: () => void;
+    const firstClosed = new Promise<void>((resolve) => {
+      markFirstClosed = resolve;
+    });
+    const hungSessionApp = createAcpAgentApp({ name: 'mock-hung-session' })
+      .onConnect((conn) => {
+        void conn.closed.then(() => markFirstClosed());
+      })
+      .onRequest(methods.agent.initialize, async () => ({
+        protocolVersion: PROTOCOL_VERSION,
+        agentInfo: { name: 'hung-session', version: '1.0.0' },
+        agentCapabilities: {},
+        authMethods: [],
+      }))
+      .onRequest(methods.agent.session.new, async () => {
+        markSessionNewStarted();
+        return await new Promise<never>(() => {});
+      });
+    const healthy = createMockDshLikeAgent();
+    let transportCalls = 0;
+    const adapter = new AcpAdapter(MOCK_CFG, async () => {
+      transportCalls += 1;
+      return { agentApp: transportCalls === 1 ? hungSessionApp : healthy.app };
+    });
+
+    try {
+      const controller = new AbortController();
+      const probePromise = adapter.probe(path.resolve('.'), true, undefined, controller.signal);
+      await sessionNewStarted;
+      controller.abort();
+
+      const result = await probePromise;
+      expect(result.installed).toBe(true);
+      expect(result.connected).toBe(false);
+      expect(result.error).toMatch(/aborted/i);
+      expect(adapter.isConnected()).toBe(false);
+      await firstClosed;
+
+      const second = await adapter.probe(path.resolve('.'), true);
+      expect(second.installed).toBe(true);
+      expect(second.connected).toBe(true);
+      expect(second.error).toBeUndefined();
+      expect(second.models).toHaveLength(2);
+      expect(transportCalls).toBe(2);
+    } finally {
+      await adapter.dispose();
+    }
+  });
+
+  it('does not reset the shared ACP connection when a probe aborts during an active task session', async () => {
+    let markPromptStarted!: () => void;
+    const promptStarted = new Promise<void>((resolve) => {
+      markPromptStarted = resolve;
+    });
+    let releasePrompt!: () => void;
+    const promptGate = new Promise<void>((resolve) => {
+      releasePrompt = resolve;
+    });
+    let markProbeSessionStarted!: () => void;
+    const probeSessionStarted = new Promise<void>((resolve) => {
+      markProbeSessionStarted = resolve;
+    });
+    let sessionCounter = 0;
+    const app = createAcpAgentApp({ name: 'mock-active-session' })
+      .onRequest(methods.agent.initialize, async () => ({
+        protocolVersion: PROTOCOL_VERSION,
+        agentInfo: { name: 'active-session', version: '1.0.0' },
+        agentCapabilities: { sessionCapabilities: { close: {}, resume: {} } },
+        authMethods: [],
+      }))
+      .onRequest(methods.agent.session.new, async () => {
+        sessionCounter += 1;
+        if (sessionCounter === 1) {
+          return { sessionId: 'ses_active_task' };
+        }
+        markProbeSessionStarted();
+        return await new Promise<never>(() => {});
+      })
+      .onRequest(methods.agent.session.close, async () => ({}))
+      .onRequest(methods.agent.session.prompt, async () => {
+        markPromptStarted();
+        await promptGate;
+        return { stopReason: 'end_turn' as const };
+      });
+    const adapter = new AcpAdapter(MOCK_CFG, async () => ({ agentApp: app }));
+
+    try {
+      const turnPromise = adapter.runTurn(
+        { cwd: path.resolve('.'), prompt: 'keep running' },
+        { onPermissionRequest: async () => 'allow' },
+      );
+      await promptStarted;
+
+      const controller = new AbortController();
+      const probePromise = adapter.probe(path.resolve('.'), true, undefined, controller.signal);
+      await probeSessionStarted;
+      controller.abort();
+
+      const probeResult = await probePromise;
+      expect(probeResult.installed).toBe(true);
+      expect(probeResult.error).toMatch(/aborted/i);
+      expect(adapter.isConnected()).toBe(true);
+
+      releasePrompt();
+      const turnResult = await turnPromise;
+      expect(turnResult.stopReason).toBe('end_turn');
+      expect(turnResult.sessionId).toBe('ses_active_task');
+      expect(adapter.isConnected()).toBe(true);
+    } finally {
+      await adapter.dispose();
+    }
+  });
+
+  it('keeps detected executable info and uses the short timeout TTL when a probe is aborted', async () => {
+    const adapter = new AcpAdapter({
+      id: 'node-hung-acp',
+      name: 'Node Hung ACP',
+      protocol: 'acp',
+      command: process.execPath,
+      args: ['-e', 'setInterval(() => {}, 1000)'],
+      enabled: true,
+    });
+
+    try {
+      const controller = new AbortController();
+      const probePromise = adapter.probe(path.resolve('.'), true, undefined, controller.signal);
+      setTimeout(() => controller.abort(), 150);
+      const result = await probePromise;
+      expect(result.installed).toBe(true);
+      expect(result.resolvedExecutable).toBeTruthy();
+      expect(result.error).toMatch(/aborted/i);
+      expect(adapter.getKnownInstallInfo()).toEqual({
+        installed: true,
+        resolvedExecutable: result.resolvedExecutable,
+      });
+      expect(
+        adapter.hasFreshProbeCache(undefined, result.probedAt + PROBE_CACHE_TIMEOUT_TTL_MS - 1),
+      ).toBe(true);
+      expect(
+        adapter.hasFreshProbeCache(undefined, result.probedAt + PROBE_CACHE_TIMEOUT_TTL_MS),
+      ).toBe(false);
+    } finally {
+      await adapter.dispose();
+    }
   });
 });

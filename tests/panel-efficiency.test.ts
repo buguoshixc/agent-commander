@@ -16,7 +16,11 @@ import {
   PROBE_CACHE_NEGATIVE_TTL_MS,
 } from '../src/server/adapters/acp-adapter.js';
 import { CliAdapter } from '../src/server/adapters/cli-adapter.js';
-import { AdapterRegistry } from '../src/server/adapters/registry.js';
+import {
+  AdapterRegistry,
+  PROBE_CACHE_TIMEOUT_TTL_MS,
+  PROBE_TIMEOUT_MS,
+} from '../src/server/adapters/registry.js';
 import type {
   AdapterProbeResult,
   AdapterTurnCallbacks,
@@ -117,6 +121,7 @@ interface ProbeCall {
   cwd?: string;
   force?: boolean;
   preferredModel?: string;
+  signal?: AbortSignal;
 }
 
 class MockAdapter implements ExternalAgentAdapter {
@@ -129,6 +134,8 @@ class MockAdapter implements ExternalAgentAdapter {
     request: AdapterTurnRequest,
     callbacks: AdapterTurnCallbacks,
   ) => Promise<AdapterTurnResult>;
+  knownInstallInfo?: { installed: boolean; resolvedExecutable?: string };
+  cachedProbe?: AdapterProbeResult;
 
   constructor(config: AgentConfig) {
     this.config = config;
@@ -138,8 +145,21 @@ class MockAdapter implements ExternalAgentAdapter {
     return true;
   }
 
-  async probe(cwd?: string, force?: boolean, preferredModel?: string): Promise<AdapterProbeResult> {
-    const call: ProbeCall = { cwd, force, preferredModel };
+  getCachedProbe(): AdapterProbeResult | undefined {
+    return this.cachedProbe;
+  }
+
+  getKnownInstallInfo(): { installed: boolean; resolvedExecutable?: string } | undefined {
+    return this.knownInstallInfo;
+  }
+
+  async probe(
+    cwd?: string,
+    force?: boolean,
+    preferredModel?: string,
+    signal?: AbortSignal,
+  ): Promise<AdapterProbeResult> {
+    const call: ProbeCall = { cwd, force, preferredModel, signal };
     this.probeCalls.push(call);
     this.activeProbes += 1;
     this.maxActiveProbes = Math.max(this.maxActiveProbes, this.activeProbes);
@@ -588,11 +608,206 @@ describe('AdapterRegistry probing efficiency', () => {
     cleanups.push(() => registry.dispose());
 
     const pending = registry.listRuntimeInfo();
-    await vi.advanceTimersByTimeAsync(10_000);
+    await vi.advanceTimersByTimeAsync(PROBE_TIMEOUT_MS);
     const infos = await pending;
     expect(infos[0]?.probeError).toContain('timed out');
     expect(infos[0]?.installed).toBe(false);
     expect(registry.isProbing()).toBe(false);
+  });
+
+  it('does not count probe queue wait time toward PROBE_TIMEOUT_MS', async () => {
+    vi.useFakeTimers();
+    const agents = Array.from({ length: 5 }, (_v, i) => makeAgent(`queued-${i}`));
+    let activeProbes = 0;
+    let maxActiveProbes = 0;
+    const waveDuration = Math.floor(PROBE_TIMEOUT_MS * 0.8);
+    const registry = new AdapterRegistry(createFakeConfigStore(agents), (cfg) => {
+      const adapter = new MockAdapter(cfg);
+      adapter.probeHandler = async () => {
+        activeProbes += 1;
+        maxActiveProbes = Math.max(maxActiveProbes, activeProbes);
+        try {
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, waveDuration);
+          });
+          return makeProbeResult(cfg.id);
+        } finally {
+          activeProbes -= 1;
+        }
+      };
+      return adapter;
+    });
+    cleanups.push(() => registry.dispose());
+
+    const pending = registry.listRuntimeInfo();
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(waveDuration);
+    await vi.advanceTimersByTimeAsync(waveDuration);
+    const infos = await pending;
+
+    expect(infos).toHaveLength(5);
+    expect(infos.every((info) => info.installed && !info.probeError)).toBe(true);
+    expect(maxActiveProbes).toBe(4);
+  });
+
+  it('aborts timed-out probes, preserves known install info, and retries after the short timeout TTL', async () => {
+    vi.useFakeTimers();
+    const agent = makeAgent('known-install');
+    const adapter = new MockAdapter(agent);
+    adapter.knownInstallInfo = { installed: true, resolvedExecutable: '/mock/dsh.exe' };
+    let probeCount = 0;
+    adapter.probeHandler = () => {
+      probeCount += 1;
+      if (probeCount === 1) {
+        return new Promise<AdapterProbeResult>(() => {});
+      }
+      return Promise.resolve(makeProbeResult(agent.id));
+    };
+    const registry = new AdapterRegistry(createFakeConfigStore([agent]), () => adapter);
+    cleanups.push(() => registry.dispose());
+
+    const pending = registry.listRuntimeInfo();
+    await vi.advanceTimersByTimeAsync(PROBE_TIMEOUT_MS);
+    const infos = await pending;
+    expect(infos[0]?.probeError).toContain('timed out');
+    expect(infos[0]?.installed).toBe(true);
+    expect(infos[0]?.resolvedExecutable).toBe('/mock/dsh.exe');
+    expect(adapter.probeCalls).toHaveLength(1);
+    expect(adapter.probeCalls[0]?.signal?.aborted).toBe(true);
+    expect(registry.isProbing()).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(PROBE_CACHE_TIMEOUT_TTL_MS - 1);
+    const cached = await registry.listRuntimeInfo();
+    expect(adapter.probeCalls).toHaveLength(1);
+    expect(cached[0]?.installed).toBe(true);
+    expect(cached[0]?.resolvedExecutable).toBe('/mock/dsh.exe');
+
+    await vi.advanceTimersByTimeAsync(1);
+    const recovered = await registry.listRuntimeInfo();
+    expect(adapter.probeCalls).toHaveLength(2);
+    expect(recovered[0]?.installed).toBe(true);
+    expect(recovered[0]?.probeError).toBeUndefined();
+  });
+
+  it('expires unknown-install timeout failures after the short timeout TTL', async () => {
+    vi.useFakeTimers();
+    const agent = makeAgent('unknown-hung');
+    const adapter = new MockAdapter(agent);
+    let calls = 0;
+    adapter.probeHandler = () => {
+      calls += 1;
+      if (calls === 1) {
+        return new Promise<AdapterProbeResult>(() => {});
+      }
+      return Promise.resolve(makeProbeResult(agent.id));
+    };
+    const registry = new AdapterRegistry(createFakeConfigStore([agent]), () => adapter);
+    cleanups.push(() => registry.dispose());
+
+    const pending = registry.listRuntimeInfo();
+    await vi.advanceTimersByTimeAsync(PROBE_TIMEOUT_MS);
+    const timedOut = await pending;
+    expect(timedOut[0]?.installed).toBe(false);
+    expect(timedOut[0]?.probeError).toContain('timed out');
+
+    await vi.advanceTimersByTimeAsync(PROBE_CACHE_TIMEOUT_TTL_MS - 1);
+    await registry.listRuntimeInfo();
+    expect(adapter.probeCalls).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(1);
+    const recovered = await registry.listRuntimeInfo();
+    expect(adapter.probeCalls).toHaveLength(2);
+    expect(recovered[0]?.installed).toBe(true);
+  });
+
+  it('preserves installed state from cached probes and previous results on failure', async () => {
+    vi.useFakeTimers();
+    const cachedAgent = makeAgent('cached-install');
+    const cachedAdapter = new MockAdapter(cachedAgent);
+    cachedAdapter.cachedProbe = makeProbeResult(cachedAgent.id, {
+      resolvedExecutable: '/mock/cached',
+    });
+    cachedAdapter.probeHandler = () => new Promise<AdapterProbeResult>(() => {});
+    const cachedRegistry = new AdapterRegistry(
+      createFakeConfigStore([cachedAgent]),
+      () => cachedAdapter,
+    );
+    cleanups.push(() => cachedRegistry.dispose());
+
+    const cachedPending = cachedRegistry.listRuntimeInfo();
+    await vi.advanceTimersByTimeAsync(PROBE_TIMEOUT_MS);
+    const cachedInfos = await cachedPending;
+    const cachedInfo = cachedInfos[0];
+    expect(cachedInfo?.probeError).toContain('timed out');
+    expect(cachedInfo?.installed).toBe(true);
+    expect(cachedInfo?.resolvedExecutable).toBe('/mock/cached');
+
+    const prevAgent = makeAgent('prev-install');
+    const prevAdapter = new MockAdapter(prevAgent);
+    let prevCalls = 0;
+    prevAdapter.probeHandler = () => {
+      prevCalls += 1;
+      if (prevCalls === 1) {
+        return Promise.resolve(
+          makeProbeResult(prevAgent.id, { resolvedExecutable: '/mock/prev' }),
+        );
+      }
+      return new Promise<AdapterProbeResult>(() => {});
+    };
+    const prevRegistry = new AdapterRegistry(
+      createFakeConfigStore([prevAgent]),
+      () => prevAdapter,
+    );
+    cleanups.push(() => prevRegistry.dispose());
+
+    const healthyInfos = await prevRegistry.listRuntimeInfo();
+    expect(healthyInfos[0]?.installed).toBe(true);
+    const prevPending = prevRegistry.listRuntimeInfo({ forceProbe: true });
+    await vi.advanceTimersByTimeAsync(PROBE_TIMEOUT_MS);
+    const prevInfos = await prevPending;
+    const prevInfo = prevInfos[0];
+    expect(prevInfo?.probeError).toContain('timed out');
+    expect(prevInfo?.installed).toBe(true);
+    expect(prevInfo?.resolvedExecutable).toBe('/mock/prev');
+  });
+
+  it('backfills late healthy settlements after timeout and notifies listeners', async () => {
+    vi.useFakeTimers();
+    const agent = makeAgent('late-healthy');
+    const adapter = new MockAdapter(agent);
+    let resolveLate!: (result: AdapterProbeResult) => void;
+    adapter.probeHandler = () =>
+      new Promise<AdapterProbeResult>((resolve) => {
+        resolveLate = resolve;
+      });
+    const registry = new AdapterRegistry(createFakeConfigStore([agent]), () => adapter);
+    cleanups.push(() => registry.dispose());
+    const listener = vi.fn();
+    registry.onProbeUpdate(listener);
+
+    const pending = registry.listRuntimeInfo();
+    await vi.advanceTimersByTimeAsync(PROBE_TIMEOUT_MS);
+    const timedOut = await pending;
+    expect(timedOut[0]?.probeError).toContain('timed out');
+    expect(adapter.probeCalls[0]?.signal?.aborted).toBe(true);
+    expect(registry.getProbeRevision()).toBe(1);
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    const lateResult = makeProbeResult(agent.id, {
+      models: [{ value: 'late-model', name: 'Late Model' }],
+      probedAt: Date.now(),
+    });
+    resolveLate(lateResult);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(registry.getProbeRevision()).toBe(2);
+    expect(listener).toHaveBeenCalledTimes(2);
+
+    const cached = await registry.listRuntimeInfo();
+    expect(adapter.probeCalls).toHaveLength(1);
+    expect(cached[0]?.installed).toBe(true);
+    expect(cached[0]?.probeError).toBeUndefined();
+    expect(cached[0]?.models).toEqual([{ value: 'late-model', name: 'Late Model' }]);
   });
 });
 
