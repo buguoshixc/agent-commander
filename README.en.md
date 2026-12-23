@@ -1,6 +1,6 @@
 # Agent Commander
 
-English | [简体中文](./README.md)
+English | [简体中文](./README.md) | [QQ Group](#community)
 
 An MCP server/app shipped as an **Antigravity plugin** and a **Qoder / Qoder CN plugin**. It orchestrates external coding agents (DeepSeek Harness / DSH, Qoder Desktop, Qoder CLI, Claude Code, Codex, Gemini CLI, CodeBuddy, Qwen Code, Kimi CLI, Cursor Agent, GitHub Copilot CLI, OpenCode, Kiro, Junie, Goose, Auggie, Mistral Vibe, Cline, Factory Droid, Amp, Devin, OpenHands, Aider, Continue, Crush, Trae Agent, and more — 43 built-in presets including ACP, CLI, and an internal host subagent) from the host agent as commander, with tiered permissions, Git worktree isolation, multi-node workflow orchestration, and a unified control panel.
 
@@ -369,3 +369,9 @@ npm run smoke:dsh         # Run end-to-end ACP smoke test against a local dsh in
 npm run smoke:qoder       # Run the Qoder MCP Apps protocol smoke test against dist/qoder-plugin/
 npm run smoke:powertools  # Run the Powertools Companion Adapter v1 smoke test
 ```
+
+## Community
+
+Welcome to join the Agent Commander QQ Group (Group ID: `172400725`) for usage tips, plugin setup, and feedback:
+
+<img src="./docs/assets/qq-group-qrcode.jpg" alt="Agent Commander QQ Group QR Code (Group ID: 172400725)" width="260" />

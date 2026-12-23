@@ -1,6 +1,6 @@
 # Agent Commander
 
-简体中文 | [English](./README.en.md)
+简体中文 | [English](./README.en.md) | [QQ 交流群](#交流群)
 
 这是一个同时以 **Antigravity 插件**和 **Qoder / Qoder CN 插件**形式分发的 MCP 服务/应用：以宿主 Agent 作为**总指挥官（Commander）**，统筹并调度外部编码 Agent（DSH、Qoder 桌面端、Qoder CLI、Claude Code、Codex、Gemini CLI、CodeBuddy、Qwen Code、Kimi CLI、Cursor Agent、GitHub Copilot CLI、OpenCode、Kiro、Junie、Goose、Auggie、Mistral Vibe、Cline、Factory Droid、Amp、Devin、OpenHands、Aider、Continue、Crush、Trae Agent 等，内置 43 个 ACP / CLI / 宿主子代理预设），提供分级权限管控、Git Worktree 隔离、多节点工作流编排以及统一的可视化控制面板。
 
@@ -369,3 +369,9 @@ npm run smoke:dsh            # 针对本地 dsh 运行端到端 ACP 冒烟测试
 npm run smoke:qoder          # 针对 dist/qoder-plugin/ 运行 Qoder MCP Apps 协议冒烟测试
 npm run smoke:powertools     # 针对伴生适配器包运行 Companion Protocol v1 冒烟测试
 ```
+
+## 交流群
+
+欢迎加入 Agent Commander QQ 交流群（群号：`172400725`），交流使用经验、插件配置与问题反馈：
+
+<img src="./docs/assets/qq-group-qrcode.jpg" alt="Agent Commander QQ 交流群二维码（群号：172400725）" width="260" />
