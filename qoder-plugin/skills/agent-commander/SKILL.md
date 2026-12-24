@@ -41,7 +41,10 @@ By default (`toolProfile: "compact"`), the server exposes **10 flat model-visibl
 ## Commander Role & Division of Labor
 
 1. Call `list_agents({ cwd? })` before starting implementation work to read `commanderEnabled`,
-   `defaultPermission`, `defaultAgentId`, `autoWorktree`, `toolProfile`, available workers with
+   `defaultPermission`, `enforceSettingsPermission` (when `true`, tasks/workflows lock to
+   `defaultPermission` and ignore lower per-task `permission` overrides), `defaultAgentId`,
+   `autoWorktree`, `toolProfile`, `scheduling` (`defaultTaskTimeoutMs`, `maxTaskTimeoutMs`,
+   `defaultIdleTimeoutMs`, `perAgentIdleTimeoutMs`), available workers with
    live `models` / `reasoningOptions` / compact `quotaStatus`, `unavailableCount`, active tasks,
    and `pendingApprovals`. Avoid `blocked` agents unless the user explicitly overrides, and inform
    the user when an agent is in `warning` / `exceeded` state.
@@ -68,8 +71,9 @@ By default (`toolProfile: "compact"`), the server exposes **10 flat model-visibl
 
 ## 2. Single Task & Long-Running Tasks
 
-1. Call `dispatch_task({ prompt, cwd, agentId?, model?, reasoningEffort?, sessionId?, permission?, isolation?, waitMs?, priority?, timeoutMs?, ignoreQuota?, worktreeOptions? })`
-   with an absolute `cwd` and explicit acceptance criteria.
+1. Call `dispatch_task({ prompt, cwd, agentId?, model?, reasoningEffort?, sessionId?, permission?, isolation?, waitMs?, priority?, timeoutMs?, idleTimeoutMs?, ignoreQuota?, worktreeOptions? })`
+   with an absolute `cwd` and explicit acceptance criteria (`timeoutMs` is bounded by
+   `scheduling.maxTaskTimeoutMs` when set; `idleTimeoutMs` overrides the no-output watchdog and `0` disables it).
 2. Short tasks return `status: "completed"` with `outputText` and `changedFiles` within `waitMs`
    (default `120000`).
 3. Long tasks return `status: "running"` or `"queued"` (global/per-agent concurrency slot, priority

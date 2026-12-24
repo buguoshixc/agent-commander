@@ -1771,6 +1771,46 @@ document.addEventListener('click', (event) => {
     return;
   }
 
+  if (action === 'toggle-enforce-permission') {
+    if (!currentState) return;
+    const nextVal = !currentState.settings.enforceSettingsPermission;
+    void runAction(async () => {
+      const sc = await callServer('app_update_settings', {
+        enforceSettingsPermission: nextVal,
+        ...usageQueryArgs(),
+      });
+      if (sc) {
+        applyPayload(sc);
+        setToast(
+          nextVal
+            ? `已开启「强制遵循 Settings 权限」：始终使用 ${currentState?.settings.defaultPermission ?? ''}`
+            : '已关闭「强制遵循 Settings 权限」：恢复按任务参数覆盖',
+        );
+      }
+    });
+    return;
+  }
+
+  if (action === 'fill-timeout-preset') {
+    const fieldName = target.dataset.field;
+    const presetValue = target.dataset.value ?? '';
+    if (!fieldName) return;
+    const form = target.closest('form');
+    if (!form) return;
+    const input = form.querySelector<HTMLInputElement>(`input[name="${CSS.escape(fieldName)}"]`);
+    if (input) {
+      input.value = presetValue;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    const group = target.closest('.ac-timeout-presets');
+    if (group) {
+      group.querySelectorAll<HTMLButtonElement>('.ac-timeout-preset-btn').forEach((btn) => {
+        btn.classList.toggle('is-active', (btn.dataset.value ?? '') === presetValue);
+      });
+    }
+    return;
+  }
+
   if (action === 'toggle-worktree') {
     if (!currentState) return;
     const nextVal = !currentState.settings.autoWorktree;

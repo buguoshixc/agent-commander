@@ -260,6 +260,51 @@ describe('ConfigStore scheduling', () => {
     expect(store.getSettings().scheduling).toBeUndefined();
     expect(store.getSchedulingSettings()).toEqual(DEFAULT_SCHEDULING_SETTINGS);
   });
+
+  it('persists enforceSettingsPermission, maxTaskTimeoutMs, defaultIdleTimeoutMs, and perAgentIdleTimeoutMs', async () => {
+    const dir = await makeTempDir();
+    const store = new ConfigStore(dir);
+    await store.load();
+    expect(store.getSettings().enforceSettingsPermission).toBe(false);
+
+    await store.updateSettings({
+      defaultPermission: 'full-access',
+      enforceSettingsPermission: true,
+    });
+    await store.updateSchedulingSettings({
+      defaultTaskTimeoutMs: 7_200_000,
+      maxTaskTimeoutMs: 14_400_000,
+      defaultIdleTimeoutMs: 900_000,
+      perAgentIdleTimeoutMs: { dsh: 0, 'claude-cli': 1_800_000 },
+    });
+
+    await expect(
+      store.updateSchedulingSettings({
+        defaultTaskTimeoutMs: 20_000_000,
+      }),
+    ).rejects.toThrow(/cannot exceed maxTaskTimeoutMs/i);
+
+    const reloaded = new ConfigStore(dir);
+    const loaded = await reloaded.load();
+    expect(loaded.enforceSettingsPermission).toBe(true);
+    expect(loaded.scheduling?.maxTaskTimeoutMs).toBe(14_400_000);
+    expect(loaded.scheduling?.defaultIdleTimeoutMs).toBe(900_000);
+    expect(loaded.scheduling?.perAgentIdleTimeoutMs).toEqual({
+      dsh: 0,
+      'claude-cli': 1_800_000,
+    });
+
+    // Clearing individual agent idle timeout and global ceiling via null
+    await reloaded.updateSchedulingSettings({
+      maxTaskTimeoutMs: null,
+      defaultIdleTimeoutMs: null,
+      perAgentIdleTimeoutMs: { 'claude-cli': null },
+    });
+    const afterClear = reloaded.getSchedulingSettings();
+    expect(afterClear.maxTaskTimeoutMs).toBeUndefined();
+    expect(afterClear.defaultIdleTimeoutMs).toBeUndefined();
+    expect(afterClear.perAgentIdleTimeoutMs).toEqual({ dsh: 0 });
+  });
 });
 
 describe('ConfigStore builtin preset merge', () => {

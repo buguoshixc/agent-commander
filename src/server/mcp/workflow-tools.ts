@@ -51,6 +51,7 @@ export const WorkflowNodeInputSchema = z.object({
   permission: PermissionTierInputSchema.optional(),
   priority: z.number().int().optional(),
   timeoutMs: z.number().int().min(1).optional(),
+  idleTimeoutMs: z.number().int().min(0).optional(),
   maxRetries: z.number().int().min(0).optional(),
   fallbackChain: z.array(FallbackTargetInputSchema).optional(),
   gatePrompt: z.string().optional(),
@@ -62,6 +63,7 @@ const MakerConfigInputSchema = z.object({
   reasoningEffort: z.string().optional(),
   permission: PermissionTierInputSchema.optional(),
   timeoutMs: z.number().int().min(1).optional(),
+  idleTimeoutMs: z.number().int().min(0).optional(),
   maxRetries: z.number().int().min(0).optional(),
   fallbackChain: z.array(FallbackTargetInputSchema).optional(),
 });
@@ -72,6 +74,7 @@ const CheckerConfigInputSchema = z.object({
   reasoningEffort: z.string().optional(),
   criteria: z.string().optional(),
   timeoutMs: z.number().int().min(1).optional(),
+  idleTimeoutMs: z.number().int().min(0).optional(),
   maxRetries: z.number().int().min(0).optional(),
   fallbackChain: z.array(FallbackTargetInputSchema).optional(),
 });
@@ -94,6 +97,7 @@ const BestOfNCandidateInputSchema = z.object({
   reasoningEffort: z.string().optional(),
   permission: PermissionTierInputSchema.optional(),
   timeoutMs: z.number().int().min(1).optional(),
+  idleTimeoutMs: z.number().int().min(0).optional(),
   maxRetries: z.number().int().min(0).optional(),
   fallbackChain: z.array(FallbackTargetInputSchema).optional(),
 });
@@ -121,6 +125,7 @@ const MapReduceMapAgentInputSchema = z.object({
   permission: PermissionTierInputSchema.optional(),
   workspaceMode: z.enum(['isolated', 'inherit', 'integrate', 'none']).optional(),
   timeoutMs: z.number().int().min(1).optional(),
+  idleTimeoutMs: z.number().int().min(0).optional(),
   maxRetries: z.number().int().min(0).optional(),
   fallbackChain: z.array(FallbackTargetInputSchema).optional(),
 });
@@ -132,6 +137,7 @@ const MapReduceReduceAgentInputSchema = z.object({
   permission: PermissionTierInputSchema.optional(),
   workspaceMode: z.enum(['none', 'integrate']).optional(),
   timeoutMs: z.number().int().min(1).optional(),
+  idleTimeoutMs: z.number().int().min(0).optional(),
   maxRetries: z.number().int().min(0).optional(),
   fallbackChain: z.array(FallbackTargetInputSchema).optional(),
 });
@@ -298,6 +304,12 @@ export const AppUpdateSchedulingInputSchema = z.object({
   rpmBackoffEnabled: z.boolean().optional(),
   rpmBackoffMaxWaitMs: z.number().finite().min(0).optional(),
   defaultTaskTimeoutMs: z.number().finite().min(0).nullable().optional(),
+  maxTaskTimeoutMs: z.number().finite().min(0).nullable().optional(),
+  defaultIdleTimeoutMs: z.number().finite().min(0).nullable().optional(),
+  perAgentIdleTimeoutMs: z
+    .record(z.string(), z.number().finite().min(0).nullable())
+    .nullable()
+    .optional(),
   fallbackChains: z.record(z.string(), z.array(FallbackTargetInputSchema)).optional(),
   usageRange: UsageTimeRangeInputSchema.optional(),
   includeUsage: z.boolean().optional(),
@@ -342,6 +354,7 @@ function compactNodeForModel(node: WorkflowNode): Record<string, unknown> {
     permission: node.permission,
     priority: node.priority,
     timeoutMs: node.timeoutMs,
+    idleTimeoutMs: node.idleTimeoutMs,
     maxRetries: node.maxRetries,
     taskId: node.taskId,
     attemptTaskIds: node.attemptTaskIds,
@@ -1005,6 +1018,15 @@ export function registerWorkflowMcpTools(
       }
       if (schedule.defaultTaskTimeoutMs !== undefined) {
         patch.defaultTaskTimeoutMs = schedule.defaultTaskTimeoutMs;
+      }
+      if (schedule.maxTaskTimeoutMs !== undefined) {
+        patch.maxTaskTimeoutMs = schedule.maxTaskTimeoutMs;
+      }
+      if (schedule.defaultIdleTimeoutMs !== undefined) {
+        patch.defaultIdleTimeoutMs = schedule.defaultIdleTimeoutMs;
+      }
+      if (schedule.perAgentIdleTimeoutMs !== undefined) {
+        patch.perAgentIdleTimeoutMs = schedule.perAgentIdleTimeoutMs;
       }
       if (schedule.fallbackChains !== undefined) {
         patch.fallbackChains = schedule.fallbackChains;

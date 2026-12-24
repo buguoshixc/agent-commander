@@ -104,11 +104,20 @@ export const SchedulingSettingsSchema = z.object({
   rpmBackoffEnabled: z.boolean().default(true),
   rpmBackoffMaxWaitMs: nonNegativeFiniteNumber.default(65_000),
   defaultTaskTimeoutMs: nonNegativeFiniteNumber.optional(),
+  maxTaskTimeoutMs: nonNegativeFiniteNumber.optional(),
+  defaultIdleTimeoutMs: nonNegativeFiniteNumber.optional(),
+  perAgentIdleTimeoutMs: z.record(z.string(), nonNegativeFiniteNumber).optional(),
   fallbackChains: z.record(z.string(), z.array(FallbackTargetSchema)).optional(),
 });
 
-export type SchedulingSettingsPatch = Omit<Partial<SchedulingSettings>, 'defaultTaskTimeoutMs'> & {
+export type SchedulingSettingsPatch = Omit<
+  Partial<SchedulingSettings>,
+  'defaultTaskTimeoutMs' | 'maxTaskTimeoutMs' | 'defaultIdleTimeoutMs' | 'perAgentIdleTimeoutMs'
+> & {
   defaultTaskTimeoutMs?: number | null;
+  maxTaskTimeoutMs?: number | null;
+  defaultIdleTimeoutMs?: number | null;
+  perAgentIdleTimeoutMs?: Record<string, number | null> | null;
 };
 
 export const WorktreeDefaultsConfigSchema = z.object({
@@ -127,6 +136,7 @@ export const ToolProfileSchema = z.enum(['compact', 'full']);
 const CommanderSettingsSchema = z.object({
   commanderEnabled: z.boolean().default(true),
   defaultPermission: z.enum(['read-only', 'workspace-write', 'full-access']).default('workspace-write'),
+  enforceSettingsPermission: z.boolean().default(false),
   defaultAgentId: z.string().min(1).default('dsh'),
   defaultModel: z.string().optional(),
   defaultReasoningEffort: z.string().optional(),
@@ -330,6 +340,7 @@ export function createDefaultSettings(): CommanderSettings {
   return {
     commanderEnabled: true,
     defaultPermission: 'workspace-write',
+    enforceSettingsPermission: false,
     defaultAgentId: 'dsh',
     autoWorktree: true,
     defaultWaitMs: 120000,
@@ -455,6 +466,7 @@ function mergeAgentsWithBuiltins(savedAgents: AgentConfig[]): AgentConfig[] {
 export interface SettingsUpdatePatch {
   commanderEnabled?: boolean;
   defaultPermission?: PermissionTier;
+  enforceSettingsPermission?: boolean;
   defaultAgentId?: string;
   defaultModel?: string | null;
   defaultReasoningEffort?: string | null;
@@ -491,6 +503,36 @@ function mergeSchedulingSettings(
     const defaultTaskTimeoutMs = patch.defaultTaskTimeoutMs ?? base.defaultTaskTimeoutMs;
     if (defaultTaskTimeoutMs !== undefined) {
       merged.defaultTaskTimeoutMs = defaultTaskTimeoutMs;
+    }
+  }
+
+  if (patch.maxTaskTimeoutMs !== null) {
+    const maxTaskTimeoutMs = patch.maxTaskTimeoutMs ?? base.maxTaskTimeoutMs;
+    if (maxTaskTimeoutMs !== undefined) {
+      merged.maxTaskTimeoutMs = maxTaskTimeoutMs;
+    }
+  }
+
+  if (patch.defaultIdleTimeoutMs !== null) {
+    const defaultIdleTimeoutMs = patch.defaultIdleTimeoutMs ?? base.defaultIdleTimeoutMs;
+    if (defaultIdleTimeoutMs !== undefined) {
+      merged.defaultIdleTimeoutMs = defaultIdleTimeoutMs;
+    }
+  }
+
+  if (patch.perAgentIdleTimeoutMs === null) {
+    // Explicitly cleared
+  } else if (patch.perAgentIdleTimeoutMs !== undefined || base.perAgentIdleTimeoutMs !== undefined) {
+    const nextIdle: Record<string, number> = { ...(base.perAgentIdleTimeoutMs ?? {}) };
+    for (const [key, value] of Object.entries(patch.perAgentIdleTimeoutMs ?? {})) {
+      if (value === null) {
+        delete nextIdle[key];
+      } else {
+        nextIdle[key] = value;
+      }
+    }
+    if (Object.keys(nextIdle).length > 0) {
+      merged.perAgentIdleTimeoutMs = nextIdle;
     }
   }
 
@@ -586,6 +628,17 @@ export class ConfigStore {
             mergeSchedulingSettings(this.settings.scheduling ?? DEFAULT_SCHEDULING_SETTINGS, patch.scheduling),
           )
         : this.settings.scheduling;
+    if (
+      scheduling?.defaultTaskTimeoutMs !== undefined &&
+      scheduling.defaultTaskTimeoutMs > 0 &&
+      scheduling.maxTaskTimeoutMs !== undefined &&
+      scheduling.maxTaskTimeoutMs > 0 &&
+      scheduling.defaultTaskTimeoutMs > scheduling.maxTaskTimeoutMs
+    ) {
+      throw new Error(
+        `defaultTaskTimeoutMs (${scheduling.defaultTaskTimeoutMs}ms) cannot exceed maxTaskTimeoutMs (${scheduling.maxTaskTimeoutMs}ms).`,
+      );
+    }
     const nextAgents = this.settings.agents.map((agent) => cloneAgentConfig(agent));
     const previousDefaultAgentId = this.settings.defaultAgentId;
     const nextDefaultAgentId = patch.defaultAgentId ?? previousDefaultAgentId;
@@ -594,6 +647,9 @@ export class ConfigStore {
       ...(scheduling !== undefined ? { scheduling } : {}),
       ...(patch.commanderEnabled !== undefined ? { commanderEnabled: patch.commanderEnabled } : {}),
       ...(patch.defaultPermission !== undefined ? { defaultPermission: patch.defaultPermission } : {}),
+      ...(patch.enforceSettingsPermission !== undefined
+        ? { enforceSettingsPermission: patch.enforceSettingsPermission }
+        : {}),
       ...(patch.defaultAgentId !== undefined ? { defaultAgentId: patch.defaultAgentId } : {}),
       ...(patch.autoWorktree !== undefined ? { autoWorktree: patch.autoWorktree } : {}),
       ...(patch.defaultWaitMs !== undefined

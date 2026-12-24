@@ -115,6 +115,7 @@ export interface AgentRuntimeInfo {
 export interface CommanderSettings {
   commanderEnabled: boolean;
   defaultPermission: PermissionTier;
+  enforceSettingsPermission?: boolean;
   defaultAgentId: string;
   defaultModel?: string;
   defaultReasoningEffort?: string;
@@ -401,6 +402,7 @@ export interface TaskRecord {
   maxAttempts?: number;
   fallbackHistory?: Array<{ agentId: string; model?: string; error: string; timestamp?: number }>;
   timeoutMs?: number;
+  idleTimeoutMs?: number;
   interruptedByRestart?: boolean;
   deniedByApproval?: boolean;
   hostHandoff?: HostHandoff;
@@ -451,6 +453,7 @@ export interface TaskIndexEntry {
   maxAttempts?: number;
   fallbackHistory?: TaskRecord['fallbackHistory'];
   timeoutMs?: number;
+  idleTimeoutMs?: number;
   interruptedByRestart?: boolean;
   deniedByApproval?: boolean;
   hostHandoff?: HostHandoff;
@@ -506,6 +509,9 @@ export interface SchedulingSettings {
   rpmBackoffEnabled: boolean;
   rpmBackoffMaxWaitMs: number;
   defaultTaskTimeoutMs?: number;
+  maxTaskTimeoutMs?: number;
+  defaultIdleTimeoutMs?: number;
+  perAgentIdleTimeoutMs?: Record<string, number>;
   fallbackChains?: Record<string, FallbackTarget[]>;
 }
 
@@ -584,6 +590,7 @@ export interface WorkflowNode {
   permission?: PermissionTier;
   priority?: number;
   timeoutMs?: number;
+  idleTimeoutMs?: number;
   maxRetries?: number;
   fallbackChain?: FallbackTarget[];
   status: WorkflowNodeStatus;

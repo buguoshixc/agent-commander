@@ -37,8 +37,8 @@ By default (`toolProfile: "compact"`), the server exposes **10 flat model-visibl
 
 ## 1. Inspect Capabilities, Routing & Usage
 1. Call `list_agents({ cwd? })` to read:
-   - `commanderEnabled`, `defaultPermission` (`read-only`, `workspace-write`, `full-access`), `toolProfile`
-   - `defaultAgentId`, `defaultModel`, `defaultReasoningEffort`, and `autoWorktree`
+   - `commanderEnabled`, `defaultPermission` (`read-only`, `workspace-write`, `full-access`), `enforceSettingsPermission` (when `true`, every task/workflow node and Powertools Companion run locks to `defaultPermission` and ignores lower per-task `permission` overrides), `toolProfile`
+   - `defaultAgentId`, `defaultModel`, `defaultReasoningEffort`, `autoWorktree`, and `scheduling` (`defaultTaskTimeoutMs`, `maxTaskTimeoutMs`, `defaultIdleTimeoutMs`, `perAgentIdleTimeoutMs`)
    - Available external agents with live `models`, `reasoningOptions`, and compact `quotaStatus` (`ok` / `warning` / `exceeded`, `blocked`, `reasons`, `todayTokens`, `todayCost`)
    - `unavailableCount`, active tasks, and `pendingApprovals`
 2. Avoid dispatching to `blocked` agents unless the user explicitly overrides (`ignoreQuota: true`); inform the user when an agent is in `warning`/`exceeded` state so they can switch agents or adjust quota.
@@ -49,7 +49,7 @@ By default (`toolProfile: "compact"`), the server exposes **10 flat model-visibl
 5. For token, cost, speed/TTFT, RPM/TPM, or quota breakdown, call `list_agents({ includeUsage: true, usageRange: "today" | "7d" | "30d" | "all", agentId? })` (or `get_usage_stats` in `full` profile).
 
 ## 2. Single Task & Long-Running Tasks
-1. Call `dispatch_task({ prompt, cwd, agentId?, model?, reasoningEffort?, sessionId?, permission?, isolation?, waitMs?, priority?, timeoutMs?, ignoreQuota?, worktreeOptions? })` with an absolute `cwd` and clear acceptance criteria.
+1. Call `dispatch_task({ prompt, cwd, agentId?, model?, reasoningEffort?, sessionId?, permission?, isolation?, waitMs?, priority?, timeoutMs?, idleTimeoutMs?, ignoreQuota?, worktreeOptions? })` with an absolute `cwd` and clear acceptance criteria (`timeoutMs` is bounded by `scheduling.maxTaskTimeoutMs` when configured; `idleTimeoutMs` overrides the no-output watchdog and `0` disables it).
 2. **Short tasks** (< `waitMs`, default `120000`) return directly with `status: "completed"`, `outputText`, and `changedFiles`.
 3. **Long tasks** yield cleanly with `status: "running"` or `"queued"` (waiting for a concurrency slot, priority turn, or RPM soft backoff) and `taskId` before Antigravity's 180s MCP deadline. Call `wait_task({ taskId })` to continue waiting — never re-send the same prompt via `dispatch_task`.
 4. **Batch waiting** for parallel fan-out tasks: call `wait_task({ taskIds: [id1, id2, ...], waitMode: "any" | "all", waitMs?, maxOutputChars? })`. `any` returns on the first stop point; `all` (default) waits until every task finishes or any task pauses for approval.
@@ -96,7 +96,7 @@ Call `dispatch_workflow({ cwd, pattern?, name?, waitMs?, onNodeError?, budget?, 
 - **Patterns**: `dag` (default, custom `nodes`), `maker_checker`, `best_of_n`, `map_reduce`.
 - **Error policy (`onNodeError`)**: `continue_independent` (default — skip transitive dependents, finish independent branches, end `partial_failed`), `fail_fast` (cancel siblings and fail), or `pause_for_commander` (pause for inspection, `retry_node`, or `resume`).
 - **Budget (`budget`)**: `maxTotalTokens`, `maxTotalCost` (optional `currency`, default `USD`), `maxDurationMs`, `onExceed: "pause" | "warn"` (default `pause`; explicit `resume` continues past a budget pause).
-- **Per-node controls**: `agentId`, `model`, `reasoningEffort`, `permission`, `priority`, `timeoutMs`, `maxRetries`, `fallbackChain: [{ agentId, model?, reasoningEffort? }]`, and `gatePrompt` (for `kind: "gate"`).
+- **Per-node controls**: `agentId`, `model`, `reasoningEffort`, `permission`, `priority`, `timeoutMs`, `idleTimeoutMs`, `maxRetries`, `fallbackChain: [{ agentId, model?, reasoningEffort? }]`, and `gatePrompt` (for `kind: "gate"`).
 - **Workspace modes (`workspaceMode`)**: `isolated` (fresh worktree/branch), `inherit` (seeded from upstream or reused via `sessionId`), `integrate` (merges upstream branches; conflicts pause at gate with `gateReason: "integration_conflict"` and `conflictFiles`), `none` (no worktree).
 - **Prompt templates (`promptTemplate`)**: `{{deps.<nodeId>.output}}`, `{{deps.<nodeId>.changedFiles}}`, `{{deps.<nodeId>.diffStat}}`, `{{deps.<nodeId>.diff}}` (completed nodes only, bounded), and in Map-Reduce `{{item}}` / `{{item.*}}`.
 

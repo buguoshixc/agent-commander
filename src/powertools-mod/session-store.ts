@@ -7,7 +7,9 @@ import type {
   AgentConfig,
   AgentQuotaConfig,
   ModelOption,
+  PermissionTier,
   ReasoningOption,
+  SchedulingSettings,
 } from '../shared/types.js';
 import { BUILTIN_AGENT_PRESETS } from '../server/config/presets.js';
 import {
@@ -15,6 +17,7 @@ import {
   AgentQuotaConfigSchema,
   cloneAgentConfig,
   isLegacyStockGeminiCliOptions,
+  SchedulingSettingsSchema,
 } from '../server/config/store.js';
 import { atomicWriteJson } from '../server/storage/atomic-fs.js';
 
@@ -169,6 +172,9 @@ export function sortAgentsByCompanionPriority(agents: AgentConfig[]): AgentConfi
 export interface LoadedAgentCatalog {
   agents: AgentConfig[];
   defaultAgentId: string;
+  defaultPermission?: PermissionTier;
+  enforceSettingsPermission?: boolean;
+  scheduling?: SchedulingSettings;
   quotas?: Record<string, AgentQuotaConfig>;
 }
 
@@ -204,6 +210,8 @@ export function loadReadOnlyAgentConfigs(options?: {
     return {
       agents: fallbackAgents,
       defaultAgentId: 'dsh',
+      defaultPermission: 'workspace-write',
+      enforceSettingsPermission: false,
       quotas: {},
     };
   }
@@ -211,10 +219,13 @@ export function loadReadOnlyAgentConfigs(options?: {
   try {
     const raw = JSON.parse(readFileSync(targetFile, 'utf8')) as {
       defaultAgentId?: unknown;
+      defaultPermission?: unknown;
+      enforceSettingsPermission?: unknown;
       defaultModel?: unknown;
       defaultReasoningEffort?: unknown;
       agents?: unknown;
       quotas?: unknown;
+      scheduling?: unknown;
     };
     const parsedAgents: AgentConfig[] = [];
     if (Array.isArray(raw?.agents)) {
@@ -257,11 +268,28 @@ export function loadReadOnlyAgentConfigs(options?: {
       }
     }
     const quotas = parseReadOnlyQuotas(raw?.quotas);
-    return { agents: merged, defaultAgentId, quotas };
+    const defaultPermission: PermissionTier =
+      raw?.defaultPermission === 'read-only' ||
+      raw?.defaultPermission === 'workspace-write' ||
+      raw?.defaultPermission === 'full-access'
+        ? raw.defaultPermission
+        : 'workspace-write';
+    const enforceSettingsPermission = raw?.enforceSettingsPermission === true;
+    const parsedScheduling = SchedulingSettingsSchema.safeParse(raw?.scheduling);
+    return {
+      agents: merged,
+      defaultAgentId,
+      defaultPermission,
+      enforceSettingsPermission,
+      ...(parsedScheduling.success ? { scheduling: parsedScheduling.data } : {}),
+      quotas,
+    };
   } catch {
     return {
       agents: fallbackAgents,
       defaultAgentId: 'dsh',
+      defaultPermission: 'workspace-write',
+      enforceSettingsPermission: false,
       quotas: {},
     };
   }

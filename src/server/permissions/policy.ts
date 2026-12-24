@@ -4,6 +4,38 @@ import type { CliPermissionTier, PermissionTier } from '../../shared/types.js';
 
 export type CompanionPermissionTier = CliPermissionTier;
 
+export function resolveEffectiveTaskPermission(
+  requested: PermissionTier | undefined,
+  defaultPermission: PermissionTier,
+  enforceSettingsPermission = false,
+): PermissionTier {
+  if (enforceSettingsPermission) {
+    return defaultPermission;
+  }
+  return requested ?? defaultPermission;
+}
+
+export function resolveEffectiveCompanionPermission(
+  requested: unknown,
+  options?: {
+    defaultPermission?: PermissionTier;
+    enforceSettingsPermission?: boolean;
+  },
+): CompanionPermissionTier {
+  if (options?.enforceSettingsPermission && options.defaultPermission) {
+    return options.defaultPermission;
+  }
+  if (
+    requested === 'read-only' ||
+    requested === 'workspace-write' ||
+    requested === 'workspace-exec' ||
+    requested === 'full-access'
+  ) {
+    return requested;
+  }
+  return 'read-only';
+}
+
 export interface PermissionEvaluationInput {
   tier: PermissionTier;
   workspaceRoot: string;

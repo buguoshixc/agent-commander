@@ -38,9 +38,10 @@ import {
   normalizePathForCompare,
 } from '../git/worktree.js';
 import { WorktreeService } from '../git/worktree-service.js';
-import { evaluatePermission } from '../permissions/policy.js';
+import { evaluatePermission, resolveEffectiveTaskPermission } from '../permissions/policy.js';
 import { UsageLedger } from '../usage/ledger.js';
 import { SchedulerCancelledError, SchedulerQueue } from './scheduler.js';
+import { resolveEffectiveTaskTimeouts } from './timeouts.js';
 import {
   indexEntryToSummaryTask,
   taskRecordToIndexEntry,
@@ -62,6 +63,7 @@ export interface DispatchTaskInput {
   nodeId?: string;
   priority?: number;
   timeoutMs?: number;
+  idleTimeoutMs?: number;
   attempt?: number;
   maxAttempts?: number;
   fallbackHistory?: TaskRecord['fallbackHistory'];
@@ -147,6 +149,8 @@ interface TaskRuntime extends TaskMetricsRuntimeState {
   detailLoaded: boolean;
   detailDirty: boolean;
   hasDetailFile: boolean;
+  pauseIdleWatchdog?: () => void;
+  resumeIdleWatchdog?: () => void;
 }
 
 const MAX_HYDRATED_COLD_DETAILS = 24;
@@ -722,7 +726,11 @@ export class TaskManager {
     const settings = this.configStore.getSettings();
     const agentId = input.agentId ?? settings.defaultAgentId;
     const adapter = this.registry.getAdapter(agentId);
-    const permission = input.permission ?? settings.defaultPermission;
+    const permission = resolveEffectiveTaskPermission(
+      input.permission,
+      settings.defaultPermission,
+      settings.enforceSettingsPermission === true,
+    );
     const agentDefaults = resolveAgentDefaultModel(settings, agentId);
     const requestedModel = input.model ?? agentDefaults.defaultModel;
     const requestedReasoning = input.reasoningEffort ?? agentDefaults.defaultReasoningEffort;
@@ -793,7 +801,12 @@ export class TaskManager {
       ? `[Agent Commander Context] You are executing inside an isolated Git worktree (${effectiveCwd}). Implement and test changes directly in this directory. Do NOT run git commit, git push, or switch branches — the Commander will review diffs and merge.\n\n${input.prompt}`
       : input.prompt;
 
-    const timeoutMs = input.timeoutMs ?? settings.scheduling?.defaultTaskTimeoutMs;
+    const { timeoutMs, idleTimeoutMs } = resolveEffectiveTaskTimeouts({
+      agentId,
+      requestedTimeoutMs: input.timeoutMs,
+      requestedIdleTimeoutMs: input.idleTimeoutMs,
+      scheduling: settings.scheduling,
+    });
     const record: TaskRecord = {
       taskId,
       ...(input.sessionId ? { sessionId: input.sessionId } : {}),
@@ -819,6 +832,7 @@ export class TaskManager {
       ...(input.nodeId !== undefined ? { nodeId: input.nodeId } : {}),
       ...(input.priority !== undefined ? { priority: input.priority } : {}),
       ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      ...(idleTimeoutMs !== undefined ? { idleTimeoutMs } : {}),
       ...(input.attempt !== undefined ? { attempt: input.attempt } : {}),
       ...(input.maxAttempts !== undefined ? { maxAttempts: input.maxAttempts } : {}),
       ...(input.fallbackHistory !== undefined
@@ -896,53 +910,109 @@ export class TaskManager {
     let apiDurationMs: number | undefined;
     let timedOut = false;
     let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    let idleTimeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    let idlePaused = false;
+
+    const clearIdleTimer = (): void => {
+      if (idleTimeoutHandle !== undefined) {
+        clearTimeout(idleTimeoutHandle);
+        idleTimeoutHandle = undefined;
+      }
+    };
+
+    const clearTimers = (): void => {
+      if (timeoutHandle !== undefined) {
+        clearTimeout(timeoutHandle);
+        timeoutHandle = undefined;
+      }
+      clearIdleTimer();
+    };
+
+    const triggerTimeout = (reason: string): void => {
+      if (timedOut) return;
+      if (rec.status !== 'running' && rec.status !== 'waiting_approval') return;
+      timedOut = true;
+      clearTimers();
+      if (rec.sessionId) {
+        try {
+          void adapter.cancel(rec.sessionId).catch(() => undefined);
+        } catch {
+          // Ignore synchronous cancel errors; the timeout state is already recorded.
+        }
+      }
+      for (const [id, entry] of runtime.approvals.entries()) {
+        if (!entry.resolved) {
+          entry.resolved = true;
+          entry.resolve('cancelled');
+        }
+        runtime.approvals.delete(id);
+      }
+      rec.pendingApprovals = [];
+      this.closeApprovalWait(runtime);
+      rec.status = 'failed';
+      rec.error = reason;
+      const timedOutAt = Date.now();
+      if (rec.hostHandoff && rec.hostHandoff.state === 'pending') {
+        rec.hostHandoff = {
+          ...rec.hostHandoff,
+          state: 'cancelled',
+          completedAt: timedOutAt,
+          error: rec.hostHandoff.error ?? rec.error,
+        };
+        if (rec.sessionId) {
+          this.hostBridge.cancelBySession(rec.sessionId);
+        }
+      }
+      rec.completedAt = rec.completedAt ?? timedOutAt;
+      rec.updatedAt = timedOutAt;
+      runtime.detailDirty = true;
+      this.touchState();
+      this.notifyWaiters(runtime);
+      this.saveInBackground();
+    };
+
+    const scheduleIdleTimer = (): void => {
+      clearIdleTimer();
+      if (!rec.idleTimeoutMs || rec.idleTimeoutMs <= 0 || timedOut || idlePaused) {
+        return;
+      }
+      if (rec.status !== 'running') {
+        return;
+      }
+      const idleMs = rec.idleTimeoutMs;
+      idleTimeoutHandle = setTimeout(() => {
+        if (idlePaused || rec.status !== 'running') return;
+        triggerTimeout(`Task timed out after ${idleMs}ms of inactivity (idle watchdog)`);
+      }, idleMs);
+      unrefTimerIfPossible(idleTimeoutHandle);
+    };
+
+    const touchIdleActivity = (): void => {
+      if (!idlePaused) {
+        scheduleIdleTimer();
+      }
+    };
+
+    runtime.pauseIdleWatchdog = () => {
+      idlePaused = true;
+      clearIdleTimer();
+    };
+    runtime.resumeIdleWatchdog = () => {
+      idlePaused = false;
+      scheduleIdleTimer();
+    };
 
     if (rec.timeoutMs && rec.timeoutMs > 0) {
       timeoutHandle = setTimeout(() => {
-        if (rec.status !== 'running' && rec.status !== 'waiting_approval') return;
-        timedOut = true;
-        if (rec.sessionId) {
-          try {
-            void adapter.cancel(rec.sessionId).catch(() => undefined);
-          } catch {
-            // Ignore synchronous cancel errors; the timeout state is already recorded.
-          }
-        }
-        for (const [id, entry] of runtime.approvals.entries()) {
-          if (!entry.resolved) {
-            entry.resolved = true;
-            entry.resolve('cancelled');
-          }
-          runtime.approvals.delete(id);
-        }
-        rec.pendingApprovals = [];
-        this.closeApprovalWait(runtime);
-        rec.status = 'failed';
-        rec.error = `Task timed out after ${rec.timeoutMs}ms`;
-        const timedOutAt = Date.now();
-        if (rec.hostHandoff && rec.hostHandoff.state === 'pending') {
-          rec.hostHandoff = {
-            ...rec.hostHandoff,
-            state: 'cancelled',
-            completedAt: timedOutAt,
-            error: rec.hostHandoff.error ?? rec.error,
-          };
-          if (rec.sessionId) {
-            this.hostBridge.cancelBySession(rec.sessionId);
-          }
-        }
-        rec.completedAt = rec.completedAt ?? timedOutAt;
-        rec.updatedAt = timedOutAt;
-        runtime.detailDirty = true;
-        this.touchState();
-        this.notifyWaiters(runtime);
-        this.saveInBackground();
+        triggerTimeout(`Task timed out after ${rec.timeoutMs}ms`);
       }, rec.timeoutMs);
       unrefTimerIfPossible(timeoutHandle);
     }
+    scheduleIdleTimer();
 
     const trackStreamChunk = (chunk: string): void => {
       if (!chunk) return;
+      touchIdleActivity();
       const chunkAt = Date.now();
       if (runtime.firstTokenAt === undefined) {
         runtime.firstTokenAt = chunkAt;
@@ -966,6 +1036,7 @@ export class TaskManager {
         },
         {
           onSessionCreated: (sid) => {
+            touchIdleActivity();
             rec.sessionId = sid;
             rec.updatedAt = Date.now();
             runtime.detailDirty = true;
@@ -973,6 +1044,7 @@ export class TaskManager {
             this.saveInBackground();
           },
           onHostHandoff: (handoff) => {
+            runtime.pauseIdleWatchdog?.();
             rec.hostHandoff = { ...handoff };
             rec.updatedAt = Date.now();
             runtime.detailDirty = true;
@@ -998,6 +1070,7 @@ export class TaskManager {
             this.touchState();
           },
           onToolCall: (activity) => {
+            touchIdleActivity();
             rec.toolActivities.push(activity);
             if (rec.toolActivities.length > 100) {
               rec.toolActivities.shift();
@@ -1006,6 +1079,7 @@ export class TaskManager {
             this.touchState();
           },
           onToolResult: (callId, status, preview) => {
+            touchIdleActivity();
             const found = [...rec.toolActivities].reverse().find((a) => a.callId === callId);
             if (found) {
               found.status = status;
@@ -1016,11 +1090,13 @@ export class TaskManager {
             this.touchState();
           },
           onUsage: (usage) => {
+            touchIdleActivity();
             rec.usage = usage;
             rec.updatedAt = Date.now();
             this.touchState();
           },
           onConfigOptions: (_models, currentModel, _reasoning, currentEffort) => {
+            touchIdleActivity();
             if (currentModel) rec.model = currentModel;
             if (currentEffort !== undefined) rec.reasoningEffort = currentEffort;
             this.touchState();
@@ -1035,8 +1111,11 @@ export class TaskManager {
             });
 
             if (evaluation.action === 'allow') {
+              touchIdleActivity();
               return 'allow';
             }
+
+            runtime.pauseIdleWatchdog?.();
 
             const approvalId = `apr_${randomUUID().slice(0, 8)}`;
             const pending: PendingApproval = {
@@ -1172,10 +1251,9 @@ export class TaskManager {
       rec.updatedAt = failedAt;
       this.touchState();
     } finally {
-      if (timeoutHandle !== undefined) {
-        clearTimeout(timeoutHandle);
-        timeoutHandle = undefined;
-      }
+      clearTimers();
+      delete runtime.pauseIdleWatchdog;
+      delete runtime.resumeIdleWatchdog;
       for (const [id, entry] of runtime.approvals.entries()) {
         if (!entry.resolved) {
           entry.resolved = true;
@@ -1374,6 +1452,7 @@ export class TaskManager {
         ) {
           runtime.record.status = 'running';
           this.closeApprovalWait(runtime);
+          runtime.resumeIdleWatchdog?.();
         }
         runtime.record.updatedAt = Date.now();
         runtime.detailDirty = true;
@@ -1536,6 +1615,7 @@ export class TaskManager {
 
     rec.status = 'cancelled';
     rec.stopReason = 'cancelled';
+    runtime.pauseIdleWatchdog?.();
     const cancelledAt = Date.now();
     this.closeApprovalWait(runtime, cancelledAt);
     rec.updatedAt = cancelledAt;

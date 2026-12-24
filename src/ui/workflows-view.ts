@@ -1186,6 +1186,9 @@ export function renderTaskBadges(task: TaskRecord): string {
   if (task.timeoutMs !== undefined) {
     retryParts.push(`超时 ${formatDuration(task.timeoutMs)}`);
   }
+  if (task.idleTimeoutMs !== undefined) {
+    retryParts.push(`看门狗 ${formatDuration(task.idleTimeoutMs)}`);
+  }
   if (task.attempt !== undefined && task.attempt > 1) {
     retryParts.push(
       task.maxAttempts !== undefined
@@ -1204,6 +1207,7 @@ export function renderTaskBadges(task: TaskRecord): string {
   if (retryParts.length > 0) {
     const detailParts: string[] = [];
     if (task.timeoutMs !== undefined) detailParts.push(`超时配置: ${task.timeoutMs}ms`);
+    if (task.idleTimeoutMs !== undefined) detailParts.push(`无输出看门狗: ${task.idleTimeoutMs}ms`);
     if (task.fallbackHistory && task.fallbackHistory.length > 0) {
       detailParts.push(
         `Fallback 历史: ${task.fallbackHistory
@@ -1543,7 +1547,8 @@ export function renderHeaderView(state: DashboardState, busyAction: boolean): st
   const { settings } = state;
   const disabled = busyAction ? 'disabled' : '';
   const commanderEnabled = settings.commanderEnabled;
-  const permissionText = `${permissionTierLabel(settings.defaultPermission)} · Worktree ${settings.autoWorktree ? '开' : '关'}`;
+  const permissionSuffix = settings.enforceSettingsPermission ? '(强制)' : '';
+  const permissionText = `${permissionTierLabel(settings.defaultPermission)}${permissionSuffix} · Worktree ${settings.autoWorktree ? '开' : '关'}`;
   return `
     <header class="ac-header">
       <div class="ac-brand">
@@ -2030,6 +2035,10 @@ export function renderAgentsTabView(
               ).join('')}
             </div>
           </div>
+          <button class="ac-toggle ${settings.enforceSettingsPermission ? 'is-on' : ''}" data-action="toggle-enforce-permission" aria-pressed="${settings.enforceSettingsPermission ? 'true' : 'false'}" title="开启后强制所有外部子代理任务与 Powertools 伴生适配器始终使用当前默认权限，忽略主 Agent 传入的更低权限且续跑不降级" ${disabled}>
+            <span class="ac-dot ${settings.enforceSettingsPermission ? 'ac-dot--on' : ''}"></span>
+            <span>强制遵循 Settings 权限</span>
+          </button>
           <div class="ac-control-group">
             <span class="ac-label">MCP 工具集</span>
             <div class="ac-segmented" role="group" aria-label="MCP 工具集模式">
@@ -2102,6 +2111,50 @@ export function renderAgentsTabView(
   `;
 }
 
+const DEFAULT_TIMEOUT_PRESETS: ReadonlyArray<{ label: string; value: string }> = [
+  { label: '30m', value: '1800000' },
+  { label: '1h', value: '3600000' },
+  { label: '2h', value: '7200000' },
+  { label: '4h', value: '14400000' },
+  { label: '不限', value: '' },
+];
+
+const MAX_TIMEOUT_PRESETS: ReadonlyArray<{ label: string; value: string }> = [
+  { label: '1h', value: '3600000' },
+  { label: '2h', value: '7200000' },
+  { label: '4h', value: '14400000' },
+  { label: '8h', value: '28800000' },
+  { label: '12h', value: '43200000' },
+  { label: '不限', value: '' },
+];
+
+const IDLE_TIMEOUT_PRESETS: ReadonlyArray<{ label: string; value: string }> = [
+  { label: '5m', value: '300000' },
+  { label: '15m', value: '900000' },
+  { label: '30m', value: '1800000' },
+  { label: '1h', value: '3600000' },
+  { label: '关闭', value: '' },
+];
+
+function renderTimeoutPresetBar(
+  fieldName: string,
+  presets: ReadonlyArray<{ label: string; value: string }>,
+  currentValue: number | undefined,
+  busyAction: boolean,
+): string {
+  const currentStr =
+    currentValue !== undefined && currentValue > 0 ? String(currentValue) : '';
+  const disabled = busyAction ? 'disabled' : '';
+  return `<div class="ac-timeout-presets" role="group" aria-label="${escapeHtml(fieldName)} 快捷预设">
+    ${presets
+      .map((preset) => {
+        const active = preset.value === currentStr;
+        return `<button type="button" class="ac-timeout-preset-btn ${active ? 'is-active' : ''}" data-action="fill-timeout-preset" data-field="${escapeHtml(fieldName)}" data-value="${escapeHtml(preset.value)}" ${disabled}>${escapeHtml(preset.label)}</button>`;
+      })
+      .join('')}
+  </div>`;
+}
+
 export function renderSchedulingSettingsCard(
   state: DashboardState,
   busyAction: boolean,
@@ -2118,6 +2171,9 @@ export function renderSchedulingSettingsCard(
     schedulingSettings?.rpmBackoffEnabled ?? snapshot?.rpmBackoffEnabled ?? true;
   const rpmBackoffMaxWaitMs = schedulingSettings?.rpmBackoffMaxWaitMs ?? 65_000;
   const defaultTaskTimeoutMs = schedulingSettings?.defaultTaskTimeoutMs;
+  const maxTaskTimeoutMs = schedulingSettings?.maxTaskTimeoutMs;
+  const defaultIdleTimeoutMs = schedulingSettings?.defaultIdleTimeoutMs;
+  const perAgentIdleTimeoutMs = schedulingSettings?.perAgentIdleTimeoutMs ?? {};
   const fallbackChains = schedulingSettings?.fallbackChains ?? {};
   const agentList =
     state.settings.agents.length > 0
@@ -2127,6 +2183,7 @@ export function renderSchedulingSettingsCard(
   const agentRows = agentList
     .map((agent) => {
       const limit = perAgentMap[agent.id];
+      const idleLimit = perAgentIdleTimeoutMs[agent.id];
       const chain = fallbackChains[agent.id];
       return `
         <div class="ac-sched-agent-row">
@@ -2139,6 +2196,10 @@ export function renderSchedulingSettingsCard(
             <input class="ac-input" type="number" min="1" step="1" name="perAgentMax:${escapeHtml(agent.id)}" value="${escapeHtml(limit !== undefined ? String(limit) : '')}" placeholder="默认" />
           </div>
           <div class="ac-field">
+            <label class="ac-label">无输出看门狗 (毫秒，留空跟随全局，0 为关闭)</label>
+            <input class="ac-input" type="number" min="0" step="1000" name="perAgentIdleTimeout:${escapeHtml(agent.id)}" value="${escapeHtml(idleLimit !== undefined ? String(idleLimit) : '')}" placeholder="跟随全局" />
+          </div>
+          <div class="ac-field">
             <label class="ac-label">Fallback 链 (逗号分隔，格式 agentId 或 agentId:model)</label>
             <input class="ac-input" type="text" name="fallbackChain:${escapeHtml(agent.id)}" value="${escapeHtml(formatFallbackChain(chain))}" placeholder="例如 kimi-acp, dsh:deepseek-reasoner" />
           </div>
@@ -2147,12 +2208,26 @@ export function renderSchedulingSettingsCard(
     })
     .join('');
 
+  const summaryParts = [
+    `并发上限 ${maxConcurrentTasks}`,
+    `RPM 退避${rpmBackoffEnabled ? '开' : '关'}`,
+  ];
+  if (defaultTaskTimeoutMs !== undefined && defaultTaskTimeoutMs > 0) {
+    summaryParts.push(`默认超时 ${formatDuration(defaultTaskTimeoutMs)}`);
+  }
+  if (maxTaskTimeoutMs !== undefined && maxTaskTimeoutMs > 0) {
+    summaryParts.push(`上限 ${formatDuration(maxTaskTimeoutMs)}`);
+  }
+  if (defaultIdleTimeoutMs !== undefined && defaultIdleTimeoutMs > 0) {
+    summaryParts.push(`看门狗 ${formatDuration(defaultIdleTimeoutMs)}`);
+  }
+
   return `
     <div class="ac-card ac-sched-settings-card">
       <details class="ac-sched-settings" data-preserve-open data-key="sched-settings">
         <summary class="ac-sched-settings-summary">
           <strong>调度并发与容错配置</strong>
-          <span class="ac-muted ac-mono">并发上限 ${maxConcurrentTasks} · RPM 退避${rpmBackoffEnabled ? '开' : '关'}</span>
+          <span class="ac-muted ac-mono">${escapeHtml(summaryParts.join(' · '))}</span>
         </summary>
         <form id="scheduling-form" class="ac-list" style="gap:8px;">
           <input type="hidden" name="__agentIds" value="${escapeHtml(agentIds.join(','))}" />
@@ -2168,6 +2243,17 @@ export function renderSchedulingSettingsCard(
             <div class="ac-field">
               <label class="ac-label">默认任务超时 (毫秒，留空表示不限制)</label>
               <input class="ac-input" type="number" min="0" step="1000" name="defaultTaskTimeoutMs" value="${escapeHtml(defaultTaskTimeoutMs !== undefined ? String(defaultTaskTimeoutMs) : '')}" placeholder="留空清除默认超时" />
+              ${renderTimeoutPresetBar('defaultTaskTimeoutMs', DEFAULT_TIMEOUT_PRESETS, defaultTaskTimeoutMs, busyAction)}
+            </div>
+            <div class="ac-field">
+              <label class="ac-label">最大任务超时上限 (毫秒，留空表示不限制)</label>
+              <input class="ac-input" type="number" min="0" step="1000" name="maxTaskTimeoutMs" value="${escapeHtml(maxTaskTimeoutMs !== undefined ? String(maxTaskTimeoutMs) : '')}" placeholder="留空表示不限制上限" />
+              ${renderTimeoutPresetBar('maxTaskTimeoutMs', MAX_TIMEOUT_PRESETS, maxTaskTimeoutMs, busyAction)}
+            </div>
+            <div class="ac-field">
+              <label class="ac-label">默认无输出看门狗 (毫秒，留空或 0 表示关闭)</label>
+              <input class="ac-input" type="number" min="0" step="1000" name="defaultIdleTimeoutMs" value="${escapeHtml(defaultIdleTimeoutMs !== undefined ? String(defaultIdleTimeoutMs) : '')}" placeholder="留空或 0 表示关闭" />
+              ${renderTimeoutPresetBar('defaultIdleTimeoutMs', IDLE_TIMEOUT_PRESETS, defaultIdleTimeoutMs, busyAction)}
             </div>
             <div class="ac-field">
               <label class="ac-label">RPM 退避开关</label>
@@ -2178,7 +2264,7 @@ export function renderSchedulingSettingsCard(
             </div>
           </div>
           <div class="ac-field">
-            <label class="ac-label">Per-Agent 并发上限与 Fallback 链</label>
+            <label class="ac-label">Per-Agent 并发上限、看门狗与 Fallback 链</label>
             <div class="ac-sched-agent-grid">${agentRows || '<div class="ac-muted">暂无已配置 Agent。</div>'}</div>
           </div>
           <div class="ac-control-group">
@@ -2204,16 +2290,31 @@ export function buildSchedulingUpdatePayload(fd: FormData): Record<string, unkno
     throw new Error('RPM 退避最大等待时间必须是不小于 0 的数字 (毫秒)');
   }
 
-  const timeoutRaw = String(fd.get('defaultTaskTimeoutMs') ?? '').trim();
-  let defaultTaskTimeoutMs: number | null;
-  if (!timeoutRaw) {
-    defaultTaskTimeoutMs = null;
-  } else {
-    const timeoutValue = Number(timeoutRaw);
-    if (!Number.isFinite(timeoutValue) || timeoutValue < 0) {
-      throw new Error('默认任务超时必须是大于等于 0 的数字 (毫秒) 或留空');
+  const parseOptionalNonNegativeMs = (field: string, label: string): number | null => {
+    const raw = String(fd.get(field) ?? '').trim();
+    if (!raw) return null;
+    const value = Number(raw);
+    if (!Number.isFinite(value) || value < 0) {
+      throw new Error(`${label}必须是大于等于 0 的数字 (毫秒) 或留空`);
     }
-    defaultTaskTimeoutMs = timeoutValue;
+    return value;
+  };
+
+  const defaultTaskTimeoutMs = parseOptionalNonNegativeMs('defaultTaskTimeoutMs', '默认任务超时');
+  const maxTaskTimeoutMs = parseOptionalNonNegativeMs('maxTaskTimeoutMs', '最大任务超时上限');
+  const defaultIdleTimeoutMs = parseOptionalNonNegativeMs(
+    'defaultIdleTimeoutMs',
+    '默认无输出看门狗超时',
+  );
+
+  if (
+    defaultTaskTimeoutMs !== null &&
+    defaultTaskTimeoutMs > 0 &&
+    maxTaskTimeoutMs !== null &&
+    maxTaskTimeoutMs > 0 &&
+    defaultTaskTimeoutMs > maxTaskTimeoutMs
+  ) {
+    throw new Error('默认任务超时不能大于最大任务超时上限');
   }
 
   const rpmBackoffEnabled = fd.get('rpmBackoffEnabled') !== null;
@@ -2224,6 +2325,7 @@ export function buildSchedulingUpdatePayload(fd: FormData): Record<string, unkno
     .filter(Boolean);
   const uniqueAgentIds = [...new Set(agentIds)];
   const perAgentMaxConcurrency: Record<string, number> = {};
+  const perAgentIdleTimeoutMs: Record<string, number | null> = {};
   const fallbackChains: Record<string, FallbackTarget[]> = {};
   for (const agentId of uniqueAgentIds) {
     const limitRaw = String(fd.get(`perAgentMax:${agentId}`) ?? '').trim();
@@ -2233,6 +2335,18 @@ export function buildSchedulingUpdatePayload(fd: FormData): Record<string, unkno
         throw new Error(`Agent "${agentId}" 的并发上限必须是不小于 1 的整数`);
       }
       perAgentMaxConcurrency[agentId] = limit;
+    }
+    if (fd.has(`perAgentIdleTimeout:${agentId}`)) {
+      const idleRaw = String(fd.get(`perAgentIdleTimeout:${agentId}`) ?? '').trim();
+      if (!idleRaw) {
+        perAgentIdleTimeoutMs[agentId] = null;
+      } else {
+        const idleVal = Number(idleRaw);
+        if (!Number.isFinite(idleVal) || idleVal < 0) {
+          throw new Error(`Agent "${agentId}" 的无输出看门狗必须是不小于 0 的数字 (毫秒)`);
+        }
+        perAgentIdleTimeoutMs[agentId] = idleVal;
+      }
     }
     const chainRaw = String(fd.get(`fallbackChain:${agentId}`) ?? '');
     fallbackChains[agentId] = parseFallbackChainInput(chainRaw);
@@ -2244,6 +2358,9 @@ export function buildSchedulingUpdatePayload(fd: FormData): Record<string, unkno
     rpmBackoffEnabled,
     rpmBackoffMaxWaitMs,
     defaultTaskTimeoutMs,
+    maxTaskTimeoutMs,
+    defaultIdleTimeoutMs,
+    ...(Object.keys(perAgentIdleTimeoutMs).length > 0 ? { perAgentIdleTimeoutMs } : {}),
     fallbackChains,
   };
 }

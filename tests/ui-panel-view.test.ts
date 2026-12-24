@@ -11,6 +11,7 @@ import type {
   WorkflowRecord,
 } from '../src/shared/types.js';
 import {
+  buildSchedulingUpdatePayload,
   isAttentionTask,
   isAttentionWorkflow,
   renderAgentsTabView,
@@ -864,5 +865,98 @@ describe('agent preset verification tiers, folding and search', () => {
     expect(emptyHtml).not.toContain('data-key="agent:');
     expect(emptyHtml).not.toContain('data-key="experimental-agents"');
     expect(emptyHtml).not.toContain('data-key="uninstalled-agents"');
+  });
+});
+
+describe('enforceSettingsPermission and timeout presets UI', () => {
+  it('renders enforceSettingsPermission toggle and locked header pill when enabled', () => {
+    const offState = makeState({
+      settings: { defaultPermission: 'full-access', enforceSettingsPermission: false },
+    });
+    expect(renderHeaderView(offState, false)).toContain('完全权限 · Worktree 关');
+    const offTabHtml = renderAgentsTabView(offState, { busyAction: false });
+    expect(offTabHtml).toContain('data-action="toggle-enforce-permission"');
+    expect(offTabHtml).toContain('aria-pressed="false"');
+
+    const onState = makeState({
+      settings: { defaultPermission: 'full-access', enforceSettingsPermission: true },
+    });
+    expect(renderHeaderView(onState, false)).toContain('完全权限(强制) · Worktree 关');
+    const onTabHtml = renderAgentsTabView(onState, { busyAction: false });
+    expect(onTabHtml).toContain('data-action="toggle-enforce-permission"');
+    expect(onTabHtml).toContain('aria-pressed="true"');
+  });
+
+  it('renders timeout ceiling, idle watchdog inputs, per-agent idle inputs, and quick preset buttons', () => {
+    const state = makeState({
+      settings: {
+        scheduling: {
+          maxConcurrentTasks: 4,
+          perAgentMaxConcurrency: {},
+          rpmBackoffEnabled: true,
+          rpmBackoffMaxWaitMs: 65_000,
+          defaultTaskTimeoutMs: 7_200_000,
+          maxTaskTimeoutMs: 14_400_000,
+          defaultIdleTimeoutMs: 900_000,
+          perAgentIdleTimeoutMs: { dsh: 300_000 },
+        },
+      },
+    });
+    const html = renderSchedulingSettingsCard(state, false);
+    expect(html).toContain('name="maxTaskTimeoutMs"');
+    expect(html).toContain('name="defaultIdleTimeoutMs"');
+    expect(html).toContain('name="perAgentIdleTimeout:dsh"');
+    expect(html).toContain('data-action="fill-timeout-preset"');
+    expect(html).toContain('data-field="defaultTaskTimeoutMs"');
+    expect(html).toContain('data-field="maxTaskTimeoutMs"');
+    expect(html).toContain('data-field="defaultIdleTimeoutMs"');
+    expect(html).toContain('8h');
+    expect(html).toContain('12h');
+    expect(html).toContain('15m');
+
+    const taskHtml = renderTaskCard(
+      makeTask({
+        taskId: 't-idle',
+        status: 'running',
+        completedAt: undefined,
+        timeoutMs: 3_600_000,
+        idleTimeoutMs: 900_000,
+      }),
+      NOW,
+      { busyAction: false },
+    );
+    expect(taskHtml).toContain('超时');
+    expect(taskHtml).toContain('看门狗');
+  });
+
+  it('parses and validates timeout ceiling and idle watchdog fields in buildSchedulingUpdatePayload', () => {
+    const fd = new FormData();
+    fd.set('maxConcurrentTasks', '4');
+    fd.set('rpmBackoffMaxWaitMs', '65000');
+    fd.set('defaultTaskTimeoutMs', '7200000');
+    fd.set('maxTaskTimeoutMs', '14400000');
+    fd.set('defaultIdleTimeoutMs', '900000');
+    fd.set('rpmBackoffEnabled', 'on');
+    fd.set('__agentIds', 'dsh,claude-cli');
+    fd.set('perAgentIdleTimeout:dsh', '0');
+    fd.set('perAgentIdleTimeout:claude-cli', '');
+
+    const payload = buildSchedulingUpdatePayload(fd);
+    expect(payload.defaultTaskTimeoutMs).toBe(7_200_000);
+    expect(payload.maxTaskTimeoutMs).toBe(14_400_000);
+    expect(payload.defaultIdleTimeoutMs).toBe(900_000);
+    expect(payload.perAgentIdleTimeoutMs).toEqual({
+      dsh: 0,
+      'claude-cli': null,
+    });
+
+    const invalidFd = new FormData();
+    invalidFd.set('maxConcurrentTasks', '4');
+    invalidFd.set('rpmBackoffMaxWaitMs', '65000');
+    invalidFd.set('defaultTaskTimeoutMs', '14400000');
+    invalidFd.set('maxTaskTimeoutMs', '3600000');
+    expect(() => buildSchedulingUpdatePayload(invalidFd)).toThrow(
+      '默认任务超时不能大于最大任务超时上限',
+    );
   });
 });

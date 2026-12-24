@@ -97,6 +97,8 @@ export interface RunRequest {
   reasoningEffort?: string;
   sessionId?: string;
   ephemeral?: boolean;
+  timeoutMs?: number;
+  idleTimeoutMs?: number;
 }
 
 export type NdjsonEvent =

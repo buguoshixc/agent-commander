@@ -61,7 +61,13 @@ export const DispatchTaskInputSchema = z.object({
   isolation: IsolationModeSchema.optional().describe('Worktree isolation mode: auto (default), worktree, or none.'),
   waitMs: z.number().int().min(0).max(150000).optional().describe('Sync wait budget in ms (0 for async fan-out, default 120000).'),
   priority: z.number().int().optional().describe('Optional scheduling priority (higher runs first).'),
-  timeoutMs: z.number().int().min(0).optional().describe('Optional task timeout in ms.'),
+  timeoutMs: z.number().int().min(0).optional().describe('Optional task timeout in ms (bounded by scheduling.maxTaskTimeoutMs when set).'),
+  idleTimeoutMs: z
+    .number()
+    .int()
+    .min(0)
+    .optional()
+    .describe('Optional no-output idle watchdog timeout in ms (0 disables watchdog for this task).'),
   ignoreQuota: z
     .boolean()
     .optional()
@@ -215,6 +221,7 @@ export const AppGetStateInputSchema = z.object({
 export const AppUpdateSettingsInputSchema = z.object({
   commanderEnabled: z.boolean().optional(),
   defaultPermission: PermissionTierSchema.optional(),
+  enforceSettingsPermission: z.boolean().optional(),
   defaultAgentId: z.string().min(1).optional(),
   defaultModel: z.string().nullable().optional(),
   defaultReasoningEffort: z.string().nullable().optional(),

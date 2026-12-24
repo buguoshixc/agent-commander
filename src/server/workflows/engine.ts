@@ -28,6 +28,7 @@ import {
   resolveAgentDefaultModel,
   type ConfigStore,
 } from '../config/store.js';
+import { resolveEffectiveTaskPermission } from '../permissions/policy.js';
 import { atomicWriteJson, cleanupOrphanTmpFiles } from '../storage/atomic-fs.js';
 import {
   detectGitContext,
@@ -102,6 +103,7 @@ export interface WorkflowNodeInput {
   permission?: PermissionTier;
   priority?: number;
   timeoutMs?: number;
+  idleTimeoutMs?: number;
   maxRetries?: number;
   fallbackChain?: FallbackTarget[];
   gatePrompt?: string;
@@ -329,14 +331,27 @@ function defaultWorkspaceModeForInput(
   return 'isolated';
 }
 
-function buildDagNode(input: WorkflowNodeInput): WorkflowNode {
+function buildDagNode(
+  input: WorkflowNodeInput,
+  permissionPolicy?: {
+    defaultPermission: PermissionTier;
+    enforceSettingsPermission?: boolean;
+  },
+): WorkflowNode {
   if (typeof input.nodeId !== 'string' || input.nodeId.trim().length === 0) {
     throw new Error('Workflow node requires a non-empty nodeId.');
   }
   const kind = input.kind ?? 'task';
   const dependsOn = [...(input.dependsOn ?? [])];
+  const effectivePermission = permissionPolicy
+    ? resolveEffectiveTaskPermission(
+        input.permission,
+        permissionPolicy.defaultPermission,
+        permissionPolicy.enforceSettingsPermission === true,
+      )
+    : input.permission;
   const workspaceMode =
-    input.workspaceMode ?? defaultWorkspaceModeForInput(kind, input.permission, dependsOn);
+    input.workspaceMode ?? defaultWorkspaceModeForInput(kind, effectivePermission, dependsOn);
   const node: WorkflowNode = {
     nodeId: input.nodeId,
     kind,
@@ -350,9 +365,14 @@ function buildDagNode(input: WorkflowNodeInput): WorkflowNode {
   if (input.agentId !== undefined) node.agentId = input.agentId;
   if (input.model !== undefined) node.model = input.model;
   if (input.reasoningEffort !== undefined) node.reasoningEffort = input.reasoningEffort;
-  if (input.permission !== undefined) node.permission = input.permission;
+  if (permissionPolicy?.enforceSettingsPermission) {
+    node.permission = permissionPolicy.defaultPermission;
+  } else if (input.permission !== undefined) {
+    node.permission = input.permission;
+  }
   if (input.priority !== undefined) node.priority = input.priority;
   if (input.timeoutMs !== undefined) node.timeoutMs = input.timeoutMs;
+  if (input.idleTimeoutMs !== undefined) node.idleTimeoutMs = input.idleTimeoutMs;
   if (input.maxRetries !== undefined) node.maxRetries = input.maxRetries;
   if (input.fallbackChain !== undefined) node.fallbackChain = structuredClone(input.fallbackChain);
   if (input.gatePrompt !== undefined) node.gatePrompt = input.gatePrompt;
@@ -606,7 +626,13 @@ export class WorkflowEngine {
         if (!Array.isArray(input.nodes) || input.nodes.length === 0) {
           throw new Error('dag workflow requires a non-empty nodes array.');
         }
-        nodes = input.nodes.map((nodeInput) => buildDagNode(nodeInput));
+        const settings = this.configStore.getSettings();
+        nodes = input.nodes.map((nodeInput) =>
+          buildDagNode(nodeInput, {
+            defaultPermission: settings.defaultPermission,
+            enforceSettingsPermission: settings.enforceSettingsPermission === true,
+          }),
+        );
         defaultName = 'DAG Workflow';
         break;
       }
@@ -1483,6 +1509,7 @@ export class WorkflowEngine {
         ...(precreatedWorktree ? { precreatedWorktree } : {}),
         priority: node.priority ?? 0,
         ...(node.timeoutMs !== undefined ? { timeoutMs: node.timeoutMs } : {}),
+        ...(node.idleTimeoutMs !== undefined ? { idleTimeoutMs: node.idleTimeoutMs } : {}),
         workflowId: workflow.workflowId,
         nodeId: node.nodeId,
         attempt,
@@ -1924,7 +1951,13 @@ export class WorkflowEngine {
         if (!Array.isArray(input.nodes) || input.nodes.length === 0) {
           throw new Error('add_nodes requires a non-empty nodes array.');
         }
-        const newNodes = input.nodes.map((nodeInput) => buildDagNode(nodeInput));
+        const settings = this.configStore.getSettings();
+        const newNodes = input.nodes.map((nodeInput) =>
+          buildDagNode(nodeInput, {
+            defaultPermission: settings.defaultPermission,
+            enforceSettingsPermission: settings.enforceSettingsPermission === true,
+          }),
+        );
         validateDagNodes([...workflow.nodes, ...newNodes]);
         workflow.nodes.push(...newNodes);
         if (workflow.status === 'completed' || workflow.status === 'waiting_gate') {

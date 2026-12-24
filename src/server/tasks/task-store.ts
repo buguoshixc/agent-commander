@@ -144,6 +144,7 @@ export function taskRecordToIndexEntry(task: TaskRecord, hasDetail = true): Task
       ? { fallbackHistory: structuredClone(task.fallbackHistory) }
       : {}),
     ...(task.timeoutMs !== undefined ? { timeoutMs: task.timeoutMs } : {}),
+    ...(task.idleTimeoutMs !== undefined ? { idleTimeoutMs: task.idleTimeoutMs } : {}),
     ...(task.interruptedByRestart !== undefined
       ? { interruptedByRestart: task.interruptedByRestart }
       : {}),
@@ -230,6 +231,7 @@ export function indexEntryToSummaryTask(entry: TaskIndexEntry): TaskRecord {
       ? { fallbackHistory: structuredClone(entry.fallbackHistory) }
       : {}),
     ...(entry.timeoutMs !== undefined ? { timeoutMs: entry.timeoutMs } : {}),
+    ...(entry.idleTimeoutMs !== undefined ? { idleTimeoutMs: entry.idleTimeoutMs } : {}),
     ...(entry.interruptedByRestart !== undefined
       ? { interruptedByRestart: entry.interruptedByRestart }
       : {}),

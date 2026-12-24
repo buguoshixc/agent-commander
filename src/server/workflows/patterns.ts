@@ -59,6 +59,7 @@ export interface MakerCheckerMakerConfig {
   reasoningEffort?: string;
   permission?: PermissionTier;
   timeoutMs?: number;
+  idleTimeoutMs?: number;
   maxRetries?: number;
   fallbackChain?: FallbackTarget[];
 }
@@ -69,6 +70,7 @@ export interface MakerCheckerCheckerConfig {
   reasoningEffort?: string;
   criteria?: string;
   timeoutMs?: number;
+  idleTimeoutMs?: number;
   maxRetries?: number;
   fallbackChain?: FallbackTarget[];
 }
@@ -89,6 +91,7 @@ interface AgentRunConfig {
   reasoningEffort?: string;
   permission?: PermissionTier;
   timeoutMs?: number;
+  idleTimeoutMs?: number;
   maxRetries?: number;
   fallbackChain?: FallbackTarget[];
 }
@@ -100,6 +103,7 @@ function assignAgentRunConfig(node: WorkflowNode, config: AgentRunConfig | undef
   if (config.reasoningEffort !== undefined) node.reasoningEffort = config.reasoningEffort;
   if (config.permission !== undefined) node.permission = config.permission;
   if (config.timeoutMs !== undefined) node.timeoutMs = config.timeoutMs;
+  if (config.idleTimeoutMs !== undefined) node.idleTimeoutMs = config.idleTimeoutMs;
   if (config.maxRetries !== undefined) node.maxRetries = config.maxRetries;
   if (config.fallbackChain !== undefined) node.fallbackChain = [...config.fallbackChain];
 }
@@ -164,6 +168,8 @@ function readAgentRunConfig(value: unknown): AgentRunConfig {
   if (permission !== undefined) config.permission = permission;
   const timeoutMs = readNumberField(record, 'timeoutMs');
   if (timeoutMs !== undefined) config.timeoutMs = timeoutMs;
+  const idleTimeoutMs = readNumberField(record, 'idleTimeoutMs');
+  if (idleTimeoutMs !== undefined) config.idleTimeoutMs = idleTimeoutMs;
   const maxRetries = readNumberField(record, 'maxRetries');
   if (maxRetries !== undefined) config.maxRetries = maxRetries;
   const fallbackChain = readFallbackChainField(record, 'fallbackChain');
@@ -309,6 +315,7 @@ export interface BestOfNCandidate {
   reasoningEffort?: string;
   permission?: PermissionTier;
   timeoutMs?: number;
+  idleTimeoutMs?: number;
   maxRetries?: number;
   fallbackChain?: FallbackTarget[];
 }
@@ -453,6 +460,7 @@ export interface MapReduceMapAgent {
   permission?: PermissionTier;
   workspaceMode?: NodeWorkspaceMode;
   timeoutMs?: number;
+  idleTimeoutMs?: number;
   maxRetries?: number;
   fallbackChain?: FallbackTarget[];
 }
@@ -464,6 +472,7 @@ export interface MapReduceReduceAgent {
   permission?: PermissionTier;
   workspaceMode?: 'none' | 'integrate';
   timeoutMs?: number;
+  idleTimeoutMs?: number;
   maxRetries?: number;
   fallbackChain?: FallbackTarget[];
 }

@@ -20,9 +20,10 @@ import { CliAdapter } from '../server/adapters/cli-adapter.js';
 import type { AdapterProbeResult, ExternalAgentAdapter } from '../server/adapters/types.js';
 import { type CommandDetectionResult, detectCommand } from '../server/config/presets.js';
 import {
-  type CompanionPermissionTier,
   evaluateCompanionPermission,
+  resolveEffectiveCompanionPermission,
 } from '../server/permissions/policy.js';
+import { resolveEffectiveTaskTimeouts } from '../server/tasks/timeouts.js';
 import { appendLedgerEntryToFile, UsageLedger } from '../server/usage/ledger.js';
 import {
   COMPANION_MAX_DIAGNOSTIC_CHARS,
@@ -94,16 +95,11 @@ function defaultCreateAdapter(config: AgentConfig, dataDir: string): ExternalAge
     : new CliAdapter(config);
 }
 
-function resolveRequestedPermission(raw: unknown): CompanionPermissionTier {
-  if (
-    raw === 'read-only' ||
-    raw === 'workspace-write' ||
-    raw === 'workspace-exec' ||
-    raw === 'full-access'
-  ) {
-    return raw;
+function unrefTimerIfPossible(timer: ReturnType<typeof setTimeout>): void {
+  const maybeUnref = (timer as unknown as { unref?: () => void }).unref;
+  if (typeof maybeUnref === 'function') {
+    maybeUnref.call(timer);
   }
-  return 'read-only';
 }
 
 function isAbortError(error: unknown, signal?: AbortSignal): boolean {
@@ -730,7 +726,6 @@ export async function runExecAction(
 
   const cwd = path.resolve(typeof req.cwd === 'string' && req.cwd.trim() ? req.cwd.trim() : process.cwd());
   const ephemeral = req.ephemeral === true;
-  const permission = resolveRequestedPermission(req.permission);
 
   const catalog = deps.loadCatalog
     ? deps.loadCatalog()
@@ -739,6 +734,10 @@ export async function runExecAction(
         homeDir,
         agentCommanderDataDir: deps.agentCommanderDataDir,
       });
+  const permission = resolveEffectiveCompanionPermission(req.permission, {
+    defaultPermission: catalog.defaultPermission,
+    enforceSettingsPermission: catalog.enforceSettingsPermission === true,
+  });
   const usageLedger = await loadUsageLedgerIfPresent(dataDir, commanderDataDir);
 
   const sessionStore = new CompanionSessionStore(dataDir);
@@ -1010,6 +1009,81 @@ export async function runExecAction(
   };
   deps.signal?.addEventListener('abort', onAbort, { once: true });
 
+  const { timeoutMs: effectiveTimeoutMs, idleTimeoutMs: effectiveIdleTimeoutMs } =
+    resolveEffectiveTaskTimeouts({
+      agentId: targetConfig.id,
+      requestedTimeoutMs:
+        typeof req.timeoutMs === 'number' && Number.isFinite(req.timeoutMs)
+          ? req.timeoutMs
+          : undefined,
+      requestedIdleTimeoutMs:
+        typeof req.idleTimeoutMs === 'number' && Number.isFinite(req.idleTimeoutMs)
+          ? req.idleTimeoutMs
+          : undefined,
+      scheduling: catalog.scheduling,
+    });
+
+  let timeoutReason: string | undefined;
+  let totalTimer: ReturnType<typeof setTimeout> | undefined;
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  let rejectTimeout: ((err: Error) => void) | undefined;
+
+  const clearTimers = () => {
+    if (totalTimer !== undefined) {
+      clearTimeout(totalTimer);
+      totalTimer = undefined;
+    }
+    if (idleTimer !== undefined) {
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
+    }
+  };
+
+  const triggerTimeout = (reason: string) => {
+    if (timeoutReason) return;
+    timeoutReason = reason;
+    clearTimers();
+    if (activeRawSessionId) {
+      void adapter.cancel(activeRawSessionId).catch(() => undefined);
+    }
+    void adapter.dispose().catch(() => undefined);
+    const err = new Error(reason);
+    err.name = 'TimeoutError';
+    rejectTimeout?.(err);
+  };
+
+  const resetIdleTimer = () => {
+    if (idleTimer !== undefined) {
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
+    }
+    if (!effectiveIdleTimeoutMs || effectiveIdleTimeoutMs <= 0 || timeoutReason) {
+      return;
+    }
+    idleTimer = setTimeout(() => {
+      triggerTimeout(
+        `Task timed out after ${effectiveIdleTimeoutMs}ms of inactivity (idle watchdog)`,
+      );
+    }, effectiveIdleTimeoutMs);
+    unrefTimerIfPossible(idleTimer);
+  };
+
+  const hasInnerTimeout =
+    (effectiveTimeoutMs !== undefined && effectiveTimeoutMs > 0) ||
+    (effectiveIdleTimeoutMs !== undefined && effectiveIdleTimeoutMs > 0);
+  const timeoutPromise = hasInnerTimeout
+    ? new Promise<never>((_resolve, reject) => {
+        rejectTimeout = reject;
+      })
+    : undefined;
+  if (effectiveTimeoutMs !== undefined && effectiveTimeoutMs > 0) {
+    totalTimer = setTimeout(() => {
+      triggerTimeout(`Task timed out after ${effectiveTimeoutMs}ms`);
+    }, effectiveTimeoutMs);
+    unrefTimerIfPossible(totalTimer);
+  }
+  resetIdleTimer();
+
   try {
     const effectiveModel = requestedModel ?? targetConfig.defaultModel;
     const explicitReasoning =
@@ -1021,7 +1095,7 @@ export async function runExecAction(
       (!requestedModel || requestedModel === targetConfig.defaultModel
         ? targetConfig.defaultReasoningEffort
         : undefined);
-    const result = await adapter.runTurn(
+    const turnPromise = adapter.runTurn(
       {
         cwd,
         prompt: effectivePrompt,
@@ -1032,21 +1106,25 @@ export async function runExecAction(
       },
       {
         onSessionCreated: (sid) => {
+          resetIdleTimer();
           activeRawSessionId = sid;
           ensureInit();
           emit({ type: 'phase', phase: 'thinking' });
         },
         onConfigOptions: (models, currentModel) => {
+          resetIdleTimer();
           updateActiveModelFromOptions(models, currentModel);
         },
         onThought: (chunk) => {
           if (typeof chunk !== 'string' || !chunk) return;
+          resetIdleTimer();
           trackStream(chunk);
           if (thoughtBuffer.length < COMPANION_MAX_THINKING_CHARS) {
             thoughtBuffer += chunk.slice(0, COMPANION_MAX_THINKING_CHARS - thoughtBuffer.length);
           }
         },
         onToolCall: (activity) => {
+          resetIdleTimer();
           ensureInit();
           flushThoughts();
           const toolName =
@@ -1061,6 +1139,7 @@ export async function runExecAction(
           });
         },
         onToolResult: (callId, status, outputPreview) => {
+          resetIdleTimer();
           endedToolCalls.add(callId);
           const prev = tools.get(callId);
           const denied = deniedPermissions.find((entry) => entry.toolCallId === callId);
@@ -1080,12 +1159,14 @@ export async function runExecAction(
         },
         onText: (chunk) => {
           if (typeof chunk !== 'string' || !chunk) return;
+          resetIdleTimer();
           trackStream(chunk);
           ensureInit();
           flushThoughts();
           emit({ type: 'delta', text: chunk });
         },
         onUsage: (u) => {
+          resetIdleTimer();
           latestRawUsage = u;
           const formatted = toCompanionUsage(u);
           const { contextWindow, ...counts } = formatted;
@@ -1097,6 +1178,7 @@ export async function runExecAction(
           });
         },
         onPermissionRequest: async (permReq) => {
+          resetIdleTimer();
           const evaluation = evaluateCompanionPermission({
             tier: permission,
             workspaceRoot: cwd,
@@ -1118,6 +1200,13 @@ export async function runExecAction(
         },
       },
     );
+    if (timeoutPromise) {
+      void turnPromise.catch(() => undefined);
+    }
+    const result = timeoutPromise
+      ? await Promise.race([turnPromise, timeoutPromise])
+      : await turnPromise;
+    clearTimers();
 
     if (deps.signal?.aborted) {
       if (result.usage) {
@@ -1210,7 +1299,12 @@ export async function runExecAction(
 
     return { ok: true, exitCode: 0 };
   } catch (error) {
+    clearTimers();
     const finishedAt = now();
+    if (timeoutReason) {
+      await recordLedgerOutcome('failed', finishedAt, '');
+      return fail('timeout', timeoutReason);
+    }
     if (isAbortError(error, deps.signal)) {
       await recordLedgerOutcome('cancelled', finishedAt, '');
       return fail('ABORT_ERR', 'Companion adapter execution aborted');
@@ -1222,6 +1316,7 @@ export async function runExecAction(
     }
     return fail('agent-execution-failed', msg);
   } finally {
+    clearTimers();
     deps.signal?.removeEventListener('abort', onAbort);
     await adapter.dispose().catch(() => undefined);
   }

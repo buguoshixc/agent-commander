@@ -576,11 +576,13 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
       const payload: Record<string, unknown> = {
         commanderEnabled: settings.commanderEnabled,
         defaultPermission: settings.defaultPermission,
+        enforceSettingsPermission: settings.enforceSettingsPermission === true,
         defaultAgentId: settings.defaultAgentId,
         defaultModel: settings.defaultModel,
         defaultReasoningEffort: settings.defaultReasoningEffort,
         autoWorktree: settings.autoWorktree,
         toolProfile,
+        ...(settings.scheduling ? { scheduling: settings.scheduling } : {}),
         ...(settings.worktreeDefaults ? { worktreeDefaults: settings.worktreeDefaults } : {}),
         agents,
         unavailableCount,
@@ -589,8 +591,23 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
         ...(usageSummary ? { usageSummary } : {}),
       };
 
+      const timeoutParts: string[] = [];
+      if (settings.scheduling?.defaultTaskTimeoutMs !== undefined) {
+        timeoutParts.push(`defaultTimeout=${settings.scheduling.defaultTaskTimeoutMs}ms`);
+      }
+      if (settings.scheduling?.maxTaskTimeoutMs !== undefined) {
+        timeoutParts.push(`maxTimeout=${settings.scheduling.maxTaskTimeoutMs}ms`);
+      }
+      if (settings.scheduling?.defaultIdleTimeoutMs !== undefined) {
+        timeoutParts.push(`defaultIdleTimeout=${settings.scheduling.defaultIdleTimeoutMs}ms`);
+      }
+      const timeoutSuffix = timeoutParts.length > 0 ? ` ${timeoutParts.join(' ')}` : '';
+      const enforceSuffix = settings.enforceSettingsPermission
+        ? ' enforceSettingsPermission=true'
+        : '';
+
       const summaryLines = [
-        `commanderEnabled=${settings.commanderEnabled} defaultAgent=${settings.defaultAgentId} defaultPermission=${settings.defaultPermission} autoWorktree=${settings.autoWorktree} toolProfile=${toolProfile}`,
+        `commanderEnabled=${settings.commanderEnabled} defaultAgent=${settings.defaultAgentId} defaultPermission=${settings.defaultPermission}${enforceSuffix} autoWorktree=${settings.autoWorktree} toolProfile=${toolProfile}${timeoutSuffix}`,
         ...agents.map(
           (a) =>
             `- ${a.id} (${a.protocol}): installed=${a.installed} enabled=${a.enabled} models=${a.models.length}${
@@ -662,6 +679,7 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
         ...args,
         ...(args.priority !== undefined ? { priority: args.priority } : {}),
         ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
+        ...(args.idleTimeoutMs !== undefined ? { idleTimeoutMs: args.idleTimeoutMs } : {}),
       });
       return {
         content: [
@@ -1252,7 +1270,7 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
         content: [
           {
             type: 'text',
-            text: `Updated settings (permission=${settings.defaultPermission}, toolProfile=${settings.toolProfile ?? 'compact'})`,
+            text: `Updated settings (permission=${settings.defaultPermission}, enforceSettingsPermission=${settings.enforceSettingsPermission === true}, toolProfile=${settings.toolProfile ?? 'compact'})`,
           },
         ],
         structuredContent: state as unknown as Record<string, unknown>,
