@@ -1,4 +1,5 @@
 import type { AgentConfig, AgentRuntimeInfo } from '../../shared/types.js';
+import type { HostPlatform } from '../config/host-platform.js';
 import type { ConfigStore } from '../config/store.js';
 import { AcpAdapter, isTransientProbeTimeoutError } from './acp-adapter.js';
 import { CliAdapter } from './cli-adapter.js';
@@ -10,6 +11,7 @@ export type AdapterFactory = (config: AgentConfig, dataDir: string) => ExternalA
 
 export interface AdapterRegistryOptions {
   hostBridge?: HostBridge;
+  hostPlatform?: HostPlatform;
 }
 
 export interface ListRuntimeInfoOptions {
@@ -60,9 +62,10 @@ function defaultAdapterFactory(
   config: AgentConfig,
   dataDir: string,
   hostBridge: HostBridge,
+  hostPlatform: HostPlatform,
 ): ExternalAgentAdapter {
   if (config.protocol === 'host') {
-    return new HostAdapter(config, hostBridge);
+    return new HostAdapter(config, hostBridge, hostPlatform);
   }
   return config.protocol === 'acp'
     ? new AcpAdapter(config, undefined, dataDir)
@@ -92,6 +95,7 @@ export class AdapterRegistry {
   private disposed = false;
 
   private readonly hostBridge: HostBridge;
+  private readonly hostPlatform: HostPlatform;
 
   constructor(
     private readonly configStore: ConfigStore,
@@ -99,9 +103,11 @@ export class AdapterRegistry {
     options?: AdapterRegistryOptions,
   ) {
     this.hostBridge = options?.hostBridge ?? new HostBridge();
+    this.hostPlatform = options?.hostPlatform ?? 'antigravity';
     this.factory =
       factory ??
-      ((config, dataDir) => defaultAdapterFactory(config, dataDir, this.hostBridge));
+      ((config, dataDir) =>
+        defaultAdapterFactory(config, dataDir, this.hostBridge, this.hostPlatform));
   }
 
   getHostBridge(): HostBridge {

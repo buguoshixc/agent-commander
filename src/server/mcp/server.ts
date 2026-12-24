@@ -8,6 +8,7 @@ import {
   registerAppTool,
 } from '@modelcontextprotocol/ext-apps/server';
 import { McpServer, type RegisteredTool } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { z } from 'zod';
 import type {
   AgentQuotaStatus,
   DiffSummary,
@@ -17,6 +18,11 @@ import type {
   UsageDashboardSummary,
 } from '../../shared/types.js';
 import type { AdapterRegistry } from '../adapters/registry.js';
+import {
+  prefersWebPanelFallback,
+  supportsAntigravityHostSubagent,
+  type HostPlatform,
+} from '../config/host-platform.js';
 import type { ConfigStore } from '../config/store.js';
 import type { DashboardStateOrUnchangedOptions, TaskManager } from '../tasks/manager.js';
 import type { WorkflowEngine } from '../workflows/engine.js';
@@ -53,6 +59,7 @@ import {
   WaitTaskInputSchema,
 } from './schemas.js';
 import { formatHostHandoffBlock, HOST_PROMPT_TEXT_LIMIT } from './host-handoff-text.js';
+import { AppToolRegistry, WebPanelServer } from './web-panel.js';
 import { registerWorkflowMcpTools } from './workflow-tools.js';
 
 export const PANEL_URI = 'ui://agent-commander/panel.html';
@@ -488,17 +495,95 @@ export interface CommanderServerDeps {
   registry: AdapterRegistry;
   taskManager: TaskManager;
   workflowEngine?: WorkflowEngine;
+  hostPlatform?: HostPlatform;
+  enableWebPanel?: boolean;
+  openBrowser?: boolean;
+  webPanel?: WebPanelServer;
+  appToolRegistry?: AppToolRegistry;
+}
+
+function buildAppToolInputParser(inputSchema: unknown): z.ZodTypeAny | undefined {
+  if (!inputSchema || typeof inputSchema !== 'object') return undefined;
+  if (typeof (inputSchema as { safeParse?: unknown }).safeParse === 'function') {
+    return inputSchema as z.ZodTypeAny;
+  }
+  return z.object(inputSchema as z.ZodRawShape);
+}
+
+function installAppToolCapture(server: McpServer, appToolRegistry: AppToolRegistry): void {
+  const originalRegisterTool = server.registerTool.bind(server) as unknown as (
+    name: string,
+    config: unknown,
+    callback: unknown,
+  ) => RegisteredTool;
+  const patchedRegisterTool = (
+    name: string,
+    config: unknown,
+    callback: unknown,
+  ): RegisteredTool => {
+    if (typeof name === 'string' && name.startsWith('app_')) {
+      const parser = buildAppToolInputParser(
+        (config as { inputSchema?: unknown } | undefined)?.inputSchema,
+      );
+      const toolCallback = callback as (
+        args: Record<string, unknown>,
+        extra?: unknown,
+      ) => unknown;
+      appToolRegistry.register(name, async (rawArgs) => {
+        const parsedArgs = parser ? parser.parse(rawArgs ?? {}) : rawArgs ?? {};
+        const result = await toolCallback(parsedArgs as Record<string, unknown>);
+        return result as unknown as Record<string, unknown>;
+      });
+    }
+    return originalRegisterTool(name, config, callback);
+  };
+  (server as unknown as { registerTool: typeof patchedRegisterTool }).registerTool =
+    patchedRegisterTool;
 }
 
 export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
   const { configStore, registry, taskManager, workflowEngine } = deps;
   const resolveToolProfile = (): ToolProfile =>
     configStore.getSettings().toolProfile ?? 'compact';
+  const hostPlatform = deps.hostPlatform ?? 'antigravity';
+  const supportsHostSubagent = supportsAntigravityHostSubagent(hostPlatform);
+  const appToolRegistry = deps.appToolRegistry ?? new AppToolRegistry();
+  const webPanelEnabled = deps.enableWebPanel ?? prefersWebPanelFallback(hostPlatform);
+  const webPanel = webPanelEnabled
+    ? deps.webPanel ??
+      new WebPanelServer({
+        getPanelHtml: resolvePanelHtml,
+        invokeAppTool: (name, args) => appToolRegistry.invoke(name, args),
+        hostPlatform,
+        ...(deps.openBrowser !== undefined ? { openBrowser: deps.openBrowser } : {}),
+      })
+    : undefined;
 
   const server = new McpServer({
     name: 'agent-commander',
     version: '0.8.0',
   });
+  installAppToolCapture(server, appToolRegistry);
+
+  if (webPanel) {
+    const originalClose = server.close.bind(server);
+    server.close = async (): Promise<void> => {
+      try {
+        await originalClose();
+      } finally {
+        await Promise.resolve()
+          .then(() => webPanel.close())
+          .catch(() => undefined);
+      }
+    };
+    const previousOnClose = server.server.onclose;
+    server.server.onclose = (): void => {
+      void Promise.resolve()
+        .then(() => webPanel.close())
+        .catch(() => undefined);
+      previousOnClose?.();
+    };
+  }
 
   // 1. Register MCP App UI HTML resource
   registerAppResource(
@@ -543,7 +628,10 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
     {
       title: 'List External Agents',
       description:
-        'Check commander mode status, default permission tier, locally available & enabled external agents (DSH, Qoder Desktop / Qoder CN, and other ACP/CLI agents), live models/reasoning options, compact quota status, and active tasks. Defaults to available & enabled agents with unavailableCount summary (pass includeUnavailable=true for all presets). Pass includeUsage=true (with optional usageRange/agentId) to include token/cost/speed usage statistics. Agent agentId="antigravity-subagent" (protocol host) routes work back to the host\'s own built-in subagents via host handoffs.',
+        'Check commander mode status, default permission tier, locally available & enabled external agents (DSH, Qoder Desktop / Qoder CN, and other ACP/CLI agents), live models/reasoning options, compact quota status, and active tasks. Defaults to available & enabled agents with unavailableCount summary (pass includeUnavailable=true for all presets). Pass includeUsage=true (with optional usageRange/agentId) to include token/cost/speed usage statistics.' +
+        (supportsHostSubagent
+          ? ' Agent agentId="antigravity-subagent" (protocol host) routes work back to the host\'s own built-in subagents via host handoffs.'
+          : ''),
       inputSchema: ListAgentsInputSchema,
       annotations: READ_ONLY_ANNOTATIONS,
     },
@@ -671,7 +759,10 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
     {
       title: 'Dispatch Task to External Agent',
       description:
-        'Delegate a coding, refactoring, debugging, or shell task to an external agent (such as DSH, Qoder Desktop / Qoder CN, or another ACP or CLI worker). Supports hybrid async wait (waitMs=0 for parallel fan-out), Git worktree isolation, model overrides, and multi-turn sessionId follow-ups. Use agentId="antigravity-subagent" to route work back to the host\'s own built-in subagents (Orchestrator mode): the response contains a HOST HANDOFF block to run with invoke_subagent, then report back via manage_task(action="complete_host") (or complete_host_task in full profile).',
+        'Delegate a coding, refactoring, debugging, or shell task to an external agent (such as DSH, Qoder Desktop / Qoder CN, or another ACP or CLI worker). Supports hybrid async wait (waitMs=0 for parallel fan-out), Git worktree isolation, model overrides, and multi-turn sessionId follow-ups.' +
+        (supportsHostSubagent
+          ? ' Use agentId="antigravity-subagent" to route work back to the host\'s own built-in subagents (Orchestrator mode): the response contains a HOST HANDOFF block to run with invoke_subagent, then report back via manage_task(action="complete_host") (or complete_host_task in full profile).'
+          : ''),
       inputSchema: DispatchTaskInputSchema,
     },
     async (args) => {
@@ -774,7 +865,9 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
       {
         title: 'Manage External Task',
         description:
-          'Manage task lifecycle with flat actions: status (non-blocking check for one taskId or recent tasks), cancel (stop an active task), discard (cancel and remove task worktree/branch), or complete_host (submit host subagent final report for agentId="antigravity-subagent"; never fabricate outputText).',
+          supportsHostSubagent
+            ? 'Manage task lifecycle with flat actions: status (non-blocking check for one taskId or recent tasks), cancel (stop an active task), discard (cancel and remove task worktree/branch), or complete_host (submit host subagent final report for agentId="antigravity-subagent"; never fabricate outputText).'
+            : 'Manage task lifecycle with flat actions: status (non-blocking check for one taskId or recent tasks), cancel (stop an active task), or discard (cancel and remove task worktree/branch).',
         inputSchema: ManageTaskInputSchema,
       },
       async (args) => {
@@ -918,7 +1011,9 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
       {
         title: 'Complete Host Handoff Task',
         description:
-          'Submit the result of a host handoff after running it with your own built-in subagent (invoke_subagent). Required to finish tasks routed to agentId="antigravity-subagent". Never fabricate outputText — pass the subagent\'s actual final report.',
+          supportsHostSubagent
+            ? 'Submit the result of a host handoff after running it with your own built-in subagent (invoke_subagent). Required to finish tasks routed to agentId="antigravity-subagent". Never fabricate outputText — pass the subagent\'s actual final report.'
+            : 'Submit the result of a host handoff task. Never fabricate outputText — pass the subagent\'s actual final report.',
         inputSchema: CompleteHostTaskInputSchema,
       },
       async (args) => {
@@ -1159,16 +1254,23 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
         usageRange: args.usageRange,
         includeUsage: args.includeUsage ?? true,
       });
+      const initialTab = args.tab ?? 'workers';
+      let panelUrl: string | undefined;
+      if (webPanel) {
+        panelUrl = (await webPanel.openPanel(initialTab)).url;
+      }
+      const panelLine = panelUrl ? `\nWeb Control Panel: ${panelUrl}` : '';
       return {
         content: [
           {
             type: 'text',
-            text: `Agent Commander panel ready (commanderEnabled=${state.settings.commanderEnabled}, defaultPermission=${state.settings.defaultPermission}, tasks=${state.tasks.length}).`,
+            text: `Agent Commander panel ready (commanderEnabled=${state.settings.commanderEnabled}, defaultPermission=${state.settings.defaultPermission}, tasks=${state.tasks.length}).${panelLine}`,
           },
         ],
         structuredContent: {
           ...state,
-          initialTab: args.tab ?? 'workers',
+          initialTab,
+          ...(panelUrl ? { panelUrl, hostPlatform } : {}),
         },
       };
     },
@@ -1741,6 +1843,7 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
     configStore,
     taskManager,
     workflowEngine,
+    hostPlatform,
   });
   fullOnlyTools.push(...workflowTools.fullOnlyTools);
 

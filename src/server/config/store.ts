@@ -17,6 +17,7 @@ import type {
   WorktreeDefaultsConfig,
 } from '../../shared/types.js';
 import { atomicWriteJson, cleanupOrphanTmpFiles } from '../storage/atomic-fs.js';
+import { detectHostPlatform } from './host-platform.js';
 import { BUILTIN_AGENT_PRESETS } from './presets.js';
 
 export { atomicWriteJson };
@@ -176,16 +177,13 @@ function readDirSetting(value: string | undefined): string | undefined {
   return trimmed;
 }
 
-function hasEnvValue(value: string | undefined): boolean {
-  return Boolean(value && value.trim());
-}
-
 /**
  * Resolve the persistent data directory for Agent Commander.
  *
  * Order: explicit Agent Commander override, host-injected plugin data
- * (Antigravity `${PLUGIN_DATA}`, Qoder `${QODER_PLUGIN_DATA}`), Qoder config
- * root when running inside Qoder, then the Antigravity plugin-data default.
+ * (Antigravity `${PLUGIN_DATA}`, Qoder `${QODER_PLUGIN_DATA}`, Claude Code
+ * `${CLAUDE_PLUGIN_DATA}`), then the detected host's config root, falling back
+ * to the Antigravity plugin-data default.
  */
 export function resolveDefaultDataDir(options: ResolveDefaultDataDirOptions = {}): string {
   const env = options.env ?? process.env;
@@ -195,22 +193,20 @@ export function resolveDefaultDataDir(options: ResolveDefaultDataDirOptions = {}
   const explicitDir =
     readDirSetting(env.AGENT_COMMANDER_DATA_DIR) ??
     readDirSetting(env.PLUGIN_DATA) ??
-    readDirSetting(env.QODER_PLUGIN_DATA);
+    readDirSetting(env.QODER_PLUGIN_DATA) ??
+    readDirSetting(env.CLAUDE_PLUGIN_DATA);
   if (explicitDir) {
     return path.resolve(explicitDir);
   }
 
-  const hostHint = options.hostHint?.trim().toLowerCase();
+  const hostPlatform = detectHostPlatform({
+    hostHint: options.hostHint,
+    env,
+    moduleDir,
+  });
   const moduleDirQoderRoot = QODER_CACHE_PATH_PATTERN.exec(moduleDir)?.[1];
-  const isQoderHost =
-    hostHint === 'qoder' ||
-    hasEnvValue(env.QODER_CONFIG_DIR) ||
-    hasEnvValue(env.QODERCN_CONFIG_DIR) ||
-    hasEnvValue(env.QODER_HOME) ||
-    hasEnvValue(env.QODER_PLUGIN_ROOT) ||
-    Boolean(moduleDirQoderRoot);
 
-  if (isQoderHost) {
+  if (hostPlatform === 'qoder') {
     const cliHome = readDirSetting(env.QODER_CLI_HOME);
     const cliDirName = readDirSetting(env.QODER_CONFIG_DIR_NAME);
     const qoderConfigRoot =
@@ -224,6 +220,26 @@ export function resolveDefaultDataDir(options: ResolveDefaultDataDirOptions = {}
         : path.join(homeDir, '.qoder'));
 
     return path.join(qoderConfigRoot, 'plugins', 'data', 'agent-commander');
+  }
+
+  if (hostPlatform === 'claude') {
+    const claudeConfigRoot = readDirSetting(env.CLAUDE_CONFIG_DIR) ?? path.join(homeDir, '.claude');
+    return path.join(claudeConfigRoot, 'plugins', 'data', 'agent-commander');
+  }
+
+  if (hostPlatform === 'codex') {
+    const codexHome = readDirSetting(env.CODEX_HOME) ?? path.join(homeDir, '.codex');
+    return path.join(codexHome, 'plugins', 'data', 'agent-commander');
+  }
+
+  if (hostPlatform === 'opencode') {
+    const xdgConfigHome = readDirSetting(env.XDG_CONFIG_HOME);
+    const openCodeConfigRoot =
+      readDirSetting(env.OPENCODE_CONFIG_DIR) ??
+      (xdgConfigHome
+        ? path.join(xdgConfigHome, 'opencode')
+        : path.join(homeDir, '.config', 'opencode'));
+    return path.join(openCodeConfigRoot, 'plugin-data', 'agent-commander');
   }
 
   return path.join(homeDir, '.gemini', 'config', 'plugin-data', 'agent-commander');

@@ -1,0 +1,19 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "commander": {
+        "type": "local",
+        "command": ["node", "<INSTALL_DIR>/dist/server/index.mjs", "--host=opencode"],
+        "environment": {
+          "NODE_USE_ENV_PROXY": "0"
+        },
+        "disabled": false,
+        "timeout": {
+          "startup": 30000,
+          "execution": 180000
+        }
+      }
+    }
+  }
+}

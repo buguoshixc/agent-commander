@@ -2,7 +2,7 @@
 
 简体中文 | [English](./README.en.md) | [QQ 交流群](#交流群)
 
-这是一个以 **Antigravity 完整插件**、**Qoder / Qoder CN 插件**和 **Agy Powertools 伴生适配器**三种形态分发的 MCP 服务/应用：以宿主 Agent 作为**总指挥官（Commander）**，统筹并调度外部编码 Agent（DSH、Qoder 桌面端、Qoder CLI、Claude Code、Codex、Gemini CLI、CodeBuddy、Qwen Code、Kimi CLI、Cursor Agent、GitHub Copilot CLI、OpenCode、Kiro、Junie、Goose、Auggie、Mistral Vibe、Cline、Factory Droid、Amp、Devin、OpenHands、Aider、Continue、Crush、Trae Agent 等，内置 43 个 ACP / CLI / 宿主子代理预设），提供分级权限管控、Git Worktree 隔离、多节点工作流编排以及统一的可视化控制面板。
+这是一个以 **Antigravity 完整插件**、**Qoder / Qoder CN 插件**、**Claude Code 插件**、**OpenAI Codex 插件**、**OpenCode 插件**和 **Agy Powertools 伴生适配器**六种形态分发的 MCP 服务/应用：以宿主 Agent 作为**总指挥官（Commander）**，统筹并调度外部编码 Agent（DSH、Qoder 桌面端、Qoder CLI、Claude Code、Codex、Gemini CLI、CodeBuddy、Qwen Code、Kimi CLI、Cursor Agent、GitHub Copilot CLI、OpenCode、Kiro、Junie、Goose、Auggie、Mistral Vibe、Cline、Factory Droid、Amp、Devin、OpenHands、Aider、Continue、Crush、Trae Agent 等，内置 43 个 ACP / CLI / 宿主子代理预设），提供分级权限管控、Git Worktree 隔离、多节点工作流编排以及统一的可视化控制面板；在 Claude Code、Codex、OpenCode 等不支持内联 MCP App 的宿主中，`open_commander_panel` 会自动切换到受 Token 保护的 **Localhost Web Control Panel** 并返回 `panelUrl`。
 
 > **建议安装完整版插件以获得最佳体验**：如果你也在使用 [Agy Powertools](https://github.com/WhiteBr1ck/agy-powertools)，虽然可以单独安装伴生适配器（`agy-powertools-mods-agent-commander`），但仍**强烈建议安装（或并排安装）完整版 Agent Commander 插件**，以解锁完整可视化控制面板、单 Agent 默认模型/推理强度与配额管理、Git Worktree Diff 审查与合并、交互式高危审批、多任务工作流，以及 `antigravity-subagent` 内部宿主子代理（Orchestrator 模式）。
 
@@ -18,11 +18,14 @@
 | --- | --- | --- | --- |
 | **Antigravity 完整版**（`plugin/`） | 完整 MCP Server + 单文件 Commander 面板（`dist/ui/commander.html`）+ Worktree / Workflow / Quota / Usage 管理 | 精简常驻 `AGENTS.md`（约 15–25 行）+ 按需加载 `SKILL.md` | Antigravity IDE / App 用户；需要完整多 Agent 编排能力 |
 | **Qoder / Qoder CN 插件**（`qoder-plugin/`） | 完整 MCP Server + Commander 面板 + 按需加载 `SKILL.md` 与 `/commander` 斜杠命令 | **零常驻 `AGENTS.md`** | Qoder Desktop / Qoder CN 用户 |
+| **Claude Code 插件**（`claude-plugin/`） | 完整 MCP Server + Localhost Web Control Panel 回退 + 按需加载 `SKILL.md` 与 `/commander` 命令 | **零常驻 `CLAUDE.md` 规则** | Claude Code 用户；需要 Web 控制面板与多 Agent 编排 |
+| **OpenAI Codex 插件**（`codex-plugin/`） | 完整 MCP Server + Localhost Web Control Panel 回退 + 按需加载 `SKILL.md` + 自动合并 `config.toml` | **零常驻规则文件** | OpenAI Codex 用户 |
+| **OpenCode 插件**（`opencode-plugin/`） | 完整 MCP Server + Localhost Web Control Panel 回退 + 按需加载 `SKILL.md` 与 `/commander` 命令 + JSON/JSONC 配置合并（v2 与 `--legacy-schema`） | **零常驻规则文件** | OpenCode 用户 |
 | **Agy Powertools 伴生版**（`powertools-mod/`） | 轻量 Subagent Adapter（`dist/adapter.mjs`）+ Companion Quota Protocol v1 + 与完整版共享 `usage-ledger.jsonl` 同步 | **零规则注入**：无 `AGENTS.md`、无 `SKILL.md`、无 `mcp_config.json` | Agy Powertools 用户；只需要 Subagent 路由与统一配额/用量胶囊（pills），不想要 MCP 工具或规则开销 |
 
-> **安装入口**：Antigravity 完整版见[方式一：让 Agent 一键安装（推荐）](#方式一让-agent-一键安装推荐)与[方式二：手动从源码构建安装](#方式二手动从源码构建安装)；Qoder / Qoder CN 宿主见[安装为 Qoder / Qoder CN 插件](#安装为-qoder--qoder-cn-插件)；Agy Powertools 用户见[作为 Agy Powertools 伴生插件安装](#作为-agy-powertools-伴生插件安装)。
+> **安装入口**：Antigravity 完整版见[方式一：让 Agent 一键安装（推荐）](#方式一让-agent-一键安装推荐)与[方式二：手动从源码构建安装](#方式二手动从源码构建安装)；Qoder / Qoder CN 宿主见[安装为 Qoder / Qoder CN 插件](#安装为-qoder--qoder-cn-插件)；Claude Code 宿主见[安装为 Claude Code 插件](#安装为-claude-code-插件)；Codex 宿主见[安装为 OpenAI Codex 插件](#安装为-openai-codex-插件)；OpenCode 宿主见[安装为 OpenCode 插件](#安装为-opencode-插件)；Agy Powertools 用户见[作为 Agy Powertools 伴生插件安装](#作为-agy-powertools-伴生插件安装)。
 >
-> **安装包提示**：Antigravity 完整版无需下载 Release ZIP；Qoder 宿主使用 `agent-commander-qoder-<version>.zip`；Agy Powertools 伴生版使用 `agy-powertools-mods-agent-commander-<version>.zip`（配套 `.sha256` 仅为压缩包完整性校验文件，不是插件本体）；GitHub 的 `Source code (zip)` / `Source code (tar.gz)` 快照不包含编译后的 `dist/`，普通用户无需下载。
+> **安装包提示**：统一执行 `npm run build:release` 会依次构建全部 6 个平台包，并在 `dist/` 中生成 `agent-commander-antigravity-<version>.zip`、`agent-commander-qoder-<version>.zip`、`agent-commander-claude-code-<version>.zip`、`agent-commander-codex-<version>.zip`、`agent-commander-opencode-<version>.zip`、`agy-powertools-mods-agent-commander-<version>.zip`，每个 `.zip` 都配套 `.zip.sha256` 校验文件（`<hex>  <basename>` 格式，仅为完整性校验文件，不是插件本体），并写出记录全部产物、大小与 SHA-256 摘要的 `dist/release-manifest.json`。Antigravity 也可继续通过源码 `npm run install:plugin` 安装。GitHub 的 `Source code (zip)` / `Source code (tar.gz)` 快照不包含编译后的 `dist/`，普通用户无需下载。
 
 ## 核心特性
 
@@ -39,7 +42,7 @@
   - `merge_workflow`：跨分支冲突矩阵预检（`dryRun: true`）与原子暂存合并（`dryRun: false`，`strategy` 取 `apply` 或 `merge_commit`，可选 `verifyCommand`）；发生冲突或校验失败时主工作区保持不变。
 - **调度池、容错与断点恢复**：全局 + 单 Agent 双层并发池（`maxConcurrentTasks`、`perAgentMaxConcurrency`）、优先级队列（返工与冲突解决节点以高优先级运行）以及滚动窗口 RPM 软退避排队。工作流失败节点会先在干净 Worktree 中重试，再按有序 `fallbackChain` 切换目标；超时、崩溃或硬配额拦截会自动故障切换，但**不会**在用户拒绝审批或显式取消后重试或回退。`workflows.json` 会在服务重启后保留已完成节点与 Worktree，并将中断的工作流暂停以等待 `manage_workflow({ workflowId, action: "resume" })`，`manage_workflow({ action: "prune_worktrees" })` 用于回收孤儿 Worktree。
 - **拆分式任务持久化**：任务状态拆分为 `tasks-index.json` 索引、`tasks/<taskId>.json` 任务详情与滚动归档（rolling archive），全部采用原子写入；旧版 `tasks.json` 会自动无损迁移。
-- **一体化 MCP App 控制面板**：通过 `open_commander_panel` 启动单文件自包含 HTML 面板（`dist/ui/commander.html`），可在侧边栏或辅助面板中切换指挥模式、调整默认权限、探测模型并审批或合并任务。面板还提供调度池状态栏、批量审批操作、带轻量 SVG DAG 拓扑的 Workflow 卡片、Best-of-N Arena 方案对比与胜者合并、冲突矩阵预检与原子合并、孤儿 Worktree 清理，以及「Agent 与模型」分页中的并发、回退链与 MCP 工具集配置。
+- **一体化 MCP App 控制面板与 Localhost Web 回退**：通过 `open_commander_panel` 启动单文件自包含 HTML 面板（`dist/ui/commander.html`），可在侧边栏或辅助面板中切换指挥模式、调整默认权限、探测模型并审批或合并任务。面板还提供调度池状态栏、批量审批操作、带轻量 SVG DAG 拓扑的 Workflow 卡片、Best-of-N Arena 方案对比与胜者合并、冲突矩阵预检与原子合并、孤儿 Worktree 清理，以及「Agent 与模型」分页中的并发、回退链与 MCP 工具集配置。在 Claude Code、Codex、OpenCode 宿主中，面板自动以受随机 Token 保护的 **Localhost Web Control Panel**（`http://127.0.0.1:<port>/?token=...`）提供，并在 `open_commander_panel` 的 `structuredContent.panelUrl` 中返回地址。
 - **精简工具集与响应预算**：`toolProfile` 默认 `compact`（10 个核心模型可见工具），`full` 保留全部 17 个旧版工具；`list_agents` 默认仅返回本机已安装且启用的 Agent 与 `unavailableCount`，`wait_task` / Diff 超大输出会平滑截断并保留 `diffStat` 与 Commander 面板指引。
 
 ## Preset 实机兼容分级说明
@@ -121,7 +124,7 @@
 
 - **Node.js 22+** 与 **npm**
 - **Git**（用于自动 Worktree 隔离、Diff 检查与合并工作流）
-- **Antigravity** 和/或 **Qoder / Qoder CN**（插件宿主环境）
+- **Antigravity**、**Qoder / Qoder CN**、**Claude Code**、**OpenAI Codex** 和/或 **OpenCode**（按所选分发形态选择对应宿主环境）
 - 系统 `PATH` 中至少安装了一个外部编码 Agent（例如 `dsh`、`qodercli`、`claude`、`codex`、`gemini`、`codebuddy`、`qwen`、`kimi`、`cursor-agent` / `agent`、`copilot`、`opencode`、`kiro-cli`、`junie`、`goose`、`auggie`、`vibe-acp`、`cline`、`droid`、`amp`、`devin`、`openhands`、`aider`、`cn`、`crush` 或 `trae-cli`）
 
 ### 方式一：让 Agent 一键安装（推荐）
@@ -199,6 +202,126 @@ qoderclicn plugins install ./dist/qoder-plugin
 
 随后在 Qoder CLI 中执行 `/plugins reload`（或新建会话 / 重启 Qoder），即可使用 `/commander`，或从左侧边栏 **More → Agent Commander**、会话右侧边栏 **+ → Apps → Agent Commander** 打开面板。以中文为主的完整说明见 [`qoder-plugin/README.md`](./qoder-plugin/README.md)。
 
+### 安装为 Claude Code 插件
+
+仓库自带原生 Claude Code 插件包 `claude-plugin/`：清单在 `.claude-plugin/plugin.json`，MCP 服务在 `.mcp.json` 中声明（`${CLAUDE_PLUGIN_ROOT}/dist/server/index.mjs --host=claude`），并附带按需加载的 `agent-commander` 技能与 `/commander` 命令；**不写入任何常驻 `CLAUDE.md`**。
+
+**方式一：直接加载解压目录（免全局安装）** — 从 [GitHub Releases](https://github.com/buguoshixc/agent-commander/releases/latest) 下载 `agent-commander-claude-code-<version>.zip`，解压后直接运行：
+
+```bash
+claude --plugin-dir <解压目录>
+```
+
+压缩包根目录即插件根目录（含 `.claude-plugin/plugin.json`、`.mcp.json`、`skills/`、`commands/`、`scripts/install.mjs`、`dist/server/index.mjs` 与 `dist/ui/commander.html`），无需 `npm install`。
+
+**方式二：用户级安装（零依赖脚本，直接在 Release ZIP 解压目录内执行）**：
+
+```bash
+node scripts/install.mjs
+node scripts/install.mjs --config-dir "/path/to/.claude" --claude-json "/path/to/.claude.json"
+node scripts/install.mjs --dry-run     # 只打印将写入的路径与 JSON 变化，不落盘
+node scripts/install.mjs --uninstall   # 移除 MCP 条目、插件、技能与命令
+node scripts/install.mjs --help
+```
+
+默认会把自包含插件复制到 `<configDir>/plugins/agent-commander/`，安装 `<configDir>/skills/agent-commander/SKILL.md` 与 `<configDir>/commands/commander.md`，并安全合并 `~/.claude.json` 中的 `mcpServers.commander`（保留全部已有键与其它 MCP 服务）。`<configDir>/plugins/data/` 永远不会被改动。脚本还会提示可直接运行 `claude --plugin-dir <解压目录>`。
+
+**方式三：项目级安装**：
+
+```bash
+node scripts/install.mjs --project <项目目录>
+node scripts/install.mjs --project <项目目录> --uninstall
+```
+
+会写入 `<项目目录>/.mcp.json`（合并 `mcpServers.commander`）、`<项目目录>/.claude/skills/agent-commander/SKILL.md`、`<项目目录>/.claude/commands/commander.md`，并把运行时复制到 `<项目目录>/.claude/plugins/agent-commander/`。
+
+从源码仓库构建与安装：
+
+```bash
+npm install
+npm run build:claude     # 生成 dist/claude-plugin/ 与 dist/agent-commander-claude-code-<version>.zip(.sha256)
+npm run install:claude   # 构建并调用 dist/claude-plugin/scripts/install.mjs
+```
+
+在 Claude Code 中使用 `/commander` 或直接提出委派需求。由于 Claude Code 不支持内联 MCP App，`open_commander_panel` 会启动 **Localhost Web Control Panel**，并在 `structuredContent.panelUrl` 返回 `http://127.0.0.1:<port>/?token=...`（同时尝试自动打开默认浏览器，可用 `AGENT_COMMANDER_NO_OPEN_BROWSER=1` 禁用）；把返回的 URL 粘贴到浏览器即可打开完整控制面板。Token 为仅限本机 `127.0.0.1` 的敏感凭据，请勿分享。以中文为主的完整说明见 [`claude-plugin/README.md`](./claude-plugin/README.md)。
+
+### 安装为 OpenAI Codex 插件
+
+仓库自带原生 Codex 插件包 `codex-plugin/`：清单在 `.codex-plugin/plugin.json`，MCP 服务在 `.mcp.json` 中声明（`${CODEX_PLUGIN_ROOT}/dist/server/index.mjs --host=codex`），并附带按需加载的 `agent-commander` 技能；**不注入常驻规则文件**。
+
+**Release ZIP 安装（零依赖脚本）** — 从 [GitHub Releases](https://github.com/buguoshixc/agent-commander/releases/latest) 下载 `agent-commander-codex-<version>.zip`，解压到本地目录后直接执行：
+
+```bash
+node scripts/install.mjs
+node scripts/install.mjs --codex-home "/path/to/.codex"
+node scripts/install.mjs --dry-run     # 只打印将写入的路径与 TOML 块，不落盘
+node scripts/install.mjs --uninstall   # 移除 config.toml 中的 commander 配置块并删除插件与技能
+node scripts/install.mjs --help
+```
+
+默认 `<codexHome>` 为 `CODEX_HOME` 或 `~/.codex`。脚本会把自包含插件复制到 `<codexHome>/plugins/agent-commander/`，安装 `<codexHome>/skills/agent-commander/SKILL.md`，并在 `<codexHome>/config.toml` 中合并 `[mcp_servers.commander]` 与 `[mcp_servers.commander.env]`：
+
+```toml
+[mcp_servers.commander]
+command = "node"
+args = ["<CODEX_HOME>/plugins/agent-commander/dist/server/index.mjs", "--host=codex"]
+startup_timeout_sec = 30
+tool_timeout_sec = 180
+
+[mcp_servers.commander.env]
+NODE_USE_ENV_PROXY = "0"
+```
+
+脚本会**完整保留已有 TOML 注释、顶层键与其它 `[sections]`**；路径统一使用正斜杠（`/`）以避免 Windows 转义问题；`<codexHome>/plugins/data/` 永远不会被改动。
+
+也可以手动用 `codex mcp add` 注册同一个 MCP 服务：
+
+```bash
+codex mcp add commander \
+  --env NODE_USE_ENV_PROXY=0 \
+  -- node /abs/path/to/agent-commander/dist/server/index.mjs --host=codex
+```
+
+从源码仓库构建与安装：
+
+```bash
+npm install
+npm run build:codex     # 生成 dist/codex-plugin/ 与 dist/agent-commander-codex-<version>.zip(.sha256)
+npm run install:codex   # 构建并调用 dist/codex-plugin/scripts/install.mjs
+```
+
+在 Codex 中使用时，`open_commander_panel` 会启动 **Localhost Web Control Panel** 并在 `structuredContent.panelUrl` 返回受 Token 保护的本地 URL（`hostPlatform: "codex"`），同时尝试打开默认浏览器；若浏览器未打开，请把 `panelUrl` 粘贴到浏览器访问。Token 仅限本机使用，请勿外泄。以中文为主的完整说明见 [`codex-plugin/README.md`](./codex-plugin/README.md)。
+
+### 安装为 OpenCode 插件
+
+仓库自带原生 OpenCode 插件包 `opencode-plugin/`：元数据在 `opencode-plugin.json`，参考配置片段在 `opencode.mcp.json`（严格遵循 `https://opencode.ai/config.json` v2 schema 的 `mcp.servers.commander`），并附带技能与 `/commander` 命令；**不注入常驻规则文件**。
+
+**Release ZIP 安装（零依赖脚本）** — 从 [GitHub Releases](https://github.com/buguoshixc/agent-commander/releases/latest) 下载 `agent-commander-opencode-<version>.zip`，解压到本地目录后直接执行：
+
+```bash
+node scripts/install.mjs
+node scripts/install.mjs --config-dir "/path/to/opencode"
+node scripts/install.mjs --project <项目目录>
+node scripts/install.mjs --legacy-schema   # 旧版 OpenCode v1：写入扁平 mcp.commander、enabled: true、timeout: 180000
+node scripts/install.mjs --dry-run         # 只打印路径与 JSON 变化，不落盘
+node scripts/install.mjs --uninstall       # 移除配置条目与已安装文件
+node scripts/install.mjs --help
+```
+
+配置目录解析优先级：`--config-dir` → `OPENCODE_CONFIG_DIR` → `$XDG_CONFIG_HOME/opencode` → `~/.config/opencode`。默认会把自包含插件复制到 `<configDir>/plugins/agent-commander/`，安装 `<configDir>/skills/agent-commander/SKILL.md` 与 `<configDir>/commands/commander.md`，安全解析已有 `<configDir>/opencode.json`（支持字符串外的 `//`、`/* */` 注释与尾随逗号），合并 OpenCode v2 的 `mcp.servers.commander`（包含 `disabled: false` 与 `timeout: { startup: 30000, execution: 180000 }`），保留所有其它键并原子写入。`<configDir>/plugin-data/` 永远不会被改动。
+
+`--project <项目目录>` 会写入 `<项目目录>/opencode.json`、`<项目目录>/.opencode/skills/agent-commander/SKILL.md` 与 `<项目目录>/.opencode/commands/commander.md`，并把运行时复制到 `<项目目录>/.opencode/plugins/agent-commander/`；`--uninstall` 会从 `opencode.json` 移除 `commander` 条目并删除已安装文件，同时保留其它键。
+
+从源码仓库构建与安装：
+
+```bash
+npm install
+npm run build:opencode    # 生成 dist/opencode-plugin/ 与 dist/agent-commander-opencode-<version>.zip(.sha256)
+npm run install:opencode  # 构建并调用 dist/opencode-plugin/scripts/install.mjs
+```
+
+在 OpenCode 中使用 `/commander` 或直接提出委派需求时，`open_commander_panel` 会启动 **Localhost Web Control Panel** 并在 `structuredContent.panelUrl` 返回受 Token 保护的本地 URL（`hostPlatform: "opencode"`）；把返回的 URL 粘贴到浏览器即可使用完整控制面板。Token 仅限本机使用，请勿外泄。以中文为主的完整说明见 [`opencode-plugin/README.md`](./opencode-plugin/README.md)。
+
 ### 作为 Agy Powertools 伴生插件安装
 
 如果你已安装 [Agy Powertools](https://github.com/WhiteBr1ck/agy-powertools)（`v2.20.0-beta+`），可以将本仓库提供的独立伴生适配器（`agy-powertools-mods-agent-commander`）并排安装到 `~/.gemini/config/plugins/`，直接在 Powertools 原生子智能体模型选择器与官方 MCP 中调用本机全部已安装且启用的外部编码 Agent（涵盖全部 42 个内置 ACP / CLI 预设：`DSH`、`Qoder Desktop/CLI`、`Claude Code`、`Codex`、`Gemini CLI`、`CodeBuddy`、`Qwen Code`、`Kimi CLI`、`Cursor Agent`、`GitHub Copilot CLI`、`OpenCode`、`Kiro`、`Junie`、`Goose`、`Auggie`、`Mistral Vibe`、`Cline`、`Factory Droid`、`Amp`、`Devin`、`OpenHands`、`Aider`、`Continue`、`Crush`、`Trae Agent` 等，`mod:agent-commander::*`）。
@@ -264,6 +387,13 @@ npm run build && npm run build:qoder
 npm run smoke:qoder
 ```
 
+Claude Code、Codex 与 OpenCode 三个多平台分发包的安装器生命周期（`--dry-run`、安装、幂等重装、卸载与数据目录保护）以及打包服务端 / Localhost Web Control Panel 端到端验证由 `smoke:hosts` 覆盖（需先执行 `npm run build:release`）：
+
+```bash
+npm run build:release
+npm run smoke:hosts
+```
+
 ### 更新与卸载
 
 - **更新插件**：重新向 Agent 发送上方安装 Prompt，或在本地源码目录拉取最新代码后重新执行构建安装（持久配置会保留）：
@@ -285,6 +415,8 @@ npm run smoke:qoder
 - 直接在对话中要求 Antigravity 打开（例如输入 `打开 Agent Commander 面板并检查已安装的外部 Agent`），Antigravity 将调用 `open_commander_panel`。
 
 在 **Qoder / Qoder CN** 中，同一个 MCP App 可通过 `/commander`、左侧边栏 **More → Agent Commander** 或会话右侧边栏 **+ → Apps → Agent Commander** 打开。
+
+在 **Claude Code / OpenAI Codex / OpenCode** 中，调用 `open_commander_panel` 会启动受随机 Token 保护的 **Localhost Web Control Panel**，并在 `structuredContent.panelUrl` 返回形如 `http://127.0.0.1:<port>/?token=<hex>&tab=workers` 的地址（同时尝试自动打开默认浏览器，可用 `AGENT_COMMANDER_NO_OPEN_BROWSER=1` 禁用）。把该 URL 粘贴到浏览器即可获得与完整版一致的交互式控制面板；Token 仅限本机 `127.0.0.1`，请勿分享给不可信方。
 
 ### 2. 配置指挥模式、权限与模型
 
@@ -337,7 +469,7 @@ npm run smoke:qoder
 
 - **`list_agents` 默认精简返回**：仅返回本机已安装且启用的 Agent，并附带 `unavailableCount`；需要查看未安装/不可用 Agent 时显式传入 `includeUnavailable: true`，需要配额与用量数据时传入 `includeUsage: true`。
 - **超大输出平滑截断**：`wait_task` 与 Diff 输出超过预算时自动截断，保留 `diffStat` 摘要并给出打开 Commander 面板的指引，避免撑爆上下文。
-- **规则按需加载**：Antigravity 完整版常驻精简 `AGENTS.md`（约 15–25 行）并按需加载 `SKILL.md`；Qoder 插件零常驻 `AGENTS.md`，通过按需 `SKILL.md` 与 `/commander` 命令工作；Agy Powertools 伴生版严格零规则注入（无 `AGENTS.md`、无 `SKILL.md`、无 `mcp_config.json`）。
+- **规则按需加载**：Antigravity 完整版常驻精简 `AGENTS.md`（约 15–25 行）并按需加载 `SKILL.md`；Qoder、Claude Code、Codex 与 OpenCode 插件均零常驻规则文件（无 `AGENTS.md` / `CLAUDE.md` 规则注入），通过按需 `SKILL.md`（Qoder / Claude Code / OpenCode 另含 `/commander` 命令）工作；Agy Powertools 伴生版严格零规则注入（无 `AGENTS.md`、无 `SKILL.md`、无 `mcp_config.json`）。
 
 ### 工具表（`full` 档旧版 17 工具）
 
@@ -380,19 +512,52 @@ npm run smoke:qoder
 │   ├── commands/commander.md
 │   ├── skills/agent-commander/SKILL.md
 │   └── README.md
+├── claude-plugin/           # Claude Code 插件源码（.claude-plugin/plugin.json、.mcp.json、技能、命令与安装器）
+│   ├── .claude-plugin/plugin.json
+│   ├── .mcp.json
+│   ├── assets/logo.svg
+│   ├── commands/commander.md
+│   ├── skills/agent-commander/SKILL.md
+│   ├── scripts/install.mjs
+│   └── README.md
+├── codex-plugin/            # OpenAI Codex 插件源码（.codex-plugin/plugin.json、.mcp.json、技能与安装器）
+│   ├── .codex-plugin/plugin.json
+│   ├── .mcp.json
+│   ├── assets/logo.svg
+│   ├── skills/agent-commander/SKILL.md
+│   ├── scripts/install.mjs
+│   └── README.md
+├── opencode-plugin/         # OpenCode 插件源码（opencode-plugin.json、opencode.mcp.json、技能、命令与安装器）
+│   ├── opencode-plugin.json
+│   ├── opencode.mcp.json
+│   ├── assets/logo.svg
+│   ├── commands/commander.md
+│   ├── skills/agent-commander/SKILL.md
+│   ├── scripts/install.mjs
+│   └── README.md
 ├── powertools-mod/          # Agy Powertools 伴生插件源码（plugin.json、subagent-adapter.json）
 │   ├── plugin.json
 │   ├── subagent-adapter.json
 │   └── README.md
 ├── docs/upstream/           # 上游 RFC 提案、registry 收录草案与零依赖 ESM 原型
 ├── scripts/                 # 构建、插件安装与 ACP 冒烟测试脚本
+│   ├── lib/zip.mjs         # 纯 Node ZIP 构建/校验、SHA-256、技能与单文件 UI 校验助手
 │   ├── build.mjs
+│   ├── build-antigravity-plugin.mjs
+│   ├── build-claude-plugin.mjs
+│   ├── build-codex-plugin.mjs
+│   ├── build-opencode-plugin.mjs
 │   ├── build-powertools-mod.mjs
 │   ├── build-qoder-plugin.mjs
+│   ├── build-release.mjs
+│   ├── install-claude-plugin.mjs
+│   ├── install-codex-plugin.mjs
+│   ├── install-opencode-plugin.mjs
 │   ├── install-plugin.mjs
 │   ├── install-powertools-mod.mjs
 │   ├── install-qoder-plugin.mjs
 │   ├── smoke-dsh.mjs
+│   ├── smoke-hosts.mjs
 │   ├── smoke-powertools.mjs
 │   └── smoke-qoder.mjs
 ├── src/
@@ -413,15 +578,24 @@ npm install
 npm run typecheck            # TypeScript 类型检查（tsc --noEmit）
 npm test                     # 运行单元测试（vitest run）
 npm run build                # 构建 dist/server/index.mjs、单文件 dist/ui/commander.html 与 Powertools 适配器包
+npm run build:antigravity    # 组装并校验 dist/antigravity-plugin/ 与 Antigravity ZIP 包
+npm run build:claude         # 组装并校验 dist/claude-plugin/ 与 Claude Code ZIP 包
+npm run build:codex          # 组装并校验 dist/codex-plugin/ 与 Codex ZIP 包
+npm run build:opencode       # 组装并校验 dist/opencode-plugin/ 与 OpenCode ZIP 包
 npm run build:qoder          # 组装并校验 dist/qoder-plugin/ 与 Qoder ZIP 包
 npm run build:powertools     # 组装并校验 dist/agy-powertools-mods-agent-commander/ 与 ZIP 包
+npm run build:release        # 构建全部 6 个平台包、全部 .zip.sha256 与 dist/release-manifest.json
 npm run install:plugin       # 构建并安装 Antigravity 插件到 ~/.gemini/config/plugins/agent-commander
+npm run install:claude       # 构建并安装 Claude Code 插件（支持透传 --config-dir / --project / --dry-run / --uninstall 等）
+npm run install:codex        # 构建并安装 Codex 插件（支持透传 --codex-home / --dry-run / --uninstall 等）
+npm run install:opencode     # 构建并安装 OpenCode 插件（支持透传 --config-dir / --project / --legacy-schema / --dry-run / --uninstall 等）
 npm run install:qoder        # 构建并安装 Qoder 插件（自动探测配置目录）
 npm run install:qoder:cn     # 安装到 Qoder CN（~/.qoder-cn）
 npm run install:qoder:global # 安装到 Qoder（~/.qoder）
 npm run install:powertools   # 构建并安装 Agy Powertools 伴生插件（~/.gemini/config/plugins/）
 npm run uninstall:powertools # 卸载已安装的 Agy Powertools 伴生插件
 npm run smoke:dsh            # 针对本地 dsh 运行端到端 ACP 冒烟测试
+npm run smoke:hosts          # 针对 Claude Code / Codex / OpenCode 包运行安装器 + MCP + Web 面板端到端冒烟测试
 npm run smoke:qoder          # 针对 dist/qoder-plugin/ 运行 Qoder MCP Apps 协议冒烟测试
 npm run smoke:powertools     # 针对伴生适配器包运行 Companion Protocol v1 冒烟测试
 ```

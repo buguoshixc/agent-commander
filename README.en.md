@@ -2,7 +2,7 @@
 
 English | [简体中文](./README.md) | [QQ Group](#community)
 
-An MCP server/app distributed in three forms — the **Antigravity full plugin**, the **Qoder / Qoder CN plugin**, and the **Agy Powertools companion adapter**. It orchestrates external coding agents (DeepSeek Harness / DSH, Qoder Desktop, Qoder CLI, Claude Code, Codex, Gemini CLI, CodeBuddy, Qwen Code, Kimi CLI, Cursor Agent, GitHub Copilot CLI, OpenCode, Kiro, Junie, Goose, Auggie, Mistral Vibe, Cline, Factory Droid, Amp, Devin, OpenHands, Aider, Continue, Crush, Trae Agent, and more — 43 built-in presets including ACP, CLI, and an internal host subagent) from the host agent as commander, with tiered permissions, Git worktree isolation, multi-node workflow orchestration, and a unified control panel.
+An MCP server/app distributed in six forms — the **Antigravity full plugin**, the **Qoder / Qoder CN plugin**, the **Claude Code plugin**, the **OpenAI Codex plugin**, the **OpenCode plugin**, and the **Agy Powertools companion adapter**. It orchestrates external coding agents (DeepSeek Harness / DSH, Qoder Desktop, Qoder CLI, Claude Code, Codex, Gemini CLI, CodeBuddy, Qwen Code, Kimi CLI, Cursor Agent, GitHub Copilot CLI, OpenCode, Kiro, Junie, Goose, Auggie, Mistral Vibe, Cline, Factory Droid, Amp, Devin, OpenHands, Aider, Continue, Crush, Trae Agent, and more — 43 built-in presets including ACP, CLI, and an internal host subagent) from the host agent as commander, with tiered permissions, Git worktree isolation, multi-node workflow orchestration, and a unified control panel. On hosts without inline MCP App support (Claude Code, Codex, OpenCode), `open_commander_panel` automatically falls back to a token-protected **Localhost Web Control Panel** and returns its `panelUrl`.
 
 > **Recommended: install the full plugin for the best experience.** If you use [Agy Powertools](https://github.com/WhiteBr1ck/agy-powertools), the companion adapter (`agy-powertools-mods-agent-commander`) works standalone, but installing the **full Agent Commander plugin** (alone or side-by-side) unlocks the complete visual control panel, per-agent default model/reasoning and quota management, Git Worktree diff review and merge, interactive high-risk approvals, multi-task workflows, and the `antigravity-subagent` internal host subagent (Orchestrator mode).
 
@@ -18,11 +18,14 @@ Welcome to join the Agent Commander QQ Group (Group ID: `172400725`) for usage t
 | --- | --- | --- | --- |
 | **Antigravity full edition** (`plugin/`) | Full MCP Server + single-file Commander panel (`dist/ui/commander.html`) + Worktree / Workflow / Quota / Usage management | Slim always-loaded `AGENTS.md` (~15–25 lines) + on-demand `SKILL.md` | Antigravity IDE / App users who want full multi-agent orchestration |
 | **Qoder / Qoder CN plugin** (`qoder-plugin/`) | Full MCP Server + Commander panel + on-demand `SKILL.md` and `/commander` slash command | **Zero always-loaded `AGENTS.md`** | Qoder Desktop / Qoder CN users |
+| **Claude Code plugin** (`claude-plugin/`) | Full MCP Server + Localhost Web Control Panel fallback + on-demand `SKILL.md` and `/commander` command | **Zero always-loaded `CLAUDE.md` rules** | Claude Code users who want Web Control Panel fallback and multi-agent orchestration |
+| **OpenAI Codex plugin** (`codex-plugin/`) | Full MCP Server + Localhost Web Control Panel fallback + on-demand `SKILL.md` + safe `config.toml` merge | **Zero always-loaded rules files** | OpenAI Codex users |
+| **OpenCode plugin** (`opencode-plugin/`) | Full MCP Server + Localhost Web Control Panel fallback + on-demand `SKILL.md` and `/commander` command + JSON/JSONC config merge (v2 and `--legacy-schema`) | **Zero always-loaded rules files** | OpenCode users |
 | **Agy Powertools companion** (`powertools-mod/`) | Lightweight Subagent Adapter (`dist/adapter.mjs`) + Companion Quota Protocol v1 + shared `usage-ledger.jsonl` sync with the full edition | **Zero rule injection**: no `AGENTS.md`, no `SKILL.md`, no `mcp_config.json` | Agy Powertools users who only need subagent routing and unified quota/usage pills without MCP tool or rule overhead |
 
-> **Installation entry points**: Antigravity full edition: [Option 1: Install via Antigravity Agent (Recommended)](#option-1-install-via-antigravity-agent-recommended) and [Option 2: Manual Installation from Source](#option-2-manual-installation-from-source); Qoder / Qoder CN hosts: [Install as a Qoder / Qoder CN Plugin](#install-as-a-qoder--qoder-cn-plugin); Agy Powertools users: [Install as an Agy Powertools Companion Mod](#install-as-an-agy-powertools-companion-mod).
+> **Installation entry points**: Antigravity full edition: [Option 1: Install via Antigravity Agent (Recommended)](#option-1-install-via-antigravity-agent-recommended) and [Option 2: Manual Installation from Source](#option-2-manual-installation-from-source); Qoder / Qoder CN hosts: [Install as a Qoder / Qoder CN Plugin](#install-as-a-qoder--qoder-cn-plugin); Claude Code hosts: [Install as a Claude Code Plugin](#install-as-a-claude-code-plugin); Codex hosts: [Install as an OpenAI Codex Plugin](#install-as-an-openai-codex-plugin); OpenCode hosts: [Install as an OpenCode Plugin](#install-as-an-opencode-plugin); Agy Powertools users: [Install as an Agy Powertools Companion Mod](#install-as-an-agy-powertools-companion-mod).
 >
-> **Package notes**: The Antigravity full edition does not require a Release ZIP. Qoder hosts use `agent-commander-qoder-<version>.zip`; the Agy Powertools companion uses `agy-powertools-mods-agent-commander-<version>.zip` (the matching `.sha256` is an integrity checksum only, not the plugin package). GitHub's `Source code (zip)` / `Source code (tar.gz)` snapshots omit the compiled `dist/` and are not needed for normal installation.
+> **Package notes**: `npm run build:release` builds all six platform packages and writes `agent-commander-antigravity-<version>.zip`, `agent-commander-qoder-<version>.zip`, `agent-commander-claude-code-<version>.zip`, `agent-commander-codex-<version>.zip`, `agent-commander-opencode-<version>.zip`, and `agy-powertools-mods-agent-commander-<version>.zip` under `dist/`. Every `.zip` has a matching `.zip.sha256` checksum file (`<hex>  <basename>` format; an integrity checksum only, not the plugin package), and `dist/release-manifest.json` lists every artifact, size, and SHA-256 digest. Antigravity can still be installed from source with `npm run install:plugin`. GitHub's `Source code (zip)` / `Source code (tar.gz)` snapshots omit the compiled `dist/` and are not needed for normal installation.
 
 ## Key Features
 
@@ -39,7 +42,7 @@ Welcome to join the Agent Commander QQ Group (Group ID: `172400725`) for usage t
   - `merge_workflow` — cross-branch conflict matrix pre-check (`dryRun: true`) and atomic staging merge (`dryRun: false`, `strategy`: `apply` / `merge_commit`, optional `verifyCommand`), keeping the main workspace untouched on conflict or test failure.
 - **Scheduling, Resilience & Breakpoint Recovery**: Global + per-agent dual concurrency pools (`maxConcurrentTasks`, `perAgentMaxConcurrency`), a priority queue (rework and conflict-resolution nodes run at high priority), and rolling-window RPM soft backoff queuing. Failed workflow nodes retry in a clean worktree and then follow ordered `fallbackChain`s, auto-failing over on timeout, crash, or hard quota block — never on user-denied approval or explicit cancel. `workflows.json` preserves completed nodes and worktrees across server restarts, pausing interrupted workflows for `manage_workflow({ workflowId, action: "resume" })`, and `manage_workflow({ action: "prune_worktrees" })` garbage-collects orphan worktrees.
 - **Split Task Persistence**: Task state is split into a `tasks-index.json` index, per-task `tasks/<taskId>.json` files, and a rolling archive, all written atomically; legacy `tasks.json` migrates automatically and losslessly.
-- **Unified MCP App Control Panel**: Bundles into a single self-contained HTML UI (`dist/ui/commander.html`) launched via `open_commander_panel` to toggle commander mode, switch permission tiers, configure agents, and approve or merge tasks visually. Highlights include the scheduling pool bar, batch approval actions, Workflow cards with lightweight SVG DAG topology, Best-of-N Arena comparison and winner merge, conflict matrix pre-check and atomic merge, orphan worktree cleanup, and concurrency, fallback chain, and MCP tool profile configuration in the Agents tab.
+- **Unified MCP App Control Panel & Localhost Web fallback**: Bundles into a single self-contained HTML UI (`dist/ui/commander.html`) launched via `open_commander_panel` to toggle commander mode, switch permission tiers, configure agents, and approve or merge tasks visually. Highlights include the scheduling pool bar, batch approval actions, Workflow cards with lightweight SVG DAG topology, Best-of-N Arena comparison and winner merge, conflict matrix pre-check and atomic merge, orphan worktree cleanup, and concurrency, fallback chain, and MCP tool profile configuration in the Agents tab. On Claude Code, Codex, and OpenCode hosts, the panel automatically runs as a token-protected **Localhost Web Control Panel** (`http://127.0.0.1:<port>/?token=...`) returned in `open_commander_panel`'s `structuredContent.panelUrl`.
 - **Lean Tool Profile & Response Budgeting**: `toolProfile` defaults to `compact` (10 core model-visible tools), while `full` keeps all 17 legacy tools; `list_agents` returns only locally installed and enabled agents plus `unavailableCount`, and oversized `wait_task` / diff outputs truncate gracefully with `diffStat` and a Commander panel pointer.
 
 ## Preset Verification Tiers
@@ -121,7 +124,7 @@ Choose a distribution from the [30-Second Version Selection Guide](#30-second-ve
 
 - **Node.js 22+** and **npm**
 - **Git** (required for automatic worktree isolation, diff inspection, and merge workflows)
-- **Antigravity** and/or **Qoder / Qoder CN** (as the host IDE/runtime)
+- **Antigravity**, **Qoder / Qoder CN**, **Claude Code**, **OpenAI Codex**, and/or **OpenCode** (pick the host matching your chosen distribution)
 - At least one external coding agent available on `PATH` (for example `dsh`, `qodercli`, `claude`, `codex`, `gemini`, `codebuddy`, `qwen`, `kimi`, `cursor-agent` / `agent`, `copilot`, `opencode`, `kiro-cli`, `junie`, `goose`, `auggie`, `vibe-acp`, `cline`, `droid`, `amp`, `devin`, `openhands`, `aider`, `cn`, `crush`, or `trae-cli`)
 
 ### Option 1: Install via Antigravity Agent (Recommended)
@@ -199,6 +202,126 @@ qoderclicn plugins install ./dist/qoder-plugin
 
 Subsequently run `/plugins reload` in the Qoder CLI (or start a new session / restart Qoder) and use `/commander`, or open the panel from **More → Agent Commander** (left sidebar) or **+ → Apps → Agent Commander** (session right sidebar). See [`qoder-plugin/README.md`](./qoder-plugin/README.md) for the Chinese-first guide.
 
+### Install as a Claude Code Plugin
+
+The repository ships a native Claude Code plugin package in `claude-plugin/`: manifest at `.claude-plugin/plugin.json`, bundled MCP server declared in `.mcp.json` (`${CLAUDE_PLUGIN_ROOT}/dist/server/index.mjs --host=claude`), an on-demand `agent-commander` skill, and a `/commander` command — with **zero always-loaded `CLAUDE.md` bloat**.
+
+**Option 1: Load the unzipped directory directly (no global install)** — download `agent-commander-claude-code-<version>.zip` from [GitHub Releases](https://github.com/buguoshixc/agent-commander/releases/latest), unzip it, and run:
+
+```bash
+claude --plugin-dir <unzipped-dir>
+```
+
+The ZIP root is the plugin root (`.claude-plugin/plugin.json`, `.mcp.json`, `skills/`, `commands/`, `scripts/install.mjs`, `dist/server/index.mjs`, and `dist/ui/commander.html`), so no `npm install` is required.
+
+**Option 2: User-scope install (zero-dependency script inside the Release ZIP)**:
+
+```bash
+node scripts/install.mjs
+node scripts/install.mjs --config-dir "/path/to/.claude" --claude-json "/path/to/.claude.json"
+node scripts/install.mjs --dry-run     # print planned paths/JSON changes, write nothing
+node scripts/install.mjs --uninstall   # remove MCP entry, plugin, skill, and command
+node scripts/install.mjs --help
+```
+
+By default it copies the self-contained plugin into `<configDir>/plugins/agent-commander/`, installs `<configDir>/skills/agent-commander/SKILL.md` and `<configDir>/commands/commander.md`, and safely upserts `mcpServers.commander` in `~/.claude.json` (preserving every existing key and other MCP server). `<configDir>/plugins/data/` is never touched. The installer also prints a hint that you can run `claude --plugin-dir <unzipped-dir>` directly without a global install.
+
+**Option 3: Project-scoped install**:
+
+```bash
+node scripts/install.mjs --project <project-dir>
+node scripts/install.mjs --project <project-dir> --uninstall
+```
+
+This writes `<project>/.mcp.json` (merging `mcpServers.commander`), `<project>/.claude/skills/agent-commander/SKILL.md`, and `<project>/.claude/commands/commander.md`, and copies the runtime to `<project>/.claude/plugins/agent-commander/`.
+
+Build and install from source:
+
+```bash
+npm install
+npm run build:claude     # builds dist/claude-plugin/ and dist/agent-commander-claude-code-<version>.zip(.sha256)
+npm run install:claude   # builds and invokes dist/claude-plugin/scripts/install.mjs
+```
+
+Use `/commander` or ask Claude Code directly to delegate work. Since Claude Code cannot render the embedded MCP App inline, `open_commander_panel` starts the **Localhost Web Control Panel** and returns its URL in `structuredContent.panelUrl` (`http://127.0.0.1:<port>/?token=...`) while attempting to open the default browser (disable with `AGENT_COMMANDER_NO_OPEN_BROWSER=1`). Paste the returned URL into a browser to use the full panel. The token is a local secret bound to `127.0.0.1` — never share it. See [`claude-plugin/README.md`](./claude-plugin/README.md) for the Chinese-first guide.
+
+### Install as an OpenAI Codex Plugin
+
+The repository ships a native Codex plugin package in `codex-plugin/`: manifest at `.codex-plugin/plugin.json`, bundled MCP server declared in `.mcp.json` (`${CODEX_PLUGIN_ROOT}/dist/server/index.mjs --host=codex`), and an on-demand `agent-commander` skill — with **zero always-loaded rules files**.
+
+**Release ZIP install (zero-dependency script)** — download `agent-commander-codex-<version>.zip` from [GitHub Releases](https://github.com/buguoshixc/agent-commander/releases/latest), unzip it, and run:
+
+```bash
+node scripts/install.mjs
+node scripts/install.mjs --codex-home "/path/to/.codex"
+node scripts/install.mjs --dry-run     # print planned paths/TOML block, write nothing
+node scripts/install.mjs --uninstall   # remove commander TOML sections, plugin, and skill
+node scripts/install.mjs --help
+```
+
+`<codexHome>` defaults to `CODEX_HOME` or `~/.codex`. The script copies the self-contained plugin into `<codexHome>/plugins/agent-commander/`, installs `<codexHome>/skills/agent-commander/SKILL.md`, and upserts `[mcp_servers.commander]` and `[mcp_servers.commander.env]` in `<codexHome>/config.toml`:
+
+```toml
+[mcp_servers.commander]
+command = "node"
+args = ["<CODEX_HOME>/plugins/agent-commander/dist/server/index.mjs", "--host=codex"]
+startup_timeout_sec = 30
+tool_timeout_sec = 180
+
+[mcp_servers.commander.env]
+NODE_USE_ENV_PROXY = "0"
+```
+
+It **preserves all existing TOML comments, top-level keys, and other `[sections]` intact**, uses forward slashes (`/`) in the TOML JS path to avoid Windows escaping issues, and never touches `<codexHome>/plugins/data/`.
+
+You can also register the same MCP server manually with `codex mcp add`:
+
+```bash
+codex mcp add commander \
+  --env NODE_USE_ENV_PROXY=0 \
+  -- node /abs/path/to/agent-commander/dist/server/index.mjs --host=codex
+```
+
+Build and install from source:
+
+```bash
+npm install
+npm run build:codex     # builds dist/codex-plugin/ and dist/agent-commander-codex-<version>.zip(.sha256)
+npm run install:codex   # builds and invokes dist/codex-plugin/scripts/install.mjs
+```
+
+In Codex, `open_commander_panel` starts the **Localhost Web Control Panel** and returns a token-protected URL in `structuredContent.panelUrl` (`hostPlatform: "codex"`) while attempting to open the default browser; paste `panelUrl` into a browser if it does not open automatically. Never share the local token. See [`codex-plugin/README.md`](./codex-plugin/README.md) for the Chinese-first guide.
+
+### Install as an OpenCode Plugin
+
+The repository ships a native OpenCode plugin package in `opencode-plugin/`: metadata in `opencode-plugin.json`, a reference config snippet in `opencode.mcp.json` (strictly conforming to `https://opencode.ai/config.json` v2 schema under `mcp.servers.commander`), plus a skill and `/commander` command — with **zero always-loaded rules files**.
+
+**Release ZIP install (zero-dependency script)** — download `agent-commander-opencode-<version>.zip` from [GitHub Releases](https://github.com/buguoshixc/agent-commander/releases/latest), unzip it, and run:
+
+```bash
+node scripts/install.mjs
+node scripts/install.mjs --config-dir "/path/to/opencode"
+node scripts/install.mjs --project <project-dir>
+node scripts/install.mjs --legacy-schema   # older OpenCode v1: flat mcp.commander, enabled: true, timeout: 180000
+node scripts/install.mjs --dry-run         # print planned paths/JSON changes, write nothing
+node scripts/install.mjs --uninstall       # remove config entry and installed files
+node scripts/install.mjs --help
+```
+
+Config-dir precedence: `--config-dir` → `OPENCODE_CONFIG_DIR` → `$XDG_CONFIG_HOME/opencode` → `~/.config/opencode`. By default the script copies the self-contained plugin into `<configDir>/plugins/agent-commander/`, installs `<configDir>/skills/agent-commander/SKILL.md` and `<configDir>/commands/commander.md`, safely parses existing `<configDir>/opencode.json` (handling `//` and `/* */` comments outside strings plus trailing commas), merges the OpenCode v2 `mcp.servers.commander` entry (`disabled: false`, `timeout: { startup: 30000, execution: 180000 }`), preserves every other key, and writes atomically. `<configDir>/plugin-data/` is never touched.
+
+`--project <project-dir>` writes `<project>/opencode.json`, `<project>/.opencode/skills/agent-commander/SKILL.md`, and `<project>/.opencode/commands/commander.md`, and copies the runtime to `<project>/.opencode/plugins/agent-commander/`. `--uninstall` removes the `commander` entry from `opencode.json` and deletes installed files while preserving other keys.
+
+Build and install from source:
+
+```bash
+npm install
+npm run build:opencode    # builds dist/opencode-plugin/ and dist/agent-commander-opencode-<version>.zip(.sha256)
+npm run install:opencode  # builds and invokes dist/opencode-plugin/scripts/install.mjs
+```
+
+In OpenCode, `open_commander_panel` starts the **Localhost Web Control Panel** and returns a token-protected URL in `structuredContent.panelUrl` (`hostPlatform: "opencode"`); paste the returned URL into a browser for the full dashboard. Never share the local token. See [`opencode-plugin/README.md`](./opencode-plugin/README.md) for the Chinese-first guide.
+
 ### Install as an Agy Powertools Companion Mod
 
 If you use [Agy Powertools](https://github.com/WhiteBr1ck/agy-powertools) (`v2.20.0-beta+`), you can install the standalone companion adapter (`agy-powertools-mods-agent-commander`) side-by-side in `~/.gemini/config/plugins/` to route `mod:agent-commander::*` calls across all locally detected and enabled ACP/CLI presets (all 42 built-in ACP/CLI presets: DSH, Qoder Desktop/CLI, Claude Code, Codex, Gemini CLI, CodeBuddy, Qwen Code, Kimi CLI, Cursor Agent, GitHub Copilot CLI, OpenCode, Kiro, Junie, Goose, Auggie, Mistral Vibe, Cline, Factory Droid, Amp, Devin, OpenHands, Aider, Continue, Crush, Trae Agent, and more) directly through Powertools' native Subagents UI and official MCP.
@@ -264,6 +387,13 @@ npm run build && npm run build:qoder
 npm run smoke:qoder
 ```
 
+The Claude Code, Codex, and OpenCode package installer lifecycles (`--dry-run`, install, idempotent reinstall, uninstall, and data-directory protection) plus the packaged server and Localhost Web Control Panel are covered end-to-end by `smoke:hosts` (run after `npm run build:release`):
+
+```bash
+npm run build:release
+npm run smoke:hosts
+```
+
 ### Updating & Uninstalling
 
 - **Update**: Re-run the Agent installation prompt above, or pull the latest changes in your local clone and re-run install (persistent plugin data is preserved):
@@ -285,6 +415,8 @@ You can open **Agent Commander** in any of three ways:
 - Ask Antigravity directly in chat (for example, `"Open Agent Commander panel and check installed external agents"`), which calls `open_commander_panel`.
 
 In **Qoder / Qoder CN** the same MCP App is available through `/commander`, through **More → Agent Commander** in the left sidebar, or through **+ → Apps → Agent Commander** in the session right sidebar.
+
+In **Claude Code / OpenAI Codex / OpenCode**, calling `open_commander_panel` starts the token-protected **Localhost Web Control Panel** and returns its URL in `structuredContent.panelUrl` (for example `http://127.0.0.1:<port>/?token=<hex>&tab=workers`) while attempting to open the default browser (disable with `AGENT_COMMANDER_NO_OPEN_BROWSER=1`). Paste the URL into a browser for the same full interactive dashboard; the token is a local `127.0.0.1` secret and must not be shared with untrusted parties.
 
 ### 2. Configure Commander Mode, Permissions & Models
 
@@ -337,7 +469,7 @@ Switch live:
 
 - **Lean `list_agents` by default**: returns only locally installed and enabled agents plus `unavailableCount`; pass `includeUnavailable: true` to include unavailable agents and `includeUsage: true` for quota/usage data.
 - **Graceful truncation for oversized output**: oversized `wait_task` and diff outputs are truncated gracefully with a `diffStat` summary and a pointer to the Commander panel instead of flooding the context.
-- **On-demand rule loading**: the Antigravity full plugin keeps a slim always-loaded `AGENTS.md` (~15–25 lines) and loads `SKILL.md` on demand; the Qoder plugin has zero always-loaded `AGENTS.md` and uses on-demand `SKILL.md` plus `/commander`; the Agy Powertools companion performs zero rule injection (no `AGENTS.md`, no `SKILL.md`, no `mcp_config.json`).
+- **On-demand rule loading**: the Antigravity full plugin keeps a slim always-loaded `AGENTS.md` (~15–25 lines) and loads `SKILL.md` on demand; Qoder, Claude Code, Codex, and OpenCode plugins have zero always-loaded rules files (no `AGENTS.md` / `CLAUDE.md` rule injection) and use on-demand `SKILL.md` (Qoder, Claude Code, and OpenCode also provide a `/commander` command); the Agy Powertools companion performs zero rule injection (no `AGENTS.md`, no `SKILL.md`, no `mcp_config.json`).
 
 ### Tool Reference (17 Legacy Tools in the `full` Profile)
 
@@ -380,19 +512,52 @@ The table below lists the 17 legacy model-visible tools preserved in the `full` 
 │   ├── commands/commander.md
 │   ├── skills/agent-commander/SKILL.md
 │   └── README.md
+├── claude-plugin/           # Claude Code plugin sources (.claude-plugin/plugin.json, .mcp.json, skill, command, installer)
+│   ├── .claude-plugin/plugin.json
+│   ├── .mcp.json
+│   ├── assets/logo.svg
+│   ├── commands/commander.md
+│   ├── skills/agent-commander/SKILL.md
+│   ├── scripts/install.mjs
+│   └── README.md
+├── codex-plugin/            # OpenAI Codex plugin sources (.codex-plugin/plugin.json, .mcp.json, skill, installer)
+│   ├── .codex-plugin/plugin.json
+│   ├── .mcp.json
+│   ├── assets/logo.svg
+│   ├── skills/agent-commander/SKILL.md
+│   ├── scripts/install.mjs
+│   └── README.md
+├── opencode-plugin/         # OpenCode plugin sources (opencode-plugin.json, opencode.mcp.json, skill, command, installer)
+│   ├── opencode-plugin.json
+│   ├── opencode.mcp.json
+│   ├── assets/logo.svg
+│   ├── commands/commander.md
+│   ├── skills/agent-commander/SKILL.md
+│   ├── scripts/install.mjs
+│   └── README.md
 ├── powertools-mod/          # Agy Powertools Companion Mod sources (plugin.json, subagent-adapter.json)
 │   ├── plugin.json
 │   ├── subagent-adapter.json
 │   └── README.md
 ├── docs/upstream/           # Upstream RFCs, registry submission draft, and zero-dep ESM prototype
 ├── scripts/                 # Build, plugin install, and ACP smoke test scripts
+│   ├── lib/zip.mjs         # Pure-Node ZIP builder/verifier, SHA-256, skill and single-file UI validators
 │   ├── build.mjs
+│   ├── build-antigravity-plugin.mjs
+│   ├── build-claude-plugin.mjs
+│   ├── build-codex-plugin.mjs
+│   ├── build-opencode-plugin.mjs
 │   ├── build-powertools-mod.mjs
 │   ├── build-qoder-plugin.mjs
+│   ├── build-release.mjs
+│   ├── install-claude-plugin.mjs
+│   ├── install-codex-plugin.mjs
+│   ├── install-opencode-plugin.mjs
 │   ├── install-plugin.mjs
 │   ├── install-powertools-mod.mjs
 │   ├── install-qoder-plugin.mjs
 │   ├── smoke-dsh.mjs
+│   ├── smoke-hosts.mjs
 │   ├── smoke-powertools.mjs
 │   └── smoke-qoder.mjs
 ├── src/
@@ -413,15 +578,24 @@ npm install
 npm run typecheck         # Run TypeScript type checks (tsc --noEmit)
 npm test                  # Run unit tests (vitest run)
 npm run build             # Build dist/server/index.mjs, dist/ui/commander.html, and Powertools adapter bundle
+npm run build:antigravity # Assemble + validate dist/antigravity-plugin/ and the Antigravity ZIP archive
+npm run build:claude      # Assemble + validate dist/claude-plugin/ and the Claude Code ZIP archive
+npm run build:codex       # Assemble + validate dist/codex-plugin/ and the Codex ZIP archive
+npm run build:opencode    # Assemble + validate dist/opencode-plugin/ and the OpenCode ZIP archive
 npm run build:qoder       # Assemble + validate dist/qoder-plugin/ and the Qoder ZIP archive
 npm run build:powertools  # Assemble + validate dist/agy-powertools-mods-agent-commander/ and ZIP archive
+npm run build:release     # Build all 6 platform packages, every .zip.sha256, and dist/release-manifest.json
 npm run install:plugin    # Build and install the Antigravity plugin to ~/.gemini/config/plugins/agent-commander
+npm run install:claude    # Build and install the Claude Code plugin (forwards --config-dir / --project / --dry-run / --uninstall etc.)
+npm run install:codex     # Build and install the Codex plugin (forwards --codex-home / --dry-run / --uninstall etc.)
+npm run install:opencode  # Build and install the OpenCode plugin (forwards --config-dir / --project / --legacy-schema / --dry-run / --uninstall etc.)
 npm run install:qoder     # Build and install the Qoder plugin (auto-detected config dir)
 npm run install:qoder:cn  # Install into Qoder CN (~/.qoder-cn)
 npm run install:qoder:global  # Install into Qoder (~/.qoder)
 npm run install:powertools    # Build and install Agy Powertools Companion Mod (~/.gemini/config/plugins/)
 npm run uninstall:powertools  # Remove installed Agy Powertools Companion Mod
 npm run smoke:dsh         # Run end-to-end ACP smoke test against a local dsh installation
+npm run smoke:hosts       # Run installer + MCP + Web Control Panel end-to-end smoke for Claude Code / Codex / OpenCode packages
 npm run smoke:qoder       # Run the Qoder MCP Apps protocol smoke test against dist/qoder-plugin/
 npm run smoke:powertools  # Run the Powertools Companion Adapter v1 smoke test
 ```

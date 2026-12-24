@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "commander": {
+      "command": "node",
+      "args": ["${CODEX_PLUGIN_ROOT}/dist/server/index.mjs", "--host=codex"],
+      "env": { "NODE_USE_ENV_PROXY": "0" }
+    }
+  }
+}

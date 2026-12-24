@@ -36,6 +36,20 @@ import {
 import type { BoardFilter, WorkflowsViewOptions } from './workflows-view.js';
 import { computePollDelayMs, patchElementHtml } from './dom-patch.js';
 
+type WebBridgeInitialTab = 'workers' | 'agents' | 'usage';
+
+interface WebBridgeConfig {
+  token: string;
+  hostPlatform?: string;
+  initialTab?: WebBridgeInitialTab;
+}
+
+declare global {
+  interface Window {
+    __AC_WEB_BRIDGE__?: WebBridgeConfig;
+  }
+}
+
 // Matches @modelcontextprotocol/sdk's zod-compat.js: a non-Zod-v4 schema only needs safeParse().
 const passthroughErrorSchema = {
   safeParse(data: unknown) {
@@ -90,6 +104,8 @@ let resizeTimer: number | undefined;
 let lastReportedHeight = 0;
 let usageFetchInFlight = false;
 let standalonePreview = false;
+let webBridge: WebBridgeConfig | undefined;
+let webBridgeThemeCleanup: (() => void) | undefined;
 
 interface ShellSlots {
   header: HTMLElement;
@@ -496,6 +512,58 @@ function handleVisibilityChange(): void {
 
 async function callServer(name: string, args: Record<string, unknown>): Promise<Record<string, unknown> | undefined> {
   if (closed) return undefined;
+  if (webBridge) {
+    let response: Response;
+    try {
+      response = await fetch('/api/tool', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-AC-Token': webBridge.token,
+        },
+        body: JSON.stringify({ name, arguments: args }),
+      });
+    } catch (err) {
+      setToast(err instanceof Error ? err.message : String(err), true);
+      return undefined;
+    }
+    let payload:
+      | {
+          content?: Array<{ type?: string; text?: string }>;
+          structuredContent?: unknown;
+          isError?: boolean;
+          error?: string;
+        }
+      | undefined;
+    try {
+      payload = (await response.json()) as typeof payload;
+    } catch {
+      payload = undefined;
+    }
+    if (!response.ok) {
+      const contentText = payload?.content
+        ?.map((c) => (typeof c?.text === 'string' ? c.text : ''))
+        .join(' ');
+      setToast(
+        payload?.error || contentText || `请求失败 (HTTP ${response.status})`,
+        true,
+      );
+      return undefined;
+    }
+    if (!payload) {
+      setToast('服务端返回了无效响应。', true);
+      return undefined;
+    }
+    if (payload.isError) {
+      const errText =
+        payload.content
+          ?.map((c) => (typeof c?.text === 'string' ? c.text : ''))
+          .join(' ') || '操作失败';
+      setToast(errText, true);
+      return undefined;
+    }
+    return payload.structuredContent as Record<string, unknown> | undefined;
+  }
   const caps = app.getHostCapabilities();
   if (!caps?.serverTools) {
     setToast('当前视图不支持服务端工具调用。', true);
@@ -571,6 +639,24 @@ async function runAction(fn: () => Promise<void>): Promise<void> {
 
 async function openFileInPane(absPath: string): Promise<void> {
   if (closed) return;
+
+  if (webBridge) {
+    let copied = false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(absPath);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+    setToast(
+      copied
+        ? `已复制文件路径，请在编辑器中打开：${absPath}`
+        : `Web 控制面板无法直接打开本地文件，请在编辑器中打开：${absPath}`,
+    );
+    return;
+  }
 
   // Qoder exposes its local-file bridge through host capabilities.
   const caps = app.getHostCapabilities() as unknown as Record<string, unknown> | undefined;
@@ -2462,6 +2548,10 @@ function dispose(): void {
     sizeReportRaf = undefined;
   }
   stopElapsedTicker();
+  if (webBridgeThemeCleanup) {
+    webBridgeThemeCleanup();
+    webBridgeThemeCleanup = undefined;
+  }
   document.removeEventListener('visibilitychange', handleVisibilityChange);
   window.removeEventListener('resize', handleWindowResize);
 }
@@ -2518,7 +2608,7 @@ function renderStandalonePreview(): void {
   if (!root) return;
   root.innerHTML = `
     <div class="ac-shell">
-      <div class="ac-empty">请在 Antigravity 或 Qoder 中通过 Agent Commander 插件打开此面板。</div>
+      <div class="ac-empty">请在 Antigravity、Qoder、Claude Code、Codex 或 OpenCode 中通过 Agent Commander 插件打开此面板。</div>
     </div>
   `;
 }
@@ -2552,6 +2642,10 @@ window.addEventListener('pagehide', dispose);
 document.addEventListener('visibilitychange', handleVisibilityChange);
 
 async function boot(): Promise<void> {
+  if (window.__AC_WEB_BRIDGE__) {
+    await bootWebBridge(window.__AC_WEB_BRIDGE__);
+    return;
+  }
   // Standalone browser preview has no host transport: show guidance instead of
   // waiting forever for a ui/initialize handshake that will never arrive.
   if (window.parent === window) {
@@ -2573,6 +2667,43 @@ async function boot(): Promise<void> {
   }
   render();
   reportInlineSize();
+}
+
+async function bootWebBridge(bridge: WebBridgeConfig): Promise<void> {
+  webBridge = bridge;
+  window.history.replaceState({}, '', window.location.pathname);
+
+  const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
+  const applySystemTheme = (dark: boolean): void => {
+    const theme = dark ? 'dark' : 'light';
+    document.documentElement.dataset.theme = theme;
+    applyDocumentTheme(theme);
+  };
+  applySystemTheme(mediaQuery.matches);
+  const onSystemThemeChange = (event: MediaQueryListEvent): void => {
+    applySystemTheme(event.matches);
+  };
+  if (typeof mediaQuery.addEventListener === 'function') {
+    mediaQuery.addEventListener('change', onSystemThemeChange);
+    webBridgeThemeCleanup = () => {
+      mediaQuery.removeEventListener('change', onSystemThemeChange);
+    };
+  }
+
+  if (
+    bridge.initialTab === 'workers' ||
+    bridge.initialTab === 'agents' ||
+    bridge.initialTab === 'usage'
+  ) {
+    activeTab = bridge.initialTab;
+  }
+
+  render();
+  await refreshState(false);
+  render();
+  if (!closed) {
+    schedulePolling();
+  }
 }
 
 void boot();

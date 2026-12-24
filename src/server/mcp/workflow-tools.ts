@@ -8,6 +8,10 @@ import type {
   WorkflowNode,
   WorkflowRecord,
 } from '../../shared/types.js';
+import {
+  supportsAntigravityHostSubagent,
+  type HostPlatform,
+} from '../config/host-platform.js';
 import type { ConfigStore, SchedulingSettingsPatch } from '../config/store.js';
 import type { TaskManager } from '../tasks/manager.js';
 import {
@@ -646,9 +650,13 @@ export function registerWorkflowMcpTools(
     configStore: ConfigStore;
     taskManager: TaskManager;
     workflowEngine?: WorkflowEngine;
+    hostPlatform?: HostPlatform;
   },
 ): RegisteredWorkflowTools {
   const { configStore, taskManager, workflowEngine } = deps;
+  const supportsHostSubagent = supportsAntigravityHostSubagent(
+    deps.hostPlatform ?? 'antigravity',
+  );
   const resolveToolProfile = (): ToolProfile =>
     configStore.getSettings().toolProfile ?? 'compact';
   let lazyEngine: WorkflowEngine | undefined;
@@ -674,7 +682,10 @@ export function registerWorkflowMcpTools(
     {
       title: 'Dispatch Workflow',
       description:
-        'Dispatch an autonomous multi-node workflow (DAG, maker-checker, best-of-n arena, or map-reduce) to external agents with dependency injection, worktree isolation, gates, budgets, and fallback chains. Nodes with agentId="antigravity-subagent" route work back to the host\'s own built-in subagents (Orchestrator mode); responses include a Pending host handoffs section to execute with invoke_subagent and report via manage_task(action="complete_host") (or complete_host_task in full profile).',
+        'Dispatch an autonomous multi-node workflow (DAG, maker-checker, best-of-n arena, or map-reduce) to external agents with dependency injection, worktree isolation, gates, budgets, and fallback chains.' +
+        (supportsHostSubagent
+          ? ' Nodes with agentId="antigravity-subagent" route work back to the host\'s own built-in subagents (Orchestrator mode); responses include a Pending host handoffs section to execute with invoke_subagent and report via manage_task(action="complete_host") (or complete_host_task in full profile).'
+          : ''),
       inputSchema: DispatchWorkflowInputSchema,
     },
     async (args) => {

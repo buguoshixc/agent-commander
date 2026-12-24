@@ -5,6 +5,10 @@ import {
   resolveHostModel,
 } from '../../shared/host-models.js';
 import type { AgentConfig, HostHandoff, PermissionTier } from '../../shared/types.js';
+import {
+  supportsAntigravityHostSubagent,
+  type HostPlatform,
+} from '../config/host-platform.js';
 import { HostBridge } from './host-bridge.js';
 import type {
   AdapterProbeResult,
@@ -31,17 +35,23 @@ function buildHostPrompt(prompt: string, cwd: string): string {
 export class HostAdapter implements ExternalAgentAdapter {
   readonly config: AgentConfig;
   private readonly bridge: HostBridge;
+  private readonly hostPlatform: HostPlatform;
   private readonly activeSessions = new Set<string>();
   private cachedProbe: AdapterProbeResult | undefined;
   private lastProbedPreferredModel: string | undefined;
 
-  constructor(config: AgentConfig, bridge: HostBridge) {
+  constructor(
+    config: AgentConfig,
+    bridge: HostBridge,
+    hostPlatform: HostPlatform = 'antigravity',
+  ) {
     this.config = config;
     this.bridge = bridge;
+    this.hostPlatform = hostPlatform;
   }
 
   isConnected(): boolean {
-    return true;
+    return supportsAntigravityHostSubagent(this.hostPlatform);
   }
 
   hasFreshProbeCache(preferredModel?: string, now = Date.now()): boolean {
@@ -57,6 +67,16 @@ export class HostAdapter implements ExternalAgentAdapter {
 
   async probe(_cwd?: string, force = false, preferredModel?: string): Promise<AdapterProbeResult> {
     const now = Date.now();
+    if (!supportsAntigravityHostSubagent(this.hostPlatform)) {
+      return {
+        installed: false,
+        connected: false,
+        models: [],
+        reasoningOptions: [],
+        error: 'antigravity-subagent is only available inside the Antigravity host.',
+        probedAt: now,
+      };
+    }
     const normalizedPreferred = preferredModel?.trim() || undefined;
     if (!force && this.hasFreshProbeCache(normalizedPreferred, now) && this.cachedProbe) {
       return {
