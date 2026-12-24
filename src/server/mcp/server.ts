@@ -561,7 +561,7 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
 
   const server = new McpServer({
     name: 'agent-commander',
-    version: '0.8.0',
+    version: '0.9.0',
   });
   installAppToolCapture(server, appToolRegistry);
 

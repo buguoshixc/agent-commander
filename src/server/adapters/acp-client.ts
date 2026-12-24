@@ -458,7 +458,7 @@ export class AcpClientManager {
         {
           protocolVersion: PROTOCOL_VERSION,
           clientCapabilities: {},
-          clientInfo: { name: 'agent-commander', version: '0.8.0' },
+          clientInfo: { name: 'agent-commander', version: '0.9.0' },
         },
         signal ? { cancellationSignal: signal } : undefined,
       );

@@ -85,7 +85,7 @@ function readAdapterVersion(): string {
       // Ignore unreadable manifest
     }
   }
-  return '0.8.0';
+  return '0.9.0';
 }
 
 async function readStdinText(): Promise<string> {
