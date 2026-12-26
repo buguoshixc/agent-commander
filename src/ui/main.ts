@@ -60,7 +60,7 @@ const passthroughErrorSchema = {
 
 // autoResize must stay off: Qoder only wants explicit size-changed notifications while inline.
 const app = new App(
-  { name: 'Agent Commander', version: '0.9.0' },
+  { name: 'Agent Commander', version: '0.10.0' },
   { availableDisplayModes: ['inline', 'fullscreen'] },
   { autoResize: false },
 );
@@ -77,6 +77,7 @@ let pollTimer: number | undefined;
 let toastTimer: number | undefined;
 let toastMessage: { text: string; isError?: boolean } | undefined;
 let diffModal: { taskId: string; diff: DiffSummary; worktreePath?: string } | undefined;
+let artifactModal: { taskId: string; artifactId: string } | undefined;
 let showAgentForm = false;
 let editingAgentId: string | undefined;
 let agentSearchQuery = '';
@@ -96,6 +97,8 @@ const expandedWorkflowIds = new Set<string>();
 const collapsedWorkflowIds = new Set<string>();
 const taskDetailCache = new Map<string, TaskRecord>();
 const loadingTaskDetailIds = new Set<string>();
+const artifactDataUrlCache = new Map<string, string>();
+const loadingArtifactKeys = new Set<string>();
 let serverTimeOffsetMs = 0;
 let loadedUsageVersion: string | undefined;
 let elapsedTimer: number | undefined;
@@ -115,6 +118,7 @@ interface ShellSlots {
   main: HTMLElement;
   diffModal: HTMLElement;
   exportModal: HTMLElement;
+  artifactModal: HTMLElement;
 }
 
 let shellSlots: ShellSlots | undefined;
@@ -131,6 +135,7 @@ const SHELL_SKELETON_HTML = `
   </div>
   <div id="ac-diff-modal-slot" class="ac-slot"></div>
   <div id="ac-export-modal-slot" class="ac-slot"></div>
+  <div id="ac-artifact-modal-slot" class="ac-slot"></div>
 `;
 
 function toFileUri(filePath: string): string {
@@ -763,6 +768,40 @@ async function loadTaskDetail(taskId: string): Promise<void> {
   }
 }
 
+async function loadArtifactDataUrl(taskId: string, artifactId: string): Promise<void> {
+  const key = `${taskId}:${artifactId}`;
+  if (closed || !taskId || !artifactId || artifactDataUrlCache.has(key) || loadingArtifactKeys.has(key)) {
+    return;
+  }
+  loadingArtifactKeys.add(key);
+  try {
+    const sc = await callServer('app_get_task_artifact', { taskId, artifactId });
+    if (sc && typeof sc.dataUrl === 'string' && sc.dataUrl) {
+      artifactDataUrlCache.set(key, sc.dataUrl);
+      if (artifactDataUrlCache.size > 48) {
+        const oldestKey = artifactDataUrlCache.keys().next().value;
+        if (oldestKey) artifactDataUrlCache.delete(oldestKey);
+      }
+      render();
+    }
+  } catch {
+    // Non-fatal: placeholder remains clickable to retry.
+  } finally {
+    loadingArtifactKeys.delete(key);
+  }
+}
+
+function prefetchTaskArtifactThumbnails(task: TaskRecord): void {
+  const artifacts = task.artifacts;
+  if (!artifacts || artifacts.length === 0) return;
+  for (const art of artifacts.slice(-4)) {
+    const key = `${task.taskId}:${art.artifactId}`;
+    if (!artifactDataUrlCache.has(key) && !loadingArtifactKeys.has(key)) {
+      void loadArtifactDataUrl(task.taskId, art.artifactId);
+    }
+  }
+}
+
 function renderWorkersTab(state: DashboardState): string {
   const workflows = state.workflows ?? [];
   const workflowTasks = state.tasks.filter((task) => Boolean(task.workflowId));
@@ -791,11 +830,15 @@ function renderWorkersTab(state: DashboardState): string {
       ? !collapsedTaskIds.has(task.taskId)
       : expandedTaskIds.has(task.taskId);
     const viewTask = expanded ? mergeTaskWithCachedDetail(task) : task;
+    if (expanded && viewTask.artifacts?.length) {
+      prefetchTaskArtifactThumbnails(viewTask);
+    }
     return renderTaskCardView(viewTask, state.serverTime, {
       busyAction,
       expanded,
       confirmDelete: confirmDeleteTaskId === task.taskId,
       detailLoading: loadingTaskDetailIds.has(task.taskId),
+      artifactDataUrls: artifactDataUrlCache,
     });
   };
 
@@ -1263,6 +1306,53 @@ function renderDiffModal(): string {
   `;
 }
 
+function renderArtifactModal(): string {
+  if (!artifactModal || !currentState) return '';
+  const baseTask = currentState.tasks.find((t) => t.taskId === artifactModal!.taskId);
+  const task = baseTask ? mergeTaskWithCachedDetail(baseTask) : taskDetailCache.get(artifactModal.taskId);
+  const artifacts = task?.artifacts ?? [];
+  const currentIndex = artifacts.findIndex((a) => a.artifactId === artifactModal!.artifactId);
+  const current = currentIndex >= 0 ? artifacts[currentIndex] : undefined;
+  const prev = currentIndex > 0 ? artifacts[currentIndex - 1] : undefined;
+  const next =
+    currentIndex >= 0 && currentIndex + 1 < artifacts.length
+      ? artifacts[currentIndex + 1]
+      : undefined;
+  const key = `${artifactModal.taskId}:${artifactModal.artifactId}`;
+  const dataUrl = artifactDataUrlCache.get(key);
+  if (!dataUrl && !loadingArtifactKeys.has(key)) {
+    void loadArtifactDataUrl(artifactModal.taskId, artifactModal.artifactId);
+  }
+  const titleMeta = current
+    ? `#${currentIndex + 1}/${artifacts.length}${current.toolName ? ` · ${current.toolName}` : ''}`
+    : artifactModal.artifactId;
+  return `
+    <div class="ac-modal-backdrop" id="artifact-backdrop">
+      <div class="ac-modal ac-artifact-modal">
+        <div class="ac-card-row">
+          <div>
+            <strong>视觉截图预览 · ${escapeHtml(artifactModal.taskId)} (${escapeHtml(titleMeta)})</strong>
+            ${current?.filePath ? `<div class="ac-muted ac-mono">${escapeHtml(current.filePath)}</div>` : ''}
+          </div>
+          <div class="ac-control-group">
+            ${prev ? `<button class="ac-btn ac-btn--sm" data-action="open-artifact" data-task-id="${escapeHtml(artifactModal.taskId)}" data-artifact-id="${escapeHtml(prev.artifactId)}">上一张</button>` : ''}
+            ${next ? `<button class="ac-btn ac-btn--sm" data-action="open-artifact" data-task-id="${escapeHtml(artifactModal.taskId)}" data-artifact-id="${escapeHtml(next.artifactId)}">下一张</button>` : ''}
+            ${current?.filePath ? `<button class="ac-btn ac-btn--sm" data-action="open-file" data-path="${escapeHtml(current.filePath)}">打开文件</button>` : ''}
+            <button class="ac-btn ac-btn--sm" data-action="close-artifact">关闭</button>
+          </div>
+        </div>
+        <div class="ac-modal-body ac-artifact-preview-wrap">
+          ${
+            dataUrl
+              ? `<img class="ac-artifact-preview" src="${escapeHtml(dataUrl)}" alt="${escapeHtml(titleMeta)}" />`
+              : `<div class="ac-empty">正在加载截图...</div>`
+          }
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 function measureContentHeight(): number {
   const root = document.getElementById('app');
   const target = root?.firstElementChild ?? root;
@@ -1353,6 +1443,7 @@ function ensureShell(root: HTMLElement): ShellSlots {
     main: getSlot('ac-main-slot'),
     diffModal: getSlot('ac-diff-modal-slot'),
     exportModal: getSlot('ac-export-modal-slot'),
+    artifactModal: getSlot('ac-artifact-modal-slot'),
   };
   return shellSlots;
 }
@@ -1377,6 +1468,7 @@ function render(): void {
   patchElementHtml(slots.main, renderMainSlot(state));
   patchElementHtml(slots.diffModal, renderDiffModal());
   patchElementHtml(slots.exportModal, renderExportModal());
+  patchElementHtml(slots.artifactModal, renderArtifactModal());
   syncElapsedTicker();
   reportInlineSize();
 }
@@ -1428,6 +1520,10 @@ function pruneDeletedState(removedTaskIds?: unknown, removedWorkflowIds?: unknow
       collapsedTaskIds.delete(entry);
       taskDetailCache.delete(entry);
       loadingTaskDetailIds.delete(entry);
+      for (const key of [...artifactDataUrlCache.keys()]) {
+        if (key.startsWith(`${entry}:`)) artifactDataUrlCache.delete(key);
+      }
+      if (artifactModal?.taskId === entry) artifactModal = undefined;
       if (confirmDeleteTaskId === entry) confirmDeleteTaskId = undefined;
     }
   }
@@ -1555,12 +1651,31 @@ document.addEventListener('click', (event) => {
     } else if (backdropId === 'export-backdrop') {
       exportModal = undefined;
       render();
+    } else if (backdropId === 'artifact-backdrop') {
+      artifactModal = undefined;
+      render();
     }
     return;
   }
 
   const action = target.dataset.action;
   const id = target.dataset.id ?? '';
+
+  if (action === 'open-artifact') {
+    const taskId = target.dataset.taskId ?? '';
+    const artifactId = target.dataset.artifactId ?? '';
+    if (taskId && artifactId) {
+      artifactModal = { taskId, artifactId };
+      render();
+      void loadArtifactDataUrl(taskId, artifactId);
+    }
+    return;
+  }
+  if (action === 'close-artifact') {
+    artifactModal = undefined;
+    render();
+    return;
+  }
 
   if (action === 'tab') {
     activeTab =
@@ -2469,6 +2584,12 @@ document.addEventListener('submit', (event) => {
   const fallbackCommands = fallbackRaw ? fallbackRaw.split(/[\s,]+/).filter(Boolean) : [];
   const defaultModel = String(fd.get('defaultModel') ?? '').trim();
   const defaultReasoningEffort = String(fd.get('defaultReasoningEffort') ?? '').trim();
+  const capabilities = fd
+    .getAll('capabilities')
+    .map((entry) => String(entry).trim())
+    .filter((entry): entry is 'computer-use' | 'vision' | 'browser' =>
+      entry === 'computer-use' || entry === 'vision' || entry === 'browser',
+    );
 
   const payload: Record<string, unknown> = {
     id,
@@ -2478,6 +2599,7 @@ document.addEventListener('submit', (event) => {
     ...(fallbackCommands.length > 0 ? { fallbackCommands } : {}),
     args,
     enabled: existing?.enabled ?? true,
+    capabilities,
     defaultModel: defaultModel || null,
     defaultReasoningEffort: defaultReasoningEffort || null,
     ...(existing?.description ? { description: existing.description } : {}),

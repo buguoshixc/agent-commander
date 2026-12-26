@@ -12,13 +12,14 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
   {
     id: 'dsh',
     name: 'DeepSeek Harness (DSH)',
-    description: 'Local DeepSeek Harness over persistent ACP JSON-RPC stdio (--profile acp).',
+    description: 'Local DeepSeek Harness over persistent ACP JSON-RPC stdio (--profile acp), with native Computer Use (cua_run_code) and vision support.',
     protocol: 'acp',
     command: 'dsh',
     args: ['--profile', 'acp'],
     enabled: true,
     builtin: true,
     verificationTier: 'verified',
+    capabilities: ['computer-use', 'vision'],
   },
   // Internal host subagents (Orchestrator mode) — tasks are handed back to the Commander host
   {
@@ -32,6 +33,7 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     enabled: true,
     builtin: true,
     verificationTier: 'verified',
+    capabilities: ['browser'],
   },
   // DeepSeek Harness Headless CLI — verified locally (`dsh --profile headless --json -`)
   {

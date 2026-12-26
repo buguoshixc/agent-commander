@@ -551,6 +551,9 @@ export class AcpAdapter implements ExternalAgentAdapter {
       onToolResult: (callId, status, preview) => {
         callbacks.onToolResult?.(callId, status, preview);
       },
+      onImage: (artifact) => {
+        callbacks.onImage?.(artifact);
+      },
       onUsage: (usage) => {
         latestUsage = usage;
         callbacks.onUsage?.(usage);

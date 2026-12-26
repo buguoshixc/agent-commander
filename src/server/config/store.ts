@@ -45,6 +45,12 @@ export const PresetVerificationTierSchema = z.enum([
   'experimental',
 ]);
 
+export const AgentCapabilitySchema = z.enum([
+  'computer-use',
+  'vision',
+  'browser',
+]);
+
 export const AgentConfigSchema = z.object({
   id: z.string().min(1).regex(/^[a-zA-Z0-9_-]+$/),
   name: z.string().min(1),
@@ -60,6 +66,7 @@ export const AgentConfigSchema = z.object({
   defaultModel: z.string().optional(),
   defaultReasoningEffort: z.string().optional(),
   verificationTier: PresetVerificationTierSchema.optional(),
+  capabilities: z.array(AgentCapabilitySchema).optional(),
 });
 
 const nonNegativeFiniteNumber = z.number().finite().min(0);
@@ -318,6 +325,7 @@ export function cloneAgentConfig(agent: AgentConfig): AgentConfig {
   return {
     ...agent,
     ...(agent.fallbackCommands ? { fallbackCommands: [...agent.fallbackCommands] } : {}),
+    ...(agent.capabilities ? { capabilities: [...new Set(agent.capabilities)] } : {}),
     args: [...agent.args],
     ...(agent.env ? { env: { ...agent.env } } : {}),
     ...(agent.cliOptions
@@ -458,6 +466,9 @@ function mergeAgentsWithBuiltins(savedAgents: AgentConfig[]): AgentConfig[] {
           : {}),
         ...(clonedSaved.fallbackCommands === undefined && builtin.fallbackCommands
           ? { fallbackCommands: [...builtin.fallbackCommands] }
+          : {}),
+        ...(clonedSaved.capabilities === undefined && builtin.capabilities
+          ? { capabilities: [...builtin.capabilities] }
           : {}),
       };
       if (

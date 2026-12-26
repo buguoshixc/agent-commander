@@ -115,6 +115,65 @@ const EXEC_TOOL_PATTERNS = [
   /^command$/i,
 ];
 
+const COMPUTER_USE_READ_ONLY_TOOL_PATTERNS = [
+  /^(?:mcp__[^_]+__)?cua_get_api_reference$/i,
+  /^(?:mcp__[^_]+__)?(?:take_)?screenshot$/i,
+  /^(?:mcp__[^_]+__)?(?:capture_screen|screen_capture|get_screen)$/i,
+  /^(?:mcp__[^_]+__)?(?:list_windows|get_windows|list_apps|get_cursor|inspect_ui)$/i,
+];
+
+const COMPUTER_USE_RESET_TOOL_PATTERNS = [
+  /^(?:mcp__[^_]+__)?cua_reset$/i,
+];
+
+const COMPUTER_USE_CODE_TOOL_PATTERNS = [
+  /^(?:mcp__[^_]+__)?cua_run_code$/i,
+];
+
+const COMPUTER_USE_ACTION_TOOL_PATTERNS = [
+  /^(?:mcp__[^_]+__)?computer(?:_use)?$/i,
+  /^(?:mcp__[^_]+__)?(?:mouse|keyboard|gui|desktop)_[a-z0-9_]+$/i,
+  /^(?:mcp__[^_]+__)?(?:ui_click|ui_type|key_press|hotkey)$/i,
+];
+
+const COMPUTER_USE_READ_ONLY_ACTIONS = new Set([
+  'screenshot',
+  'capture',
+  'capture_screen',
+  'cursor_position',
+  'get_cursor',
+  'list_windows',
+  'get_windows',
+  'list_apps',
+  'get_screen',
+  'inspect',
+]);
+
+const CUA_CODE_MUTATING_PATTERN =
+  /\b(?:click|doubleClick|rightClick|middleClick|tripleClick|mouseDown|mouseUp|mouseMove|move|drag|dragTo|drop|scroll|wheel|type|typeText|writeText|inputText|press|key|keyDown|keyUp|hotkey|shortcut|launch|openApp|open|close|quit|terminate|kill|activate|focus|minimize|maximize|resize|setBounds|setClipboard|readClipboard|getClipboard|clipboard|paste|copy|exec|execSync|spawn|spawnSync|writeFile|writeFileSync|appendFile|rm|rmSync|unlink|unlinkSync|rmdir|rename|chmod|fetch|eval|Function)\b/i;
+
+const CUA_CODE_OBSERVE_PATTERN =
+  /\b(?:screenshot|capture|snapshot|listApps|getApp|listWindows|getWindows|getWindow|getScreen|listScreens|screens|getCursor|cursor|tree|accessibility|find|locate|getBounds|bounds|title|info|inspect)\b/i;
+
+const HIGH_RISK_COMPUTER_USE_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
+  {
+    pattern: /\b(?:regedit|diskpart|bcdedit|powershell|pwsh|cmd\.exe|terminal|sudo|uac)\b/i,
+    reason: '检测到 Computer Use 涉及系统终端或特权配置界面',
+  },
+  {
+    pattern: /\b(?:1password|bitwarden|keepass|keychain|credential|password\s*manager)\b/i,
+    reason: '检测到 Computer Use 涉及凭据或密码管理器',
+  },
+  {
+    pattern: /\b(?:ctrl\+alt\+del|alt\+f4|win\+r|meta\+r|command\+q)\b/i,
+    reason: '检测到高危系统快捷键组合',
+  },
+  {
+    pattern: /\b(?:payment|checkout|pay\s*now|wire\s*transfer|delete\s*account|format\s*disk)\b/i,
+    reason: '检测到 Computer Use 涉及支付、转账或不可逆删除操作',
+  },
+];
+
 const HIGH_RISK_COMMAND_PATTERNS: Array<{
   pattern: RegExp;
   reason: string;
@@ -1905,6 +1964,112 @@ function matchesAny(value: string, patterns: RegExp[]): boolean {
   return patterns.some((re) => re.test(value));
 }
 
+function extractComputerUseCode(rawInput: unknown): string | undefined {
+  if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) {
+    return undefined;
+  }
+  const rec = rawInput as Record<string, unknown>;
+  for (const key of ['code', 'program', 'script', 'source']) {
+    if (typeof rec[key] === 'string' && rec[key]!.trim()) {
+      return rec[key]!.trim();
+    }
+  }
+  return undefined;
+}
+
+function extractComputerUseActionName(rawInput: unknown): string | undefined {
+  if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) {
+    return undefined;
+  }
+  const rec = rawInput as Record<string, unknown>;
+  for (const key of ['action', 'operation', 'op']) {
+    if (typeof rec[key] === 'string' && rec[key]!.trim()) {
+      return rec[key]!.trim().toLowerCase();
+    }
+  }
+  return undefined;
+}
+
+function formatComputerUseSummary(tool: string, rawInput: unknown): string {
+  const code = extractComputerUseCode(rawInput);
+  if (code) {
+    const compact = code.replace(/\s+/g, ' ').trim();
+    return `${tool}: ${truncateText(compact, 120)}`;
+  }
+  const action = extractComputerUseActionName(rawInput);
+  if (action) {
+    const rec = rawInput as Record<string, unknown>;
+    const detailParts: string[] = [];
+    if (Array.isArray(rec.coordinate) && rec.coordinate.length >= 2) {
+      detailParts.push(`(${String(rec.coordinate[0])}, ${String(rec.coordinate[1])})`);
+    } else if (typeof rec.x === 'number' && typeof rec.y === 'number') {
+      detailParts.push(`(${rec.x}, ${rec.y})`);
+    }
+    if (typeof rec.text === 'string' && rec.text.trim()) {
+      detailParts.push(JSON.stringify(truncateText(rec.text.trim(), 40)));
+    }
+    const suffix = detailParts.length > 0 ? ` ${detailParts.join(' ')}` : '';
+    return `${tool} (${action}${suffix})`;
+  }
+  if (rawInput !== undefined) {
+    try {
+      const serialized = JSON.stringify(rawInput);
+      if (serialized && serialized !== '{}') {
+        return `${tool}: ${truncateText(serialized, 120)}`;
+      }
+    } catch {
+      // ignore serialization failure
+    }
+  }
+  return tool;
+}
+
+function findHighRiskComputerUseReason(rawInput: unknown): string | undefined {
+  if (rawInput === undefined || rawInput === null) return undefined;
+  let text = '';
+  if (typeof rawInput === 'string') {
+    text = rawInput;
+  } else {
+    try {
+      text = JSON.stringify(rawInput) ?? '';
+    } catch {
+      text = String(rawInput);
+    }
+  }
+  for (const rule of HIGH_RISK_COMPUTER_USE_PATTERNS) {
+    if (rule.pattern.test(text)) {
+      return rule.reason;
+    }
+  }
+  return undefined;
+}
+
+type ComputerUseClassification = 'none' | 'read-only' | 'reset' | 'action';
+
+function classifyComputerUseTool(tool: string, rawInput: unknown): ComputerUseClassification {
+  if (matchesAny(tool, COMPUTER_USE_READ_ONLY_TOOL_PATTERNS)) {
+    return 'read-only';
+  }
+  if (matchesAny(tool, COMPUTER_USE_RESET_TOOL_PATTERNS)) {
+    return 'reset';
+  }
+  if (matchesAny(tool, COMPUTER_USE_CODE_TOOL_PATTERNS)) {
+    const code = extractComputerUseCode(rawInput);
+    if (code && !CUA_CODE_MUTATING_PATTERN.test(code) && CUA_CODE_OBSERVE_PATTERN.test(code)) {
+      return 'read-only';
+    }
+    return 'action';
+  }
+  if (matchesAny(tool, COMPUTER_USE_ACTION_TOOL_PATTERNS)) {
+    const action = extractComputerUseActionName(rawInput);
+    if (action && COMPUTER_USE_READ_ONLY_ACTIONS.has(action)) {
+      return 'read-only';
+    }
+    return 'action';
+  }
+  return 'none';
+}
+
 function classifyToolAccess(
   tool: string,
   toolKind: string | undefined,
@@ -1948,17 +2113,66 @@ export function evaluatePermission(input: PermissionEvaluationInput): Permission
   const tool = input.toolName.trim() || 'unknown_tool';
   const targetPaths = extractTargetPaths(input.rawInput);
   const commandText = extractCommandText(input.rawInput);
+  const computerUseClass = classifyComputerUseTool(tool, input.rawInput);
 
   if (input.tier === 'full-access') {
+    const summary =
+      computerUseClass !== 'none'
+        ? formatComputerUseSummary(tool, input.rawInput)
+        : targetPaths[0]
+          ? `${tool}: ${truncateText(targetPaths[0])}`
+          : commandText
+            ? `${tool}: ${truncateText(commandText)}`
+            : tool;
     return {
       action: 'allow',
       riskLevel: 'medium',
       reason: '完全权限模式 (full-access) 下自动放行',
-      summary: targetPaths[0]
-        ? `${tool}: ${truncateText(targetPaths[0])}`
-        : commandText
-          ? `${tool}: ${truncateText(commandText)}`
-          : tool,
+      summary,
+    };
+  }
+
+  // 0. Computer Use / Desktop GUI tools (DSH cua_run_code / generic computer use)
+  if (computerUseClass !== 'none') {
+    const summary = formatComputerUseSummary(tool, input.rawInput);
+    if (computerUseClass === 'read-only') {
+      return {
+        action: 'allow',
+        riskLevel: 'low',
+        reason: 'Computer Use 只读观测工具自动放行',
+        summary,
+      };
+    }
+    if (computerUseClass === 'reset') {
+      if (input.tier === 'read-only') {
+        return {
+          action: 'ask',
+          riskLevel: 'medium',
+          reason: '当前权限等级为「只读 (read-only)」，重置 Computer Use 运行环境需要确认',
+          summary,
+        };
+      }
+      return {
+        action: 'allow',
+        riskLevel: 'low',
+        reason: '重置 Computer Use 隔离脚本环境自动放行',
+        summary,
+      };
+    }
+    const highRiskReason = findHighRiskComputerUseReason(input.rawInput);
+    if (highRiskReason) {
+      return {
+        action: 'ask',
+        riskLevel: 'high',
+        reason: highRiskReason,
+        summary,
+      };
+    }
+    return {
+      action: 'ask',
+      riskLevel: 'medium',
+      reason: `Computer Use 桌面交互操作作用于工作区边界之外，在当前权限等级 (${input.tier}) 下需要确认`,
+      summary,
     };
   }
 
@@ -2100,18 +2314,23 @@ export function evaluateCompanionPermission(
   const tool = input.toolName.trim() || 'unknown_tool';
   const targetPaths = extractTargetPaths(input.rawInput);
   const commandText = extractCommandText(input.rawInput);
+  const computerUseClass = classifyComputerUseTool(tool, input.rawInput);
   const access = classifyToolAccess(tool, input.toolKind, commandText);
 
   if (input.tier === 'full-access') {
+    const summary =
+      computerUseClass !== 'none'
+        ? formatComputerUseSummary(tool, input.rawInput)
+        : targetPaths[0]
+          ? `${tool}: ${truncateText(targetPaths[0])}`
+          : commandText
+            ? `${tool}: ${truncateText(commandText)}`
+            : tool;
     return {
       action: 'allow',
       riskLevel: 'medium',
       reason: '完全权限模式 (full-access) 下放行扩展操作',
-      summary: targetPaths[0]
-        ? `${tool}: ${truncateText(targetPaths[0])}`
-        : commandText
-          ? `${tool}: ${truncateText(commandText)}`
-          : tool,
+      summary,
     };
   }
 
@@ -2147,6 +2366,49 @@ export function evaluateCompanionPermission(
       toolKind: input.toolKind,
       rawInput: input.rawInput,
     });
+  }
+
+  if (computerUseClass !== 'none') {
+    const summary = formatComputerUseSummary(tool, input.rawInput);
+    if (computerUseClass === 'read-only') {
+      return {
+        action: 'allow',
+        riskLevel: 'low',
+        reason: 'Computer Use 只读观测工具自动放行',
+        summary,
+      };
+    }
+    if (computerUseClass === 'reset') {
+      if (input.tier === 'read-only') {
+        return {
+          action: 'ask',
+          riskLevel: 'medium',
+          reason: '当前权限等级为「只读 (read-only)」，禁止重置 Computer Use 运行环境',
+          summary,
+        };
+      }
+      return {
+        action: 'allow',
+        riskLevel: 'low',
+        reason: '重置 Computer Use 隔离脚本环境自动放行',
+        summary,
+      };
+    }
+    const highRiskReason = findHighRiskComputerUseReason(input.rawInput);
+    if (highRiskReason) {
+      return {
+        action: 'ask',
+        riskLevel: 'high',
+        reason: highRiskReason,
+        summary,
+      };
+    }
+    return {
+      action: 'ask',
+      riskLevel: 'medium',
+      reason: `Computer Use 桌面交互操作作用于工作区边界之外，在伴生权限等级 (${input.tier}) 下禁止自动执行`,
+      summary,
+    };
   }
 
   // read-only and workspace-write headless tiers

@@ -4,6 +4,7 @@ import {
   parseHostGeminiModel,
 } from '../shared/host-models.js';
 import type {
+  AgentCapability,
   AgentConfig,
   AgentRuntimeInfo,
   CostInfo,
@@ -12,6 +13,7 @@ import type {
   PendingApproval,
   PermissionTier,
   SchedulingSnapshot,
+  TaskArtifact,
   TaskRecord,
   TaskStatus,
   WorkflowNode,
@@ -61,7 +63,34 @@ const QUEUE_REASON_LABELS: Record<NonNullable<TaskRecord['queueReason']>, string
   global_limit: '全局并发上限',
   agent_limit: 'Agent 并发上限',
   rpm_backoff: 'RPM 退避',
+  resource_busy: '桌面资源独占中',
 };
+
+const CAPABILITY_META: Record<
+  AgentCapability,
+  { label: string; badge: string; formLabel: string; className: string }
+> = {
+  'computer-use': {
+    label: 'Computer Use',
+    badge: '🖥 Computer Use',
+    formLabel: 'Computer Use (桌面操作)',
+    className: 'ac-badge ac-badge--cu',
+  },
+  vision: {
+    label: 'Vision',
+    badge: '👁 Vision',
+    formLabel: 'Vision (视觉理解)',
+    className: 'ac-badge ac-badge--info',
+  },
+  browser: {
+    label: 'Browser',
+    badge: '🌐 Browser',
+    formLabel: 'Browser (网页自动化)',
+    className: 'ac-badge',
+  },
+};
+
+const ALL_CAPABILITIES: readonly AgentCapability[] = ['computer-use', 'vision', 'browser'];
 
 export interface WorkflowsViewOptions {
   busyAction: boolean;
@@ -395,7 +424,10 @@ export function renderBoardSchedulingChip(
 ): string {
   if (!scheduling) return '';
   const limit = scheduling.maxConcurrentTasks;
-  const idle = scheduling.runningGlobal === 0 && scheduling.queuedCount === 0;
+  const activeResources = scheduling.activeResources ?? {};
+  const desktopOwner = activeResources.desktop;
+  const idle =
+    scheduling.runningGlobal === 0 && scheduling.queuedCount === 0 && !desktopOwner;
   const rpmHint = `RPM 退避: ${scheduling.rpmBackoffEnabled ? '开' : '关'}`;
   if (idle) {
     return `<div class="ac-board-sched ac-board-sched--idle" title="${escapeHtml(rpmHint)}"><span class="ac-sched-idle-text">调度池 空闲 ${scheduling.runningGlobal}/${limit}</span></div>`;
@@ -424,6 +456,7 @@ export function renderBoardSchedulingChip(
     <div class="ac-board-sched ac-board-sched--busy" title="${escapeHtml(rpmHint)}">
       <span class="ac-sched-run">运行 ${scheduling.runningGlobal}/${limit}</span>
       ${scheduling.queuedCount > 0 ? `<span class="ac-sched-queue">排队 ${scheduling.queuedCount}</span>` : ''}
+      ${desktopOwner ? `<span class="ac-sched-resource-pill" title="${escapeHtml(`桌面键鼠互斥锁由 ${desktopOwner} 持有`)}">🖥 桌面独占 · ${escapeHtml(desktopOwner)}</span>` : ''}
       ${agentPills ? `<span class="ac-sched-agents">${agentPills}</span>` : ''}
     </div>
   `;
@@ -1158,6 +1191,19 @@ export function renderWorkflowsSection(
 
 export function renderTaskBadges(task: TaskRecord): string {
   const badges: string[] = [];
+  const isDesktopTask =
+    task.mode === 'computer-use' || Boolean(task.exclusiveResources?.includes('desktop'));
+  if (isDesktopTask) {
+    badges.push(
+      `<span class="ac-badge ac-badge--cu" style="margin-left:4px;" title="Computer Use 模式：独占桌面互斥锁、默认免 Worktree、自动回传截图">🖥 Computer Use</span>`,
+    );
+  }
+  const artifactTotal = Math.max(task.artifactCount ?? 0, task.artifacts?.length ?? 0);
+  if (artifactTotal > 0) {
+    badges.push(
+      `<span class="ac-badge ac-badge--info" style="margin-left:4px;" title="已捕获视觉截图">🖼 ${artifactTotal} 截图</span>`,
+    );
+  }
   if (task.workflowId) {
     const workflowLabel = task.nodeId
       ? `wf:${task.workflowId}/${task.nodeId}`
@@ -1341,6 +1387,56 @@ export interface TaskCardOptions {
   expanded?: boolean;
   confirmDelete?: boolean;
   detailLoading?: boolean;
+  artifactDataUrls?: ReadonlyMap<string, string>;
+}
+
+function formatArtifactBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 1024) return `${Math.max(0, Math.round(bytes))}B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)}MB`;
+}
+
+function renderTaskArtifactsTimeline(
+  task: TaskRecord,
+  artifactDataUrls?: ReadonlyMap<string, string>,
+): string {
+  const artifacts: TaskArtifact[] = task.artifacts ?? [];
+  const totalCount = Math.max(task.artifactCount ?? 0, artifacts.length);
+  if (artifacts.length === 0) return '';
+  const visible = artifacts.slice(-8);
+  const offset = Math.max(0, totalCount - visible.length);
+  const itemsHtml = visible
+    .map((art, idx) => {
+      const stepNum = offset + idx + 1;
+      const cacheKey = `${task.taskId}:${art.artifactId}`;
+      const dataUrl = artifactDataUrls?.get(cacheKey);
+      const label = art.toolName ? `${art.toolName}` : art.source;
+      const meta = `#${stepNum} · ${label}`;
+      return `
+        <button
+          type="button"
+          class="ac-cu-item"
+          data-action="open-artifact"
+          data-task-id="${escapeHtml(task.taskId)}"
+          data-artifact-id="${escapeHtml(art.artifactId)}"
+          title="${escapeHtml(`点击查看大图 · ${meta} (${formatArtifactBytes(art.bytes)})`)}"
+        >
+          ${
+            dataUrl
+              ? `<img class="ac-cu-thumb" src="${escapeHtml(dataUrl)}" alt="${escapeHtml(meta)}" loading="lazy" />`
+              : `<span class="ac-cu-thumb-placeholder">🖼 #${stepNum}</span>`
+          }
+          <span class="ac-cu-caption ac-mono">${escapeHtml(meta)}</span>
+        </button>
+      `;
+    })
+    .join('');
+  return `
+    <div class="ac-cu-timeline">
+      <div class="ac-label" style="margin-bottom:4px;">视觉截图时间线 (${totalCount})：</div>
+      <div class="ac-cu-strip">${itemsHtml}</div>
+    </div>
+  `;
 }
 
 export function renderTaskCard(
@@ -1428,9 +1524,11 @@ export function renderTaskCard(
   }
 
   const actionButtons: string[] = [];
+  const isDesktopTask =
+    task.mode === 'computer-use' || Boolean(task.exclusiveResources?.includes('desktop'));
   if (canStop) {
     actionButtons.push(
-      `<button class="ac-btn ac-btn--danger ac-btn--sm" data-action="cancel-task" data-id="${taskId}" ${disabled}>停止任务</button>`,
+      `<button class="ac-btn ac-btn--danger ac-btn--sm" data-action="cancel-task" data-id="${taskId}" ${disabled}>${isDesktopTask ? '紧急停止桌面操作' : '停止任务'}</button>`,
     );
   }
   if (task.worktree) {
@@ -1486,6 +1584,8 @@ export function renderTaskCard(
             </div>`
           : ''
       }
+
+      ${renderTaskArtifactsTimeline(task, options.artifactDataUrls)}
 
       ${
         changed.length > 0
@@ -1737,6 +1837,15 @@ export function renderAgentForm(options: {
             <input class="ac-input" name="resumeArgsTemplate" value="${escapeHtml(resumeArgs)}" placeholder="例如 -p --resume {{sessionId}} --output-format stream-json" />
           </div>
         </div>
+        <div class="ac-field">
+          <label class="ac-label">Agent 能力标签 (用于路由与桌面独占锁提示)</label>
+          <div class="ac-cap-checks">
+            ${ALL_CAPABILITIES.map((cap) => {
+              const checked = editing?.capabilities?.includes(cap) ? 'checked' : '';
+              return `<label class="ac-check-row"><input type="checkbox" name="capabilities" value="${escapeHtml(cap)}" ${checked} /><span>${escapeHtml(CAPABILITY_META[cap].formLabel)}</span></label>`;
+            }).join('')}
+          </div>
+        </div>
         <div class="ac-control-group">
           <button type="submit" class="ac-btn ac-btn--primary" ${busyAction ? 'disabled' : ''}>保存并探测</button>
         </div>
@@ -1815,6 +1924,7 @@ function agentMatchesSearch(agent: AgentRuntimeInfo, normalizedQuery: string): b
     agent.command,
     agent.protocol,
     agent.description ?? '',
+    ...(agent.capabilities ?? []),
     agent.verificationTier ?? '',
     tier?.key ?? '',
     tier?.label ?? '',
@@ -1951,6 +2061,14 @@ export function renderAgentsTabView(
             ${tierBadge ? `<span class="${tierBadge.className}">${escapeHtml(tierBadge.label)}</span>` : ''}
             <span class="ac-badge">${escapeHtml(a.protocol.toUpperCase())}</span>
             <span class="${badgeClass}">${badgeText}</span>
+            ${(a.capabilities ?? [])
+              .map((cap) => {
+                const meta = CAPABILITY_META[cap];
+                return meta
+                  ? `<span class="${meta.className}" title="${escapeHtml(meta.formLabel)}">${escapeHtml(meta.badge)}</span>`
+                  : `<span class="ac-badge">${escapeHtml(cap)}</span>`;
+              })
+              .join('')}
             ${a.probing ? '<span class="ac-badge ac-badge--info ac-badge--probing">探测中…</span>' : ''}
             ${a.models.length > 0 ? `<span class="ac-badge">${a.models.length} 模型</span>` : ''}
             ${providers.map((p) => `<span class="ac-badge ac-badge--info">${escapeHtml(p)}</span>`).join('')}

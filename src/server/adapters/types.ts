@@ -23,12 +23,21 @@ export interface AdapterPermissionRequest {
   options: AdapterPermissionOption[];
 }
 
+export interface AdapterImageArtifact {
+  mimeType: string;
+  dataBase64: string;
+  source: 'tool_result' | 'assistant_message';
+  toolCallId?: string;
+  toolName?: string;
+}
+
 export interface AdapterTurnCallbacks {
   onSessionCreated?: (sessionId: string) => void;
   onText?: (chunk: string) => void;
   onThought?: (chunk: string) => void;
   onToolCall?: (activity: ToolActivity) => void;
   onToolResult?: (callId: string, status: 'completed' | 'failed', outputPreview?: string) => void;
+  onImage?: (artifact: AdapterImageArtifact) => void;
   onUsage?: (usage: UsageInfo) => void;
   onConfigOptions?: (
     models: ModelOption[],

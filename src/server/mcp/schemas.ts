@@ -2,6 +2,8 @@ import { z } from 'zod';
 
 export const PermissionTierSchema = z.enum(['read-only', 'workspace-write', 'full-access']);
 export const IsolationModeSchema = z.enum(['auto', 'worktree', 'none']);
+export const TaskModeSchema = z.enum(['default', 'computer-use']);
+export const AgentCapabilitySchema = z.enum(['computer-use', 'vision', 'browser']);
 export const ToolProfileInputSchema = z.enum(['compact', 'full']);
 export const UsageTimeRangeSchema = z.enum(['today', '7d', '30d', 'all']);
 export const DirtyWorkspacePolicySchema = z.enum(['ask', 'snapshot-dirty', 'head', 'fail']);
@@ -58,7 +60,12 @@ export const DispatchTaskInputSchema = z.object({
   reasoningEffort: z.string().optional().describe('Optional reasoning effort override if supported by model.'),
   sessionId: z.string().optional().describe('Existing sessionId to resume/rework in the same context and worktree.'),
   permission: PermissionTierSchema.optional().describe('Permission tier override for this task.'),
-  isolation: IsolationModeSchema.optional().describe('Worktree isolation mode: auto (default), worktree, or none.'),
+  mode: TaskModeSchema.optional().describe('Task execution mode: default or computer-use (acquires exclusive desktop mutex, defaults isolation="none", enforces safer idle watchdog floor, and returns captured screenshots).'),
+  isolation: IsolationModeSchema.optional().describe('Worktree isolation mode: auto (default; skipped to none for mode="computer-use"), worktree, or none.'),
+  includeImages: z
+    .boolean()
+    .optional()
+    .describe('Include the latest captured screenshot as an inline MCP image block when available (defaults to true for single-task responses with screenshots).'),
   waitMs: z.number().int().min(0).max(150000).optional().describe('Sync wait budget in ms (0 for async fan-out, default 120000).'),
   priority: z.number().int().optional().describe('Optional scheduling priority (higher runs first).'),
   timeoutMs: z.number().int().min(0).optional().describe('Optional task timeout in ms (bounded by scheduling.maxTaskTimeoutMs when set).'),
@@ -96,6 +103,10 @@ export const WaitTaskInputSchema = z.object({
     .max(24000)
     .optional()
     .describe('Optional character budget cap for returned task output text (defaults to compact budget).'),
+  includeImages: z
+    .boolean()
+    .optional()
+    .describe('Include the latest captured screenshot as an inline MCP image block for single-task wait when screenshots exist (default true).'),
 });
 
 export const ManageTaskInputSchema = z.object({
@@ -130,6 +141,10 @@ export const ManageTaskInputSchema = z.object({
     .max(150000)
     .optional()
     .describe('Optional wait budget in ms for action="complete_host" to settle (default 30000).'),
+  includeImages: z
+    .boolean()
+    .optional()
+    .describe('Include the latest captured screenshot as an inline MCP image block for action="status" with a specific taskId (default true when screenshots exist).'),
 });
 
 export const GetTaskStatusInputSchema = z.object({
@@ -238,6 +253,7 @@ export const AppSaveAgentInputSchema = z.object({
   name: z.string().min(1),
   description: z.string().optional(),
   verificationTier: z.enum(['verified', 'acp-standard', 'experimental']).optional(),
+  capabilities: z.array(AgentCapabilitySchema).optional(),
   protocol: z.enum(['acp', 'cli', 'host']),
   command: z.string().min(1),
   fallbackCommands: z.array(z.string().min(1)).optional(),
@@ -405,6 +421,11 @@ export const AppDiscardTaskInputSchema = DiscardTaskInputSchema.extend({
 
 export const AppGetTaskDetailInputSchema = z.object({
   taskId: z.string().min(1).describe('Task ID to lazy-load full task detail for.'),
+});
+
+export const AppGetTaskArtifactInputSchema = z.object({
+  taskId: z.string().min(1).describe('Task ID owning the visual artifact.'),
+  artifactId: z.string().min(1).describe('Artifact ID to fetch as a base64 data URL for panel preview.'),
 });
 
 export const AppDeleteTaskInputSchema = z.object({

@@ -12,6 +12,25 @@ export type AgentProtocol = 'acp' | 'cli' | 'host';
 
 export type PresetVerificationTier = 'verified' | 'acp-standard' | 'experimental';
 
+export type AgentCapability = 'computer-use' | 'vision' | 'browser';
+
+export type TaskMode = 'default' | 'computer-use';
+
+export type ExclusiveResource = 'desktop';
+
+export interface TaskArtifact {
+  artifactId: string;
+  kind: 'image';
+  mimeType: string;
+  filePath: string;
+  fileName: string;
+  bytes: number;
+  source: 'tool_result' | 'assistant_message';
+  toolCallId?: string;
+  toolName?: string;
+  createdAt: number;
+}
+
 export type HostHandoffState = 'pending' | 'completed' | 'failed' | 'cancelled';
 
 export interface HostHandoff {
@@ -65,6 +84,7 @@ export interface AgentConfig {
   defaultModel?: string;
   defaultReasoningEffort?: string;
   verificationTier?: PresetVerificationTier;
+  capabilities?: AgentCapability[];
 }
 
 export interface ModelOption {
@@ -110,6 +130,7 @@ export interface AgentRuntimeInfo {
   defaultModel?: string;
   defaultReasoningEffort?: string;
   verificationTier?: PresetVerificationTier;
+  capabilities?: AgentCapability[];
 }
 
 export interface CommanderSettings {
@@ -367,6 +388,8 @@ export interface TaskRecord {
   model?: string;
   reasoningEffort?: string;
   permission: PermissionTier;
+  mode?: TaskMode;
+  exclusiveResources?: ExclusiveResource[];
   prompt: string;
   promptLength?: number;
   requestedCwd: string;
@@ -386,6 +409,8 @@ export interface TaskRecord {
   error?: string;
   toolActivities: ToolActivity[];
   toolActivityCount?: number;
+  artifacts?: TaskArtifact[];
+  artifactCount?: number;
   pendingApprovals: PendingApproval[];
   diffSummary?: DiffSummary;
   usage?: UsageInfo;
@@ -397,7 +422,7 @@ export interface TaskRecord {
   nodeId?: string;
   priority?: number;
   queuePosition?: number;
-  queueReason?: 'global_limit' | 'agent_limit' | 'rpm_backoff';
+  queueReason?: 'global_limit' | 'agent_limit' | 'rpm_backoff' | 'resource_busy';
   attempt?: number;
   maxAttempts?: number;
   fallbackHistory?: Array<{ agentId: string; model?: string; error: string; timestamp?: number }>;
@@ -423,6 +448,8 @@ export interface TaskIndexEntry {
   model?: string;
   reasoningEffort?: string;
   permission: PermissionTier;
+  mode?: TaskMode;
+  exclusiveResources?: ExclusiveResource[];
   promptPreview: string;
   promptLength: number;
   requestedCwd: string;
@@ -438,6 +465,7 @@ export interface TaskIndexEntry {
   outputTextLength: number;
   error?: string;
   toolActivityCount: number;
+  artifactCount?: number;
   diffSummary?: TaskIndexDiffSummary;
   usage?: UsageInfo;
   metrics?: TaskMetrics;
@@ -520,9 +548,10 @@ export interface QueuedTaskSnapshot {
   agentId: string;
   priority: number;
   position: number;
-  reason: 'global_limit' | 'agent_limit' | 'rpm_backoff';
+  reason: 'global_limit' | 'agent_limit' | 'rpm_backoff' | 'resource_busy';
   enqueuedAt: number;
   nextRetryAt?: number;
+  waitingForResources?: string[];
 }
 
 export interface SchedulingSnapshot {
@@ -533,6 +562,7 @@ export interface SchedulingSnapshot {
   queuedByAgent: Record<string, number>;
   perAgentMaxConcurrency: Record<string, number>;
   rpmBackoffEnabled: boolean;
+  activeResources?: Record<string, string>;
   queuedTasks: QueuedTaskSnapshot[];
 }
 

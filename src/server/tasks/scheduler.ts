@@ -15,6 +15,7 @@ export interface SchedulerEnqueueItem<T> {
   taskId: string;
   agentId: string;
   priority?: number;
+  exclusiveResources?: string[];
   onStart?: () => void;
   run: () => Promise<T>;
 }
@@ -35,10 +36,12 @@ interface QueueEntry {
   taskId: string;
   agentId: string;
   priority: number;
+  exclusiveResources: string[];
   enqueuedAt: number;
   sequence: number;
   reason: QueueReason;
   nextRetryAt?: number;
+  waitingForResources?: string[];
   onStart?: () => void;
   run: () => Promise<unknown>;
   resolve: (value: unknown) => void;
@@ -65,6 +68,7 @@ export class SchedulerQueue {
   private readonly now: () => number;
   private readonly queue: QueueEntry[] = [];
   private readonly runningByAgent = new Map<string, number>();
+  private readonly activeResources = new Map<string, string>();
   private runningGlobal = 0;
   private nextSequence = 0;
   private wakeupTimer: ReturnType<typeof setTimeout> | undefined;
@@ -81,10 +85,14 @@ export class SchedulerQueue {
 
   enqueue<T>(item: SchedulerEnqueueItem<T>): Promise<T> {
     return new Promise<T>((resolve, reject) => {
+      const normalizedResources = item.exclusiveResources
+        ? [...new Set(item.exclusiveResources.map((r) => r.trim()).filter(Boolean))]
+        : [];
       const entry: QueueEntry = {
         taskId: item.taskId,
         agentId: item.agentId,
         priority: item.priority ?? 0,
+        exclusiveResources: normalizedResources,
         enqueuedAt: this.now(),
         sequence: this.nextSequence++,
         reason: 'global_limit',
@@ -131,12 +139,20 @@ export class SchedulerQueue {
         reason: entry.reason,
         enqueuedAt: entry.enqueuedAt,
         ...(entry.nextRetryAt !== undefined ? { nextRetryAt: entry.nextRetryAt } : {}),
+        ...(entry.waitingForResources?.length
+          ? { waitingForResources: [...entry.waitingForResources] }
+          : {}),
       };
     });
 
     const runningByAgent: Record<string, number> = {};
     for (const [agentId, count] of this.runningByAgent) {
       if (count > 0) runningByAgent[agentId] = count;
+    }
+
+    const activeResources: Record<string, string> = {};
+    for (const [resource, ownerTaskId] of this.activeResources) {
+      activeResources[resource] = ownerTaskId;
     }
 
     return {
@@ -147,6 +163,7 @@ export class SchedulerQueue {
       queuedByAgent,
       perAgentMaxConcurrency: { ...settings.perAgentMaxConcurrency },
       rpmBackoffEnabled: settings.rpmBackoffEnabled,
+      ...(Object.keys(activeResources).length > 0 ? { activeResources } : {}),
       queuedTasks,
     };
   }
@@ -212,9 +229,14 @@ export class SchedulerQueue {
         for (let rest = index; rest < this.queue.length; rest += 1) {
           const pending = this.queue[rest];
           if (!pending) continue;
-          if (pending.reason !== 'global_limit' || pending.nextRetryAt !== undefined) {
+          if (
+            pending.reason !== 'global_limit' ||
+            pending.nextRetryAt !== undefined ||
+            pending.waitingForResources !== undefined
+          ) {
             pending.reason = 'global_limit';
             delete pending.nextRetryAt;
+            delete pending.waitingForResources;
             this.markChanged();
           }
         }
@@ -224,12 +246,38 @@ export class SchedulerQueue {
       const entry = this.queue[index];
       if (!entry) break;
 
+      const busyResources = entry.exclusiveResources.filter((resource) =>
+        this.activeResources.has(resource),
+      );
+      if (busyResources.length > 0) {
+        const sameResources =
+          entry.waitingForResources?.length === busyResources.length &&
+          entry.waitingForResources.every((r, i) => r === busyResources[i]);
+        if (
+          entry.reason !== 'resource_busy' ||
+          entry.nextRetryAt !== undefined ||
+          !sameResources
+        ) {
+          entry.reason = 'resource_busy';
+          delete entry.nextRetryAt;
+          entry.waitingForResources = busyResources;
+          this.markChanged();
+        }
+        index += 1;
+        continue;
+      }
+
       const perAgentMax = Math.max(1, settings.perAgentMaxConcurrency[entry.agentId] ?? 2);
       const runningForAgent = this.runningByAgent.get(entry.agentId) ?? 0;
       if (runningForAgent >= perAgentMax) {
-        if (entry.reason !== 'agent_limit' || entry.nextRetryAt !== undefined) {
+        if (
+          entry.reason !== 'agent_limit' ||
+          entry.nextRetryAt !== undefined ||
+          entry.waitingForResources !== undefined
+        ) {
           entry.reason = 'agent_limit';
           delete entry.nextRetryAt;
+          delete entry.waitingForResources;
           this.markChanged();
         }
         index += 1;
@@ -251,9 +299,14 @@ export class SchedulerQueue {
             continue;
           }
           const retryAt = now + delay;
-          if (entry.reason !== 'rpm_backoff' || entry.nextRetryAt !== retryAt) {
+          if (
+            entry.reason !== 'rpm_backoff' ||
+            entry.nextRetryAt !== retryAt ||
+            entry.waitingForResources !== undefined
+          ) {
             entry.reason = 'rpm_backoff';
             entry.nextRetryAt = retryAt;
+            delete entry.waitingForResources;
             this.markChanged();
           }
           index += 1;
@@ -262,8 +315,12 @@ export class SchedulerQueue {
       }
 
       this.queue.splice(index, 1);
+      delete entry.waitingForResources;
       this.runningGlobal += 1;
       this.runningByAgent.set(entry.agentId, runningForAgent + 1);
+      for (const resource of entry.exclusiveResources) {
+        this.activeResources.set(resource, entry.taskId);
+      }
       this.markChanged();
       started.push(entry);
     }
@@ -275,7 +332,7 @@ export class SchedulerQueue {
     try {
       entry.onStart?.();
     } catch (error) {
-      this.releaseSlot(entry.agentId);
+      this.releaseSlot(entry.agentId, entry.taskId, entry.exclusiveResources);
       entry.reject(error);
       this.drainPending = true;
       return;
@@ -285,7 +342,7 @@ export class SchedulerQueue {
     try {
       result = Promise.resolve(entry.run());
     } catch (error) {
-      this.releaseSlot(entry.agentId);
+      this.releaseSlot(entry.agentId, entry.taskId, entry.exclusiveResources);
       entry.reject(error);
       this.drainPending = true;
       return;
@@ -293,25 +350,30 @@ export class SchedulerQueue {
 
     result.then(
       (value) => {
-        this.releaseSlot(entry.agentId);
+        this.releaseSlot(entry.agentId, entry.taskId, entry.exclusiveResources);
         entry.resolve(value);
         this.drain();
       },
       (error) => {
-        this.releaseSlot(entry.agentId);
+        this.releaseSlot(entry.agentId, entry.taskId, entry.exclusiveResources);
         entry.reject(error);
         this.drain();
       },
     );
   }
 
-  private releaseSlot(agentId: string): void {
+  private releaseSlot(agentId: string, taskId: string, exclusiveResources: string[]): void {
     this.runningGlobal = Math.max(0, this.runningGlobal - 1);
     const remainingForAgent = (this.runningByAgent.get(agentId) ?? 1) - 1;
     if (remainingForAgent <= 0) {
       this.runningByAgent.delete(agentId);
     } else {
       this.runningByAgent.set(agentId, remainingForAgent);
+    }
+    for (const resource of exclusiveResources) {
+      if (this.activeResources.get(resource) === taskId) {
+        this.activeResources.delete(resource);
+      }
     }
     this.markChanged();
   }

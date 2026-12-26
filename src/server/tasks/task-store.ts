@@ -1,9 +1,11 @@
 import { existsSync } from 'node:fs';
-import { appendFile, mkdir, readFile, unlink } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { appendFile, mkdir, readFile, rm, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type {
   HostHandoff,
   TaskArchiveEntry,
+  TaskArtifact,
   TaskDetailFile,
   TaskIndexEntry,
   TaskIndexFile,
@@ -26,8 +28,34 @@ const INDEX_PROMPT_PREVIEW_LIMIT = 500;
 const INDEX_ERROR_LIMIT = 1000;
 const INDEX_HOST_PROMPT_PREVIEW_LIMIT = 500;
 const SAFE_TASK_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const SAFE_ARTIFACT_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+export const MAX_TASK_ARTIFACT_BYTES = 8 * 1024 * 1024;
+export const MAX_ARTIFACTS_PER_TASK = 24;
 const RESTART_TASK_ERROR = 'Plugin server restarted before task completed.';
 const RESTART_HOST_HANDOFF_ERROR = 'Plugin server restarted before host handoff completed.';
+
+const MIME_TO_EXT: Record<string, string> = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/jpg': 'jpg',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+};
+
+function normalizeImageMimeType(mimeType: string): string | undefined {
+  const clean = mimeType.split(';')[0]?.trim().toLowerCase() ?? '';
+  if (clean === 'image/jpg') return 'image/jpeg';
+  return MIME_TO_EXT[clean] ? clean : undefined;
+}
+
+export interface SaveImageArtifactInput {
+  mimeType: string;
+  dataBase64: string;
+  source: 'tool_result' | 'assistant_message';
+  toolCallId?: string;
+  toolName?: string;
+  sequence?: number;
+}
 
 export interface TaskStoreOptions {
   maxActiveTasks?: number;
@@ -89,6 +117,7 @@ export function taskRecordToIndexEntry(task: TaskRecord, hasDetail = true): Task
   const promptLength = Math.max(task.promptLength ?? 0, task.prompt.length);
   const outputTextLength = Math.max(task.outputTextLength ?? 0, task.outputText.length);
   const toolActivityCount = Math.max(task.toolActivityCount ?? 0, task.toolActivities.length);
+  const artifactCount = Math.max(task.artifactCount ?? 0, task.artifacts?.length ?? 0);
 
   const entry: TaskIndexEntry = {
     taskId: task.taskId,
@@ -98,6 +127,10 @@ export function taskRecordToIndexEntry(task: TaskRecord, hasDetail = true): Task
     ...(task.model !== undefined ? { model: task.model } : {}),
     ...(task.reasoningEffort !== undefined ? { reasoningEffort: task.reasoningEffort } : {}),
     permission: task.permission,
+    ...(task.mode !== undefined ? { mode: task.mode } : {}),
+    ...(task.exclusiveResources?.length
+      ? { exclusiveResources: [...task.exclusiveResources] }
+      : {}),
     promptPreview: capString(task.prompt, INDEX_PROMPT_PREVIEW_LIMIT),
     promptLength,
     requestedCwd: task.requestedCwd,
@@ -119,6 +152,7 @@ export function taskRecordToIndexEntry(task: TaskRecord, hasDetail = true): Task
     outputTextLength,
     ...(task.error !== undefined ? { error: capOptionalString(task.error, INDEX_ERROR_LIMIT) } : {}),
     toolActivityCount,
+    ...(artifactCount > 0 ? { artifactCount } : {}),
     ...(task.diffSummary !== undefined
       ? {
           diffSummary: {
@@ -171,6 +205,10 @@ export function indexEntryToSummaryTask(entry: TaskIndexEntry): TaskRecord {
     typeof entry.toolActivityCount === 'number' && Number.isFinite(entry.toolActivityCount)
       ? Math.max(0, entry.toolActivityCount)
       : 0;
+  const artifactCount =
+    typeof entry.artifactCount === 'number' && Number.isFinite(entry.artifactCount)
+      ? Math.max(0, entry.artifactCount)
+      : 0;
 
   return {
     taskId: entry.taskId,
@@ -180,6 +218,10 @@ export function indexEntryToSummaryTask(entry: TaskIndexEntry): TaskRecord {
     ...(entry.model !== undefined ? { model: entry.model } : {}),
     ...(entry.reasoningEffort !== undefined ? { reasoningEffort: entry.reasoningEffort } : {}),
     permission: entry.permission,
+    ...(entry.mode !== undefined ? { mode: entry.mode } : {}),
+    ...(entry.exclusiveResources?.length
+      ? { exclusiveResources: [...entry.exclusiveResources] }
+      : {}),
     prompt: promptPreview,
     promptLength,
     requestedCwd: entry.requestedCwd,
@@ -204,6 +246,7 @@ export function indexEntryToSummaryTask(entry: TaskIndexEntry): TaskRecord {
     ...(entry.error !== undefined ? { error: entry.error } : {}),
     toolActivities: [],
     toolActivityCount,
+    ...(artifactCount > 0 ? { artifactCount } : {}),
     pendingApprovals: [],
     ...(entry.diffSummary !== undefined
       ? {
@@ -333,6 +376,7 @@ export class TaskStore {
   readonly legacyBackupPath: string;
   readonly indexPath: string;
   readonly tasksDir: string;
+  readonly artifactsDir: string;
   readonly archiveDir: string;
   readonly archivePath: string;
   readonly maxActiveTasks: number;
@@ -346,6 +390,7 @@ export class TaskStore {
     this.legacyBackupPath = path.join(this.dataDir, 'tasks.json.bak');
     this.indexPath = path.join(this.dataDir, 'tasks-index.json');
     this.tasksDir = path.join(this.dataDir, 'tasks');
+    this.artifactsDir = path.join(this.tasksDir, 'artifacts');
     this.archiveDir = path.join(this.tasksDir, 'archive');
     this.archivePath = path.join(this.archiveDir, 'tasks-archive.jsonl');
     this.maxActiveTasks = Math.max(1, options?.maxActiveTasks ?? DEFAULT_MAX_ACTIVE_TASKS);
@@ -363,6 +408,80 @@ export class TaskStore {
       throw new Error(`Unsafe taskId for persistence path: ${taskId}`);
     }
     return path.join(this.tasksDir, `${taskId}.json`);
+  }
+
+  taskArtifactsDir(taskId: string): string {
+    if (!isSafeTaskId(taskId)) {
+      throw new Error(`Unsafe taskId for artifact path: ${taskId}`);
+    }
+    return path.join(this.artifactsDir, taskId);
+  }
+
+  async saveImageArtifact(
+    taskId: string,
+    input: SaveImageArtifactInput,
+  ): Promise<TaskArtifact | undefined> {
+    if (!isSafeTaskId(taskId)) return undefined;
+    const normalizedMime = normalizeImageMimeType(input.mimeType);
+    if (!normalizedMime) return undefined;
+    const ext = MIME_TO_EXT[normalizedMime] ?? 'png';
+    const cleanedBase64 = input.dataBase64.replace(/\s+/g, '');
+    if (!cleanedBase64) return undefined;
+    const buffer = Buffer.from(cleanedBase64, 'base64');
+    if (buffer.length === 0 || buffer.length > MAX_TASK_ARTIFACT_BYTES) {
+      return undefined;
+    }
+
+    const dir = this.taskArtifactsDir(taskId);
+    await mkdir(dir, { recursive: true });
+    const artifactId = `art_${randomUUID().slice(0, 8)}`;
+    const seqPrefix =
+      typeof input.sequence === 'number' && Number.isFinite(input.sequence) && input.sequence >= 0
+        ? `${String(Math.floor(input.sequence)).padStart(3, '0')}-`
+        : '';
+    const fileName = `${seqPrefix}${artifactId}.${ext}`;
+    const filePath = path.join(dir, fileName);
+    await writeFile(filePath, buffer);
+
+    return {
+      artifactId,
+      kind: 'image',
+      mimeType: normalizedMime,
+      filePath,
+      fileName,
+      bytes: buffer.length,
+      source: input.source,
+      ...(input.toolCallId ? { toolCallId: input.toolCallId } : {}),
+      ...(input.toolName ? { toolName: input.toolName } : {}),
+      createdAt: this.now(),
+    };
+  }
+
+  async readArtifactBase64(
+    taskId: string,
+    artifact: TaskArtifact,
+    maxBytes = MAX_TASK_ARTIFACT_BYTES,
+  ): Promise<{ buffer: Buffer; dataBase64: string } | undefined> {
+    if (!isSafeTaskId(taskId) || !SAFE_ARTIFACT_ID_RE.test(artifact.artifactId)) {
+      return undefined;
+    }
+    const dir = path.resolve(this.taskArtifactsDir(taskId));
+    const safeName = path.basename(artifact.fileName || artifact.filePath);
+    const resolved = path.resolve(dir, safeName);
+    const rel = path.relative(dir, resolved);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+      return undefined;
+    }
+    if (!existsSync(resolved)) return undefined;
+    try {
+      const buffer = await readFile(resolved);
+      if (buffer.length === 0 || buffer.length > maxBytes) {
+        return undefined;
+      }
+      return { buffer, dataBase64: buffer.toString('base64') };
+    } catch {
+      return undefined;
+    }
   }
 
   /**
@@ -648,6 +767,9 @@ export class TaskStore {
     for (const taskId of taskIds) {
       if (!isSafeTaskId(taskId)) continue;
       await unlink(this.detailPath(taskId)).catch(() => undefined);
+      await rm(this.taskArtifactsDir(taskId), { recursive: true, force: true }).catch(
+        () => undefined,
+      );
     }
   }
 

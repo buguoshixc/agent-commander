@@ -18,13 +18,14 @@ import {
 import type { AgentConfig, ModelOption, ReasoningOption, ToolActivity, UsageInfo } from '../../shared/types.js';
 import { buildDshLlmOverlay, isDshAcpCommand, resolveDshTargetProfile } from '../config/dsh-overlay.js';
 import { resolveSpawnSpec } from '../config/presets.js';
-import type { AdapterPermissionRequest } from './types.js';
+import type { AdapterImageArtifact, AdapterPermissionRequest } from './types.js';
 
 export interface SessionListener {
   onText?: (chunk: string) => void;
   onThought?: (chunk: string) => void;
   onToolCall?: (activity: ToolActivity) => void;
   onToolResult?: (callId: string, status: 'completed' | 'failed', outputPreview?: string) => void;
+  onImage?: (artifact: AdapterImageArtifact) => void;
   onUsage?: (usage: UsageInfo) => void;
   onConfigOptions?: (
     models: ModelOption[],
@@ -175,6 +176,42 @@ export function parseAcpConfigOptions(
   };
 }
 
+function extractImagesFromContentBlock(
+  block: unknown,
+): Array<{ mimeType: string; dataBase64: string }> {
+  if (!block || typeof block !== 'object') return [];
+  const record = block as Record<string, unknown>;
+  if (record.type === 'content' && record.content) {
+    return extractImagesFromContentBlock(record.content);
+  }
+  if (record.type === 'image') {
+    const directMime =
+      typeof record.mimeType === 'string'
+        ? record.mimeType
+        : typeof record.mediaType === 'string'
+          ? record.mediaType
+          : undefined;
+    if (typeof record.data === 'string' && record.data.trim() && directMime?.trim()) {
+      return [{ mimeType: directMime.trim(), dataBase64: record.data.trim() }];
+    }
+    const source =
+      record.source && typeof record.source === 'object'
+        ? (record.source as Record<string, unknown>)
+        : undefined;
+    if (
+      source &&
+      source.type === 'base64' &&
+      typeof source.data === 'string' &&
+      source.data.trim() &&
+      typeof source.media_type === 'string' &&
+      source.media_type.trim()
+    ) {
+      return [{ mimeType: source.media_type.trim(), dataBase64: source.data.trim() }];
+    }
+  }
+  return [];
+}
+
 function extractTextFromContentBlock(block: unknown): string {
   if (!block || typeof block !== 'object') return '';
   const record = block as Record<string, unknown>;
@@ -200,6 +237,11 @@ function extractToolResultPreview(content: unknown): string | undefined {
     } else if (item && typeof item === 'object' && (item as Record<string, unknown>).type === 'diff') {
       const diffItem = item as Record<string, unknown>;
       parts.push(`[diff ${String(diffItem.path ?? '')}]`);
+    } else {
+      const images = extractImagesFromContentBlock(item);
+      for (const img of images) {
+        parts.push(`[image ${img.mimeType}]`);
+      }
     }
   }
   if (parts.length === 0) return undefined;
@@ -458,7 +500,7 @@ export class AcpClientManager {
         {
           protocolVersion: PROTOCOL_VERSION,
           clientCapabilities: {},
-          clientInfo: { name: 'agent-commander', version: '0.9.0' },
+          clientInfo: { name: 'agent-commander', version: '0.10.0' },
         },
         signal ? { cancellationSignal: signal } : undefined,
       );
@@ -501,6 +543,14 @@ export class AcpClientManager {
       case 'agent_message_chunk': {
         const text = extractTextFromContentBlock(update.content);
         if (text) listener?.onText?.(text);
+        const images = extractImagesFromContentBlock(update.content);
+        for (const image of images) {
+          listener?.onImage?.({
+            mimeType: image.mimeType,
+            dataBase64: image.dataBase64,
+            source: 'assistant_message',
+          });
+        }
         break;
       }
       case 'agent_thought_chunk': {
@@ -538,6 +588,21 @@ export class AcpClientManager {
           if (update.title) cached.title = update.title;
           if (update.kind) cached.kind = update.kind;
           if (update.rawInput !== undefined) cached.rawInput = update.rawInput;
+        }
+        if (Array.isArray(update.content) && listener?.onImage) {
+          const toolName = cached?.name ?? cached?.title ?? update.title ?? undefined;
+          for (const item of update.content) {
+            const images = extractImagesFromContentBlock(item);
+            for (const image of images) {
+              listener.onImage({
+                mimeType: image.mimeType,
+                dataBase64: image.dataBase64,
+                source: 'tool_result',
+                toolCallId: update.toolCallId,
+                ...(toolName ? { toolName } : {}),
+              });
+            }
+          }
         }
         const status =
           update.status === 'failed'

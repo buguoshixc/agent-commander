@@ -52,9 +52,11 @@ function adapterConfigsMatch(a: AgentConfig, b: AgentConfig): boolean {
   delete aComparable.defaultModel;
   delete aComparable.defaultReasoningEffort;
   delete aComparable.verificationTier;
+  delete aComparable.capabilities;
   delete bComparable.defaultModel;
   delete bComparable.defaultReasoningEffort;
   delete bComparable.verificationTier;
+  delete bComparable.capabilities;
   return JSON.stringify(aComparable) === JSON.stringify(bComparable);
 }
 
@@ -371,6 +373,7 @@ export class AdapterRegistry {
       ...(cfg.verificationTier !== undefined
         ? { verificationTier: cfg.verificationTier }
         : {}),
+      ...(cfg.capabilities?.length ? { capabilities: [...cfg.capabilities] } : {}),
     };
   }
 

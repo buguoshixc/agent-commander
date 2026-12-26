@@ -1,4 +1,6 @@
-import type { SchedulingSettings } from '../../shared/types.js';
+import type { SchedulingSettings, TaskMode } from '../../shared/types.js';
+
+export const COMPUTER_USE_MIN_IDLE_TIMEOUT_MS = 180_000;
 
 export interface EffectiveTimeouts {
   /** Resolved wall-clock task timeout in ms (>0), or undefined when unlimited. */
@@ -11,6 +13,7 @@ export interface EffectiveTimeouts {
 
 export interface ResolveTaskTimeoutsInput {
   agentId: string;
+  mode?: TaskMode;
   requestedTimeoutMs?: number;
   requestedIdleTimeoutMs?: number;
   scheduling?: SchedulingSettings;
@@ -94,6 +97,14 @@ export function resolveEffectiveTaskTimeouts(
         : defaultIdle;
 
   let idleTimeoutMs = chosenIdle !== undefined && chosenIdle > 0 ? chosenIdle : undefined;
+  if (
+    input.mode === 'computer-use' &&
+    requestedIdle === undefined &&
+    idleTimeoutMs !== undefined &&
+    idleTimeoutMs < COMPUTER_USE_MIN_IDLE_TIMEOUT_MS
+  ) {
+    idleTimeoutMs = COMPUTER_USE_MIN_IDLE_TIMEOUT_MS;
+  }
   if (idleTimeoutMs !== undefined && timeoutMs !== undefined && idleTimeoutMs > timeoutMs) {
     idleTimeoutMs = timeoutMs;
   }

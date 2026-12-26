@@ -630,7 +630,7 @@ export async function runProbeAction(
 
   return {
     available: true,
-    version: sanitizeCompanionLabel(deps.version ?? '0.9.0', 48),
+    version: sanitizeCompanionLabel(deps.version ?? '0.10.0', 48),
     defaultModel: encodeAgentDefaultSlug(preferredAgent.id),
     models,
   };
@@ -1156,6 +1156,9 @@ export async function runExecAction(
             ...(prev?.path ? { path: prev.path } : {}),
             ...(output ? { output } : {}),
           });
+        },
+        onImage: () => {
+          resetIdleTimer();
         },
         onText: (chunk) => {
           if (typeof chunk !== 'string' || !chunk) return;

@@ -157,6 +157,45 @@ function previewValueToString(value: unknown): string {
   }
 }
 
+function extractImagesFromBlocks(
+  content: unknown,
+): Array<{ mimeType: string; dataBase64: string }> {
+  const items = Array.isArray(content) ? content : content ? [content] : [];
+  const out: Array<{ mimeType: string; dataBase64: string }> = [];
+  for (const item of items) {
+    const rec = asRecord(item);
+    if (!rec) continue;
+    if (rec.type === 'content' && rec.content) {
+      out.push(...extractImagesFromBlocks(rec.content));
+      continue;
+    }
+    if (rec.type === 'image') {
+      const directMime =
+        typeof rec.mimeType === 'string'
+          ? rec.mimeType
+          : typeof rec.mediaType === 'string'
+            ? rec.mediaType
+            : undefined;
+      if (typeof rec.data === 'string' && rec.data.trim() && directMime?.trim()) {
+        out.push({ mimeType: directMime.trim(), dataBase64: rec.data.trim() });
+        continue;
+      }
+      const source = asRecord(rec.source);
+      if (
+        source &&
+        source.type === 'base64' &&
+        typeof source.data === 'string' &&
+        source.data.trim() &&
+        typeof source.media_type === 'string' &&
+        source.media_type.trim()
+      ) {
+        out.push({ mimeType: source.media_type.trim(), dataBase64: source.data.trim() });
+      }
+    }
+  }
+  return out;
+}
+
 function extractTextFromBlocks(content: unknown): string {
   if (typeof content === 'string') {
     return content;
@@ -322,6 +361,7 @@ interface NdjsonParseState {
   streamedThinkingDeltas: boolean;
   sawGeminiDelta: boolean;
   startedToolCalls: Set<string>;
+  toolNamesByCallId: Map<string, string>;
   completedItemIds: Set<string>;
   apiDurationMs?: number;
 }
@@ -369,6 +409,7 @@ function handleDshNdjsonEvent(evt: Record<string, unknown>, ctx: NdjsonDispatchC
   } else if (type === 'tool_call') {
     const callId = String(evt.callId ?? evt.id ?? randomUUID());
     const title = String(evt.tool ?? evt.name ?? 'tool');
+    state.toolNamesByCallId.set(callId, title);
     callbacks.onToolCall?.({
       callId,
       title,
@@ -380,12 +421,25 @@ function handleDshNdjsonEvent(evt: Record<string, unknown>, ctx: NdjsonDispatchC
     const callId = String(evt.callId ?? evt.id ?? '');
     const exitCode = typeof evt.exitCode === 'number' ? evt.exitCode : 0;
     const isErr = Boolean(evt.error) || exitCode !== 0;
+    const images = extractImagesFromBlocks(evt.content ?? evt.images);
+    const toolName = state.toolNamesByCallId.get(callId);
+    for (const img of images) {
+      callbacks.onImage?.({
+        mimeType: img.mimeType,
+        dataBase64: img.dataBase64,
+        source: 'tool_result',
+        ...(callId ? { toolCallId: callId } : {}),
+        ...(toolName ? { toolName } : {}),
+      });
+    }
     const preview =
       typeof evt.output === 'string'
         ? evt.output
         : evt.error
           ? JSON.stringify(evt.error)
-          : undefined;
+          : images.length > 0
+            ? images.map((img) => `[image ${img.mimeType}]`).join('\n')
+            : undefined;
     callbacks.onToolResult?.(callId, isErr ? 'failed' : 'completed', preview);
   } else if (type === 'usage') {
     const usage = extractGenericUsage(evt);
@@ -463,6 +517,7 @@ function handleClaudeNdjsonEvent(evt: Record<string, unknown>, ctx: NdjsonDispat
         const callId = String(block.id ?? randomUUID());
         const title = String(block.name ?? 'tool');
         state.startedToolCalls.add(callId);
+        state.toolNamesByCallId.set(callId, title);
         callbacks.onToolCall?.({
           callId,
           title,
@@ -470,6 +525,14 @@ function handleClaudeNdjsonEvent(evt: Record<string, unknown>, ctx: NdjsonDispat
           rawInput: block.input,
           startedAt: Date.now(),
         });
+      } else if (block.type === 'image') {
+        for (const img of extractImagesFromBlocks(block)) {
+          callbacks.onImage?.({
+            mimeType: img.mimeType,
+            dataBase64: img.dataBase64,
+            source: 'assistant_message',
+          });
+        }
       }
     }
     state.streamedAssistantDeltas = false;
@@ -489,7 +552,20 @@ function handleClaudeNdjsonEvent(evt: Record<string, unknown>, ctx: NdjsonDispat
       if (!block || block.type !== 'tool_result') continue;
       const callId = String(block.tool_use_id ?? block.id ?? '');
       const isErr = Boolean(block.is_error);
-      const preview = truncatePreview(extractTextFromBlocks(block.content));
+      const images = extractImagesFromBlocks(block.content);
+      const toolName = state.toolNamesByCallId.get(callId);
+      for (const img of images) {
+        callbacks.onImage?.({
+          mimeType: img.mimeType,
+          dataBase64: img.dataBase64,
+          source: 'tool_result',
+          ...(callId ? { toolCallId: callId } : {}),
+          ...(toolName ? { toolName } : {}),
+        });
+      }
+      const textPreview = extractTextFromBlocks(block.content);
+      const imageSuffix = images.map((img) => `[image ${img.mimeType}]`).join('\n');
+      const preview = truncatePreview([textPreview, imageSuffix].filter(Boolean).join('\n'));
       callbacks.onToolResult?.(callId, isErr ? 'failed' : 'completed', preview || undefined);
     }
     return;
@@ -1158,6 +1234,7 @@ export class CliAdapter implements ExternalAgentAdapter {
       streamedThinkingDeltas: false,
       sawGeminiDelta: false,
       startedToolCalls: new Set(),
+      toolNamesByCallId: new Map(),
       completedItemIds: new Set(),
     };
     let stderrText = '';

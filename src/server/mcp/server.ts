@@ -35,6 +35,7 @@ import {
   AppDiscardTaskInputSchema,
   AppExportUsageLedgerInputSchema,
   AppGetStateInputSchema,
+  AppGetTaskArtifactInputSchema,
   AppGetTaskDetailInputSchema,
   AppManageWorktreeInputSchema,
   AppMergeTaskInputSchema,
@@ -159,6 +160,8 @@ function compactTaskForModel(
     model: task.model,
     reasoningEffort: task.reasoningEffort,
     permission: task.permission,
+    ...(task.mode ? { mode: task.mode } : {}),
+    ...(task.exclusiveResources?.length ? { exclusiveResources: task.exclusiveResources } : {}),
     status: task.status,
     stopReason: task.stopReason,
     requestedCwd: task.requestedCwd,
@@ -210,6 +213,21 @@ function compactTaskForModel(
       status: t.status,
       outputPreview: t.outputPreview,
     })),
+    ...(task.artifacts && task.artifacts.length > 0
+      ? {
+          artifactCount: task.artifactCount ?? task.artifacts.length,
+          artifacts: task.artifacts.slice(-10).map((a) => ({
+            artifactId: a.artifactId,
+            kind: a.kind,
+            mimeType: a.mimeType,
+            filePath: a.filePath,
+            bytes: a.bytes,
+            source: a.source,
+            ...(a.toolName ? { toolName: a.toolName } : {}),
+            createdAt: a.createdAt,
+          })),
+        }
+      : {}),
     pendingApprovals: task.pendingApprovals,
     ...(task.hostHandoff
       ? {
@@ -341,8 +359,17 @@ function summarizeTaskText(
   }
 
   const header = `[${task.taskId}] agent=${task.agentId} status=${task.status}${
-    task.sessionId ? ` session=${task.sessionId}` : ''
-  }`;
+    task.mode ? ` mode=${task.mode}` : ''
+  }${task.sessionId ? ` session=${task.sessionId}` : ''}`;
+  const latestArtifact =
+    task.artifacts && task.artifacts.length > 0
+      ? task.artifacts[task.artifacts.length - 1]
+      : undefined;
+  const screenshotLine = latestArtifact
+    ? `\nScreenshots captured (${task.artifactCount ?? task.artifacts!.length}): latest=${latestArtifact.filePath}${
+        latestArtifact.toolName ? ` (tool=${latestArtifact.toolName})` : ''
+      }`
+    : '';
   const skippedSetupNote =
     task.worktree?.skippedSetupCommands && task.worktree.skippedSetupCommands.length > 0
       ? `\nSkipped untrusted repo setupCommands: ${task.worktree.skippedSetupCommands.join(' ; ')} (add repo to worktreeDefaults.trustedSetupRepos or pass worktreeOptions.allowRepoSetupCommands=true to execute).`
@@ -376,7 +403,7 @@ function summarizeTaskText(
       : `\n\n${task.outputText}`
     : '';
   const usageLine = formatTaskUsageLine(task);
-  return `${header}${skippedSetupNote}${filesInfo}${diffStatBlock}${body}${usageLine ? `\n${usageLine}` : ''}`;
+  return `${header}${skippedSetupNote}${filesInfo}${screenshotLine}${diffStatBlock}${body}${usageLine ? `\n${usageLine}` : ''}`;
 }
 
 function formatDiffResultForModel(
@@ -561,7 +588,7 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
 
   const server = new McpServer({
     name: 'agent-commander',
-    version: '0.9.0',
+    version: '0.10.0',
   });
   installAppToolCapture(server, appToolRegistry);
 
@@ -699,8 +726,10 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
         ...agents.map(
           (a) =>
             `- ${a.id} (${a.protocol}): installed=${a.installed} enabled=${a.enabled} models=${a.models.length}${
-              a.probeError ? ` error="${a.probeError}"` : ''
-            }${a.quotaStatus ? ` ${formatQuotaBrief(a.quotaStatus)}` : ''}`,
+              a.capabilities?.length ? ` capabilities=[${a.capabilities.join(',')}]` : ''
+            }${a.probeError ? ` error="${a.probeError}"` : ''}${
+              a.quotaStatus ? ` ${formatQuotaBrief(a.quotaStatus)}` : ''
+            }`,
         ),
         ...(unavailableCount > 0 && !args.includeUnavailable
           ? [`unavailableAgents=${unavailableCount} (pass includeUnavailable=true to list all presets)`]
@@ -754,28 +783,56 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
     ),
   );
 
+  type McpTaskContentItem =
+    | { type: 'text'; text: string }
+    | { type: 'image'; data: string; mimeType: string };
+
+  const buildTaskMcpContent = async (
+    task: TaskRecord,
+    text: string,
+    includeImages = true,
+  ): Promise<McpTaskContentItem[]> => {
+    const content: McpTaskContentItem[] = [{ type: 'text', text }];
+    if (
+      includeImages &&
+      task.artifacts &&
+      task.artifacts.length > 0 &&
+      typeof taskManager.getLatestTaskImageArtifactData === 'function'
+    ) {
+      const latest = await taskManager.getLatestTaskImageArtifactData(task.taskId).catch(() => undefined);
+      if (latest) {
+        content.push({
+          type: 'image',
+          data: latest.dataBase64,
+          mimeType: latest.artifact.mimeType,
+        });
+      }
+    }
+    return content;
+  };
+
   server.registerTool(
     'dispatch_task',
     {
       title: 'Dispatch Task to External Agent',
       description:
-        'Delegate a coding, refactoring, debugging, or shell task to an external agent (such as DSH, Qoder Desktop / Qoder CN, or another ACP or CLI worker). Supports hybrid async wait (waitMs=0 for parallel fan-out), Git worktree isolation, model overrides, and multi-turn sessionId follow-ups.' +
+        'Delegate a coding, refactoring, debugging, shell, or desktop Computer Use task to an external agent (such as DSH, Qoder Desktop / Qoder CN, or another ACP or CLI worker). Supports hybrid async wait (waitMs=0 for parallel fan-out), Git worktree isolation, mode="computer-use" (exclusive desktop mutex, isolation="none" default, screenshot capture & inline return), model overrides, and multi-turn sessionId follow-ups.' +
         (supportsHostSubagent
           ? ' Use agentId="antigravity-subagent" to route work back to the host\'s own built-in subagents (Orchestrator mode): the response contains a HOST HANDOFF block to run with invoke_subagent, then report back via manage_task(action="complete_host") (or complete_host_task in full profile).'
           : ''),
       inputSchema: DispatchTaskInputSchema,
     },
     async (args) => {
+      const { includeImages, ...dispatchArgs } = args;
       const task = await taskManager.dispatchTask({
-        ...args,
+        ...dispatchArgs,
         ...(args.priority !== undefined ? { priority: args.priority } : {}),
         ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
         ...(args.idleTimeoutMs !== undefined ? { idleTimeoutMs: args.idleTimeoutMs } : {}),
       });
+      const text = summarizeTaskText(task, { toolProfile: resolveToolProfile() });
       return {
-        content: [
-          { type: 'text', text: summarizeTaskText(task, { toolProfile: resolveToolProfile() }) },
-        ],
+        content: await buildTaskMcpContent(task, text, includeImages !== false),
         structuredContent: compactTaskForModel(task),
       };
     },
@@ -847,13 +904,9 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
       const task = await taskManager.waitTask(args.taskId, args.waitMs);
       const textCap = args.maxOutputChars ?? MODEL_TASK_OUTPUT_TEXT_LIMIT;
       const structuredCap = args.maxOutputChars ?? MODEL_TASK_OUTPUT_STRUCTURED_LIMIT;
+      const text = summarizeTaskText(task, { toolProfile, maxOutputChars: textCap });
       return {
-        content: [
-          {
-            type: 'text',
-            text: summarizeTaskText(task, { toolProfile, maxOutputChars: textCap }),
-          },
-        ],
+        content: await buildTaskMcpContent(task, text, args.includeImages !== false),
         structuredContent: compactTaskForModel(task, structuredCap),
       };
     },
@@ -882,8 +935,9 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
               if (!task) {
                 throw new Error(`Unknown taskId: ${args.taskId}`);
               }
+              const text = summarizeTaskText(task, { toolProfile });
               return {
-                content: [{ type: 'text', text: summarizeTaskText(task, { toolProfile }) }],
+                content: await buildTaskMcpContent(task, text, args.includeImages !== false),
                 structuredContent: compactTaskForModel(task),
               };
             }
@@ -963,10 +1017,9 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
           if (!task) {
             throw new Error(`Unknown taskId: ${args.taskId}`);
           }
+          const text = summarizeTaskText(task, { toolProfile: resolveToolProfile() });
           return {
-            content: [
-              { type: 'text', text: summarizeTaskText(task, { toolProfile: resolveToolProfile() }) },
-            ],
+            content: await buildTaskMcpContent(task, text, true),
             structuredContent: compactTaskForModel(task),
           };
         }
@@ -1701,6 +1754,34 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
       return {
         content: [{ type: 'text', text: 'ok' }],
         structuredContent: { task } as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    'app_get_task_artifact',
+    {
+      title: 'App Get Task Visual Artifact',
+      description: 'Load a persisted screenshot artifact as a base64 data URL for the Agent Commander panel visual timeline and lightbox.',
+      inputSchema: AppGetTaskArtifactInputSchema.shape,
+      annotations: READ_ONLY_ANNOTATIONS,
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      const data =
+        typeof taskManager.getTaskArtifactData === 'function'
+          ? await taskManager.getTaskArtifactData(args.taskId, args.artifactId)
+          : undefined;
+      if (!data) {
+        throw new Error(`Artifact not found: ${args.taskId}/${args.artifactId}`);
+      }
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: {
+          artifact: data.artifact,
+          dataUrl: data.dataUrl,
+        },
       };
     },
   );

@@ -8,6 +8,7 @@ import type {
   DashboardState,
   DashboardStateUnchanged,
   DiffSummary,
+  ExclusiveResource,
   HostHandoff,
   IsolationMode,
   ManageWorktreeInput,
@@ -16,8 +17,10 @@ import type {
   PendingApproval,
   PermissionTier,
   SchedulingSnapshot,
+  TaskArtifact,
   TaskIndexEntry,
   TaskMetrics,
+  TaskMode,
   TaskRecord,
   UsageDashboardSummary,
   UsageTimeRange,
@@ -44,9 +47,12 @@ import { SchedulerCancelledError, SchedulerQueue } from './scheduler.js';
 import { resolveEffectiveTaskTimeouts } from './timeouts.js';
 import {
   indexEntryToSummaryTask,
+  MAX_ARTIFACTS_PER_TASK,
   taskRecordToIndexEntry,
   TaskStore,
 } from './task-store.js';
+
+export const MCP_INLINE_IMAGE_MAX_BYTES = 2 * 1024 * 1024;
 
 export interface DispatchTaskInput {
   prompt: string;
@@ -56,6 +62,7 @@ export interface DispatchTaskInput {
   reasoningEffort?: string;
   sessionId?: string;
   permission?: PermissionTier;
+  mode?: TaskMode;
   isolation?: IsolationMode;
   waitMs?: number;
   ignoreQuota?: boolean;
@@ -156,6 +163,7 @@ interface TaskRuntime extends TaskMetricsRuntimeState {
 const MAX_HYDRATED_COLD_DETAILS = 24;
 const DASHBOARD_OUTPUT_TEXT_LIMIT = 4000;
 const DASHBOARD_TOOL_ACTIVITY_LIMIT = 8;
+const DASHBOARD_ARTIFACT_LIMIT = 8;
 const DASHBOARD_PROMPT_TEMPLATE_LIMIT = 2000;
 const DASHBOARD_NODE_OUTPUT_LIMIT = 3000;
 const DASHBOARD_NODE_VERIFY_OUTPUT_LIMIT = 3000;
@@ -191,6 +199,11 @@ function buildSlimTask(task: TaskRecord): TaskRecord {
       delete activity.rawInput;
       return activity;
     });
+  if (slim.artifacts && slim.artifacts.length > 0) {
+    const fullArtifactCount = Math.max(slim.artifactCount ?? 0, slim.artifacts.length);
+    slim.artifactCount = fullArtifactCount;
+    slim.artifacts = slim.artifacts.slice(-DASHBOARD_ARTIFACT_LIMIT);
+  }
   if (slim.diffSummary) {
     slim.diffSummary = {
       changedFiles: slim.diffSummary.changedFiles,
@@ -477,6 +490,47 @@ export class TaskManager {
     return structuredClone(rt.record);
   }
 
+  async getTaskArtifactData(
+    taskId: string,
+    artifactId: string,
+    maxBytes?: number,
+  ): Promise<{ artifact: TaskArtifact; dataBase64: string; dataUrl: string } | undefined> {
+    const task = await this.getTaskDetail(taskId);
+    if (!task?.artifacts?.length) return undefined;
+    const artifact = task.artifacts.find((entry) => entry.artifactId === artifactId);
+    if (!artifact) return undefined;
+    const loaded = await this.taskStore.readArtifactBase64(taskId, artifact, maxBytes);
+    if (!loaded) return undefined;
+    return {
+      artifact: structuredClone(artifact),
+      dataBase64: loaded.dataBase64,
+      dataUrl: `data:${artifact.mimeType};base64,${loaded.dataBase64}`,
+    };
+  }
+
+  async getLatestTaskImageArtifactData(
+    taskId: string,
+    maxBytes = MCP_INLINE_IMAGE_MAX_BYTES,
+  ): Promise<{ artifact: TaskArtifact; dataBase64: string; dataUrl: string } | undefined> {
+    const task = await this.getTaskDetail(taskId);
+    const artifacts = task?.artifacts;
+    if (!artifacts || artifacts.length === 0) return undefined;
+    for (let i = artifacts.length - 1; i >= 0; i -= 1) {
+      const candidate = artifacts[i];
+      if (!candidate || candidate.kind !== 'image') continue;
+      if (candidate.bytes > maxBytes) continue;
+      const loaded = await this.taskStore.readArtifactBase64(taskId, candidate, maxBytes);
+      if (loaded) {
+        return {
+          artifact: structuredClone(candidate),
+          dataBase64: loaded.dataBase64,
+          dataUrl: `data:${candidate.mimeType};base64,${loaded.dataBase64}`,
+        };
+      }
+    }
+    return undefined;
+  }
+
   listPendingApprovals(): PendingApproval[] {
     const out: PendingApproval[] = [];
     for (const rt of this.runtimes.values()) {
@@ -645,6 +699,12 @@ export class TaskManager {
     const timeBucket = includeTimeBucket
       ? String(Math.floor(input.now / DASHBOARD_USAGE_TIME_BUCKET_MS))
       : '-';
+    const activeResourcesKey = input.scheduling.activeResources
+      ? Object.entries(input.scheduling.activeResources)
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([k, v]) => `${k}=${v}`)
+          .join(',')
+      : '';
     return [
       this.stateRevision,
       this.configStore.getRevision?.() ?? 0,
@@ -652,7 +712,7 @@ export class TaskManager {
       this.usageLedger.getRevision?.() ?? 0,
       input.probingAgents ? 1 : 0,
       workflowSummary,
-      `${input.scheduling.runningGlobal}:${input.scheduling.queuedCount}`,
+      `${input.scheduling.runningGlobal}:${input.scheduling.queuedCount}:${activeResourcesKey}`,
       input.includeUsage ? input.usageRange : 'no-usage',
       timeBucket,
     ].join('|');
@@ -734,7 +794,13 @@ export class TaskManager {
     const agentDefaults = resolveAgentDefaultModel(settings, agentId);
     const requestedModel = input.model ?? agentDefaults.defaultModel;
     const requestedReasoning = input.reasoningEffort ?? agentDefaults.defaultReasoningEffort;
-    const isolation: IsolationMode = input.isolation ?? (settings.autoWorktree ? 'auto' : 'none');
+    const mode: TaskMode | undefined =
+      input.mode === 'computer-use' ? 'computer-use' : undefined;
+    const exclusiveResources: ExclusiveResource[] | undefined =
+      mode === 'computer-use' ? ['desktop'] : undefined;
+    const isolation: IsolationMode =
+      input.isolation ??
+      (mode === 'computer-use' ? 'none' : settings.autoWorktree ? 'auto' : 'none');
     const waitMs = clampWaitMs(input.waitMs, settings.defaultWaitMs);
 
     const taskId = `tsk_${randomUUID().slice(0, 8)}`;
@@ -797,12 +863,23 @@ export class TaskManager {
         wtPrep.kind === 'none' ? wtPrep.fallbackReason : undefined;
     }
 
-    const effectivePrompt = worktree
-      ? `[Agent Commander Context] You are executing inside an isolated Git worktree (${effectiveCwd}). Implement and test changes directly in this directory. Do NOT run git commit, git push, or switch branches — the Commander will review diffs and merge.\n\n${input.prompt}`
-      : input.prompt;
+    const contextLines: string[] = [];
+    if (worktree) {
+      contextLines.push(
+        `[Agent Commander Context] You are executing inside an isolated Git worktree (${effectiveCwd}). Implement and test changes directly in this directory. Do NOT run git commit, git push, or switch branches — the Commander will review diffs and merge.`,
+      );
+    }
+    if (mode === 'computer-use') {
+      contextLines.push(
+        `[Agent Commander Computer Use Context] You hold exclusive desktop control for this task. Keep GUI actions minimal and verifiable, capture a screenshot after key transitions or final verification, avoid unnecessary background window disruption, and stop cleanly to report if blocked by login, payment, or CAPTCHA gates.`,
+      );
+    }
+    const effectivePrompt =
+      contextLines.length > 0 ? `${contextLines.join('\n')}\n\n${input.prompt}` : input.prompt;
 
     const { timeoutMs, idleTimeoutMs } = resolveEffectiveTaskTimeouts({
       agentId,
+      ...(mode ? { mode } : {}),
       requestedTimeoutMs: input.timeoutMs,
       requestedIdleTimeoutMs: input.idleTimeoutMs,
       scheduling: settings.scheduling,
@@ -815,6 +892,8 @@ export class TaskManager {
       ...(requestedModel ? { model: requestedModel } : {}),
       ...(requestedReasoning ? { reasoningEffort: requestedReasoning } : {}),
       permission,
+      ...(mode ? { mode } : {}),
+      ...(exclusiveResources ? { exclusiveResources } : {}),
       prompt: input.prompt,
       requestedCwd: absCwd,
       effectiveCwd,
@@ -863,6 +942,7 @@ export class TaskManager {
       taskId,
       agentId,
       priority: input.priority ?? 0,
+      ...(exclusiveResources ? { exclusiveResources } : {}),
       onStart: () => {
         runtime.record.status = 'running';
         delete runtime.record.queuePosition;
@@ -912,6 +992,8 @@ export class TaskManager {
     let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
     let idleTimeoutHandle: ReturnType<typeof setTimeout> | undefined;
     let idlePaused = false;
+    let artifactSequence = rec.artifacts?.length ?? 0;
+    let artifactSaveChain: Promise<void> = Promise.resolve();
 
     const clearIdleTimer = (): void => {
       if (idleTimeoutHandle !== undefined) {
@@ -1089,6 +1171,33 @@ export class TaskManager {
             rec.updatedAt = Date.now();
             this.touchState();
           },
+          onImage: (imageArtifact) => {
+            touchIdleActivity();
+            const seq = ++artifactSequence;
+            artifactSaveChain = artifactSaveChain
+              .catch(() => undefined)
+              .then(async () => {
+                if (this.disposed) return;
+                const saved = await this.taskStore.saveImageArtifact(rec.taskId, {
+                  mimeType: imageArtifact.mimeType,
+                  dataBase64: imageArtifact.dataBase64,
+                  source: imageArtifact.source,
+                  ...(imageArtifact.toolCallId ? { toolCallId: imageArtifact.toolCallId } : {}),
+                  ...(imageArtifact.toolName ? { toolName: imageArtifact.toolName } : {}),
+                  sequence: seq,
+                });
+                if (!saved) return;
+                if (!rec.artifacts) rec.artifacts = [];
+                rec.artifacts.push(saved);
+                if (rec.artifacts.length > MAX_ARTIFACTS_PER_TASK) {
+                  rec.artifacts.shift();
+                }
+                rec.artifactCount = Math.max(rec.artifactCount ?? 0, seq);
+                rec.updatedAt = Date.now();
+                runtime.detailDirty = true;
+                this.touchState();
+              });
+          },
           onUsage: (usage) => {
             touchIdleActivity();
             rec.usage = usage;
@@ -1251,6 +1360,7 @@ export class TaskManager {
       rec.updatedAt = failedAt;
       this.touchState();
     } finally {
+      await artifactSaveChain.catch(() => undefined);
       clearTimers();
       delete runtime.pauseIdleWatchdog;
       delete runtime.resumeIdleWatchdog;

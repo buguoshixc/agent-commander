@@ -2005,3 +2005,119 @@ body {
     align-items: stretch;
   }
 }
+
+/* ===== Computer Use badges, desktop mutex pill, and screenshot timeline ===== */
+
+.ac-badge--cu {
+  border-color: var(--ac-accent);
+  background: var(--ac-info-bg);
+  color: var(--ac-accent);
+  font-weight: 600;
+}
+
+.ac-sched-resource-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--ac-warning-border);
+  background: var(--ac-warning-bg);
+  color: var(--ac-warning);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.ac-cap-checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 4px 2px;
+}
+
+.ac-cu-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ac-cu-strip {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding: 2px 0 4px;
+}
+
+.ac-cu-item {
+  flex: 0 0 auto;
+  width: 116px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 8px;
+  border: 1px solid var(--ac-border);
+  background: var(--ac-bg-tertiary);
+  color: var(--ac-text);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 0.12s, transform 0.12s;
+}
+
+.ac-cu-item:hover {
+  border-color: var(--ac-accent);
+  transform: translateY(-1px);
+}
+
+.ac-cu-thumb {
+  width: 100%;
+  height: 64px;
+  object-fit: cover;
+  border-radius: 5px;
+  background: var(--ac-bg);
+  display: block;
+}
+
+.ac-cu-thumb-placeholder {
+  width: 100%;
+  height: 64px;
+  border-radius: 5px;
+  background: var(--ac-bg);
+  color: var(--ac-text-secondary);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+}
+
+.ac-cu-caption {
+  font-size: 10px;
+  color: var(--ac-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ac-artifact-modal {
+  max-width: 920px;
+  width: min(92vw, 920px);
+}
+
+.ac-artifact-preview-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 220px;
+  background: var(--ac-bg);
+  border-radius: 8px;
+  padding: 8px;
+}
+
+.ac-artifact-preview {
+  max-width: 100%;
+  max-height: 70vh;
+  object-fit: contain;
+  border-radius: 6px;
+}

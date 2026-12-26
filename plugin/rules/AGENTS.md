@@ -5,8 +5,9 @@ When `agent-commander` is active, Antigravity acts as **Commander** (plan, orche
 ## Delegation & Prompt Cache Boundaries
 1. **Check status first**: Call `list_agents` (`agent-commander_commander`) before coding to read `commanderEnabled`, `defaultPermission`, active tasks, and available agents with `quotaStatus`. Avoid `blocked` agents unless overridden; report `warning`/`exceeded` quotas.
 2. **Delegate heavy/parallel work**: When `commanderEnabled` is `true`, delegate substantial or parallel edits, refactoring, debugging, tests, and build/test runs via `dispatch_task` or `dispatch_workflow` (unless the user asks Antigravity to act directly).
-3. **Prefer host / built-in subagents for Prompt Cache**: Keep planning, read-only exploration, small tight-context edits, diff review, and final reporting on Antigravity (or `agentId="antigravity-subagent"` / `invoke_subagent`) to preserve Prompt Cache.
-4. **Fallback**: If `commanderEnabled` is `false` or no external worker is available, proceed directly on Antigravity.
+3. **Computer Use**: Use `browser` for web; route desktop GUI tasks to a `computer-use` agent (e.g. `dsh`) with `mode="computer-use"` (desktop mutex, no worktree, screenshots).
+4. **Prefer host / built-in subagents for Prompt Cache**: Keep planning, read-only exploration, small tight-context edits, diff review, and final reporting on Antigravity (or `agentId="antigravity-subagent"` / `invoke_subagent`) to preserve Prompt Cache.
+5. **Fallback**: If `commanderEnabled` is `false` or no external worker is available, proceed directly on Antigravity.
 
 ## Safety & Execution Discipline
 - **Never re-dispatch active work**: Collect `running`/`queued` tasks with `wait_task` / `wait_workflow`; inspect or control via `manage_task`.
