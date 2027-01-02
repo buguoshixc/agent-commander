@@ -1422,7 +1422,8 @@ export async function runExportAction(
   const env = deps.env ?? process.env;
   const homeDir = deps.homeDir;
   const dataDir = deps.dataDir ?? resolveCompanionModDataDir(env, homeDir);
-  const usageLedger = await loadUsageLedgerIfPresent(dataDir);
+  const commanderDataDir = resolveCommanderDataDirForRunner(deps, env);
+  const usageLedger = await loadUsageLedgerIfPresent(dataDir, commanderDataDir);
   const format = options?.format === 'csv' ? 'csv' : 'json';
   const range = options?.range ?? 'today';
   const agentId = options?.agentId?.trim() || undefined;

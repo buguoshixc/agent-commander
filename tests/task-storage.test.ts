@@ -29,6 +29,7 @@ import {
 import { TaskManager, type TaskManagerOptions } from '../src/server/tasks/manager.js';
 import {
   DEFAULT_MAX_ACTIVE_TASKS,
+  MAX_TASK_DIFF_SNAPSHOT_BYTES,
   TaskStore,
 } from '../src/server/tasks/task-store.js';
 import { UsageLedger } from '../src/server/usage/ledger.js';
@@ -422,6 +423,107 @@ describe('Split task persistence, lazy detail loading, and MCP/UI integration', 
     await reloaded.manager.deleteTask(task.taskId, { discardWorktree: true });
     expect(existsSync(detailFilePath)).toBe(false);
     expect(reloaded.manager.usageLedger.getEntries()).toEqual(ledgerBefore);
+  }, 30_000);
+
+  it('prevents stale detail from overwriting newer cold-task worktree and diffSummary after reload', async () => {
+    const repoDir = await initRepo();
+    const { dataDir, manager } = await createManagerHarness();
+    const task = await manager.dispatchTask({
+      prompt: 'WRITE_WORKTREE_ALPHA',
+      cwd: repoDir,
+      isolation: 'worktree',
+      waitMs: 10_000,
+    });
+    expect(task.status).toBe('completed');
+    expect(task.worktree?.worktreePath).toBeTruthy();
+    expect(task.diffSummary?.changedFiles.map((f) => f.path)).toContain('worktree_alpha.txt');
+
+    const reloaded = await createManagerHarness(dataDir);
+    const cold = reloaded.manager.getTask(task.taskId);
+    expect(cold?.detailLoaded).toBe(false);
+    expect(cold?.worktree?.baseSha).toBe(task.worktree?.baseSha);
+
+    await writeFile(
+      path.join(task.worktree!.worktreePath, 'cold_update.txt'),
+      'cold update\n',
+      'utf8',
+    );
+    await writeFile(path.join(repoDir, 'main-only.txt'), 'main progress\n', 'utf8');
+    await git(['add', 'main-only.txt'], repoDir);
+    await git(['commit', '-m', 'main progress'], repoDir);
+    const newMainSha = await git(['rev-parse', 'HEAD'], repoDir);
+
+    const syncRes = await reloaded.manager.manageWorktree({
+      action: 'sync',
+      taskId: task.taskId,
+      mode: 'rebase',
+    });
+    expect(syncRes.action).toBe('sync');
+    if (syncRes.action !== 'sync') throw new Error('unexpected');
+    expect(syncRes.result.ok).toBe(true);
+
+    const coldAfterSync = reloaded.manager.getTask(task.taskId)!;
+    expect(coldAfterSync.worktree?.baseSha).toBe(newMainSha);
+    expect(coldAfterSync.updatedAt).toBeGreaterThan(task.updatedAt);
+
+    const hydrated = await reloaded.manager.getTaskDetail(task.taskId);
+    expect(hydrated?.detailLoaded).toBe(true);
+    expect(hydrated?.worktree?.baseSha).toBe(newMainSha);
+    expect(hydrated?.worktreeState).toBe('active');
+    expect(hydrated?.diffSummary?.changedFiles.map((f) => f.path).sort()).toEqual([
+      'cold_update.txt',
+      'worktree_alpha.txt',
+    ]);
+    expect(hydrated?.diffSummary?.diffPreview).toContain('cold update');
+
+    const detailPath = path.join(dataDir, 'tasks', `${task.taskId}.json`);
+    await vi.waitFor(
+      async () => {
+        const raw = JSON.parse(await readFile(detailPath, 'utf8')) as TaskDetailFile;
+        expect(raw.task.worktree?.baseSha).toBe(newMainSha);
+        expect(raw.task.diffSummary?.changedFiles.map((f) => f.path)).toContain(
+          'cold_update.txt',
+        );
+      },
+      { timeout: 5000 },
+    );
+  }, 30_000);
+
+  it('caps persisted task diff snapshots at 8 MB while keeping metadata and complete small per-file diffs', async () => {
+    const dataDir = await makeTempDir('ac-storage-diffcap-');
+    const store = new TaskStore(dataDir);
+    await store.load();
+    const hugeDiff = `diff --git a/huge.txt b/huge.txt\n${'x'.repeat(
+      MAX_TASK_DIFF_SNAPSHOT_BYTES + 64 * 1024,
+    )}`;
+    const taskId = 'tsk_diff_cap_test';
+    await store.saveTaskDiffSnapshot(taskId, {
+      schemaVersion: 1,
+      taskId,
+      capturedAt: Date.now(),
+      changedFiles: [
+        { path: 'huge.txt', status: 'added' },
+        { path: 'small-a.txt', status: 'added' },
+        { path: 'small-b.txt', status: 'added' },
+      ],
+      statText: '3 files changed, 100 insertions(+)',
+      fileDiffs: {
+        'huge.txt': hugeDiff,
+        'small-a.txt': 'diff --git a/small-a.txt b/small-a.txt\n+small a',
+        'small-b.txt': 'diff --git a/small-b.txt b/small-b.txt\n+small b',
+      },
+    });
+    const snapshotPath = path.join(dataDir, 'tasks', 'diffs', `${taskId}.json`);
+    const raw = await readFile(snapshotPath, 'utf8');
+    expect(Buffer.byteLength(raw, 'utf8')).toBeLessThanOrEqual(MAX_TASK_DIFF_SNAPSHOT_BYTES);
+    const loaded = await store.loadTaskDiffSnapshot(taskId);
+    expect(loaded?.changedFiles).toHaveLength(3);
+    expect(loaded?.statText).toBe('3 files changed, 100 insertions(+)');
+    expect(loaded?.truncated).toBe(true);
+    expect(loaded?.fileDiffs['small-a.txt']).toContain('+small a');
+    expect(loaded?.fileDiffs['small-b.txt']).toContain('+small b');
+    expect(loaded?.fileDiffs['huge.txt']).toContain('... [diff truncated');
+    expect(loaded?.fileDiffs['huge.txt']?.length ?? 0).toBeLessThan(hugeDiff.length);
   }, 30_000);
 
   it('degrades gracefully when a detail file is missing or corrupted', async () => {

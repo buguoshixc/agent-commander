@@ -27,6 +27,90 @@ import {
   snapshotDirtyWorkspace,
 } from './worktree-hydrate.js';
 
+const UNTRACKED_PREVIEW_LINE_LIMIT = 300;
+const MAX_SNAPSHOT_SINGLE_FILE_CHARS = 8 * 1024 * 1024;
+const SNAPSHOT_FILE_TRUNCATION_MARKER =
+  '\n... [diff truncated: file exceeds persisted snapshot per-file capture limit]';
+
+function normalizeDiffFilePath(filePath: string): string {
+  let normalized = filePath.replace(/\\/g, '/');
+  while (normalized.startsWith('./')) {
+    normalized = normalized.slice(2);
+  }
+  return normalized;
+}
+
+function formatUntrackedFileDiff(
+  entryPath: string,
+  content: string,
+  lineLimit?: number,
+): { text: string; omittedLines: number } {
+  const rawLines = content.split(/\r?\n/);
+  // A trailing newline terminates the last line; it does not create an extra empty line.
+  const allLines =
+    rawLines.length > 0 && rawLines[rawLines.length - 1] === ''
+      ? rawLines.slice(0, -1)
+      : rawLines;
+  const shownLines =
+    lineLimit !== undefined && allLines.length > lineLimit
+      ? allLines.slice(0, lineLimit)
+      : allLines;
+  const omittedLines = Math.max(0, allLines.length - shownLines.length);
+  const body = shownLines.map((line) => `+${line}`).join('\n');
+  let text = `--- /dev/null\n+++ b/${entryPath}\n@@ -0,0 +1,${shownLines.length} @@\n${body}`;
+  if (omittedLines > 0) {
+    text += `\n... [+${omittedLines} more lines]`;
+  }
+  return { text, omittedLines };
+}
+
+function extractDiffSectionPath(section: string): string | undefined {
+  const lines = section.split(/\r?\n/);
+  for (const line of lines) {
+    if (!line.startsWith('+++ ')) continue;
+    const raw = line.slice(4).trim();
+    if (!raw || raw === '/dev/null') continue;
+    const stripped = raw.startsWith('b/') ? raw.slice(2) : raw;
+    return normalizeDiffFilePath(unquoteGitPath(stripped));
+  }
+  for (const line of lines) {
+    if (!line.startsWith('--- ')) continue;
+    const raw = line.slice(4).trim();
+    if (!raw || raw === '/dev/null') continue;
+    const stripped = raw.startsWith('a/') ? raw.slice(2) : raw;
+    return normalizeDiffFilePath(unquoteGitPath(stripped));
+  }
+  const header = lines[0] ?? '';
+  const match = /^diff --git a\/(.+?) b\/(.+)$/.exec(header);
+  if (match?.[2]) return normalizeDiffFilePath(unquoteGitPath(match[2]));
+  return undefined;
+}
+
+function splitGitDiffByFile(diffText: string): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!diffText.trim()) return result;
+  let current: string[] = [];
+  const flush = (): void => {
+    if (current.length === 0) return;
+    const section = current.join('\n');
+    const sectionPath = extractDiffSectionPath(section);
+    if (sectionPath && !(sectionPath in result)) {
+      result[sectionPath] = section;
+    }
+    current = [];
+  };
+  for (const line of diffText.split(/\r?\n/)) {
+    if (line.startsWith('diff --git ')) {
+      flush();
+      current = [line];
+    } else if (current.length > 0) {
+      current.push(line);
+    }
+  }
+  flush();
+  return result;
+}
+
 export interface GitContext {
   isGitRepo: boolean;
   repoRoot?: string;
@@ -320,6 +404,7 @@ export async function inspectWorktreeDiff(
   }
 
   const untrackedFiles = changedFiles.filter((f) => f.status === 'untracked');
+  let untrackedTruncated = false;
   for (const entry of untrackedFiles) {
     if (parts.join('\n').length >= maxChars) break;
     const absFile = path.join(worktreePath, entry.path);
@@ -342,9 +427,13 @@ export async function inspectWorktreeDiff(
       if (isBinary) {
         parts.push(`--- /dev/null\n+++ b/${entry.path}\nBinary file (${buf.length} bytes)`);
       } else {
-        const lines = buf.toString('utf8').split(/\r?\n/).slice(0, 300);
-        const body = lines.map((l) => `+${l}`).join('\n');
-        parts.push(`--- /dev/null\n+++ b/${entry.path}\n@@ -0,0 +1,${lines.length} @@\n${body}`);
+        const formatted = formatUntrackedFileDiff(
+          entry.path,
+          buf.toString('utf8'),
+          options?.file ? undefined : UNTRACKED_PREVIEW_LINE_LIMIT,
+        );
+        if (formatted.omittedLines > 0) untrackedTruncated = true;
+        parts.push(formatted.text);
       }
     } catch {
       parts.push(`--- /dev/null\n+++ b/${entry.path}\n(unable to read untracked file)`);
@@ -352,7 +441,7 @@ export async function inspectWorktreeDiff(
   }
 
   let combined = parts.join('\n\n');
-  let truncated = false;
+  let truncated = untrackedTruncated;
   if (combined.length > maxChars) {
     combined = `${combined.slice(0, maxChars)}\n... [diff truncated at ${maxChars} chars]`;
     truncated = true;
@@ -370,6 +459,141 @@ export async function inspectWorktreeDiff(
     statText:
       statLines || (changedFiles.length === 0 ? 'No changes.' : `${changedFiles.length} file(s) changed`),
     diffPreview: combined,
+    truncated,
+  };
+}
+
+export interface CapturedWorktreeDiffData {
+  changedFiles: ChangedFileEntry[];
+  statText: string;
+  fileDiffs: Record<string, string>;
+  truncated: boolean;
+}
+
+async function buildUntrackedDiffForSnapshot(
+  worktreePath: string,
+  entryPath: string,
+): Promise<{ text: string; truncated: boolean }> {
+  const absFile = path.join(worktreePath, entryPath);
+  if (!isPathInsideRoot(absFile, worktreePath)) {
+    return {
+      text: `--- /dev/null\n+++ b/${entryPath}\n(skipped: path escapes worktree root)`,
+      truncated: false,
+    };
+  }
+  try {
+    const entryStat = await lstat(absFile);
+    if (entryStat.isSymbolicLink() && !isPathInsideRoot(absFile, worktreePath)) {
+      return {
+        text: `--- /dev/null\n+++ b/${entryPath}\n(skipped: symlink points outside worktree root)`,
+        truncated: false,
+      };
+    }
+    const buf = await readFile(absFile);
+    const isBinary = buf.subarray(0, 4096).includes(0);
+    if (isBinary) {
+      return {
+        text: `--- /dev/null\n+++ b/${entryPath}\nBinary file (${buf.length} bytes)`,
+        truncated: false,
+      };
+    }
+    const formatted = formatUntrackedFileDiff(entryPath, buf.toString('utf8'));
+    if (formatted.text.length > MAX_SNAPSHOT_SINGLE_FILE_CHARS) {
+      return {
+        text: `${formatted.text.slice(0, MAX_SNAPSHOT_SINGLE_FILE_CHARS)}${SNAPSHOT_FILE_TRUNCATION_MARKER}`,
+        truncated: true,
+      };
+    }
+    return { text: formatted.text, truncated: false };
+  } catch {
+    return {
+      text: `--- /dev/null\n+++ b/${entryPath}\n(unable to read untracked file)`,
+      truncated: false,
+    };
+  }
+}
+
+/**
+ * Captures the complete pre-merge diff for snapshot persistence: per-file unified
+ * diffs indexed by normalized relative path, with untracked files captured in full
+ * (no 300-line overview preview cut). Overall size capping is enforced by TaskStore.
+ */
+export async function captureWorktreeDiffData(
+  worktreePath: string,
+  options?: { baseSha?: string; baselineSha?: string; timeoutMs?: number },
+): Promise<CapturedWorktreeDiffData> {
+  const baseRef = options?.baselineSha ?? options?.baseSha ?? 'HEAD';
+  const timeoutMs = options?.timeoutMs;
+
+  const { stdout: porcelain } = await runGit(['status', '--porcelain=v1', '-uall'], worktreePath, {
+    timeoutMs,
+  });
+  const changedFiles = parsePorcelainStatus(porcelain);
+  const seenPaths = new Set(changedFiles.map((f) => f.path));
+
+  if (baseRef !== 'HEAD') {
+    try {
+      const { stdout: committedNames } = await runGit(
+        ['diff', '--name-status', baseRef, 'HEAD'],
+        worktreePath,
+        { timeoutMs },
+      );
+      for (const line of committedNames.split(/\r?\n/)) {
+        const parts = line.split('\t');
+        if (parts.length < 2) continue;
+        const code = parts[0]?.[0] ?? 'M';
+        const filePath = unquoteGitPath(parts[parts.length - 1] ?? '');
+        if (filePath && !seenPaths.has(filePath)) {
+          seenPaths.add(filePath);
+          changedFiles.push({
+            path: filePath,
+            status:
+              code === 'A'
+                ? 'added'
+                : code === 'D'
+                  ? 'deleted'
+                  : code === 'R'
+                    ? 'renamed'
+                    : 'modified',
+          });
+        }
+      }
+    } catch {
+      // Ignore if baseRef is unavailable in the worktree history.
+    }
+  }
+
+  const { stdout: statOut } = await runGit(['diff', '--stat', baseRef], worktreePath, {
+    timeoutMs,
+  });
+  const { stdout: trackedDiff } = await runGit(['diff', baseRef], worktreePath, { timeoutMs });
+
+  const fileDiffs = splitGitDiffByFile(trackedDiff);
+  let truncated = false;
+  for (const entry of changedFiles) {
+    if (entry.status !== 'untracked') continue;
+    const built = await buildUntrackedDiffForSnapshot(worktreePath, entry.path);
+    if (built.truncated) truncated = true;
+    fileDiffs[normalizeDiffFilePath(entry.path)] = built.text;
+  }
+
+  const untrackedFiles = changedFiles.filter((f) => f.status === 'untracked');
+  const statLines = [
+    statOut.trim(),
+    untrackedFiles.length > 0 ? `${untrackedFiles.length} untracked file(s)` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+  const statText =
+    statLines || (changedFiles.length === 0 ? 'No changes.' : `${changedFiles.length} file(s) changed`);
+
+  return {
+    changedFiles: changedFiles.map((entry) => ({
+      ...entry,
+      path: normalizeDiffFilePath(entry.path),
+    })),
+    statText,
+    fileDiffs,
     truncated,
   };
 }

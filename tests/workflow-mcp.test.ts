@@ -240,6 +240,7 @@ interface MergeResultPayload {
   workflowId: string;
   nodeIds: string[];
   changedFiles: Array<{ path: string; status: string }>;
+  diffStat?: string;
   conflictMatrix?: {
     hasConflict: boolean;
     conflictFiles: string[];
@@ -592,6 +593,7 @@ describe('Workflow & scheduling MCP tools', () => {
     const merged = mergedResult.structured as unknown as MergeResultPayload;
     expect(merged.ok).toBe(true);
     expect(merged.merged).toBe(true);
+    expect(merged.diffStat).toMatch(/^\d+ file\(s\) changed, \+\d+ \/ -\d+$/);
     expect([...merged.nodeIds].sort()).toEqual(['a', 'b', 'c']);
     expect(merged.changedFiles.map((file) => file.path).sort()).toEqual([
       'a.txt',
@@ -602,6 +604,7 @@ describe('Workflow & scheduling MCP tools', () => {
     expect(await readFile(path.join(repoDir, 'b.txt'), 'utf8')).toBe('from B\n');
     expect(await readFile(path.join(repoDir, 'c.txt'), 'utf8')).toBe('from C\n');
     expect(mergedResult.text).toContain('Merged workflow');
+    expect(mergedResult.text).toContain('DiffStat:');
 
     const mergedStatus = await callTool('manage_workflow', { workflowId, action: 'status' });
     const mergedStatusData = mergedStatus.structured as unknown as ManageResultPayload;
@@ -633,6 +636,91 @@ describe('Workflow & scheduling MCP tools', () => {
     expect(pruneData.action).toBe('prune_worktrees');
     expect(pruneData.orphans).toBeDefined();
   });
+
+  it('cleans superseded upstream worktrees and replays node diffs after MCP merge_workflow', async () => {
+    const dispatched = await callTool('dispatch_workflow', {
+      pattern: 'dag',
+      name: 'MCP Integrate DAG Workflow',
+      cwd: repoDir,
+      waitMs: 0,
+      nodes: [
+        { nodeId: 'api', promptTemplate: 'WRITE_A', workspaceMode: 'isolated' },
+        { nodeId: 'ui', promptTemplate: 'WRITE_B', workspaceMode: 'isolated' },
+        {
+          nodeId: 'integrate',
+          promptTemplate: 'WRITE_C INTEGRATE',
+          dependsOn: ['api', 'ui'],
+          workspaceMode: 'integrate',
+        },
+      ],
+    });
+    const workflowId = (dispatched.structured as unknown as CompactWorkflow).workflowId;
+    const doneResult = await callTool('wait_workflow', {
+      workflowId,
+      mode: 'all_done',
+      waitMs: 10000,
+    });
+    expect((doneResult.structured as unknown as CompactWorkflow).status).toBe('completed');
+
+    const before = engine.getWorkflow(workflowId)!;
+    const apiNode = before.nodes.find((node) => node.nodeId === 'api')!;
+    const uiNode = before.nodes.find((node) => node.nodeId === 'ui')!;
+    const integrateNode = before.nodes.find((node) => node.nodeId === 'integrate')!;
+    expect(existsSync(apiNode.worktree!.worktreePath)).toBe(true);
+    expect(existsSync(uiNode.worktree!.worktreePath)).toBe(true);
+    expect(existsSync(integrateNode.worktree!.worktreePath)).toBe(true);
+
+    const mergedResult = await callTool('merge_workflow', {
+      workflowId,
+      strategy: 'merge_commit',
+    });
+    const merged = mergedResult.structured as unknown as MergeResultPayload & {
+      mergeStrategy?: string;
+      mergeCommitSha?: string;
+    };
+    expect(merged.ok).toBe(true);
+    expect(merged.merged).toBe(true);
+    expect(merged.mergeStrategy).toBe('merge_commit');
+    expect(merged.mergeCommitSha).toBeTruthy();
+    expect(existsSync(apiNode.worktree!.worktreePath)).toBe(false);
+    expect(existsSync(uiNode.worktree!.worktreePath)).toBe(false);
+    expect(existsSync(integrateNode.worktree!.worktreePath)).toBe(false);
+
+    const after = engine.getWorkflow(workflowId)!;
+    expect(after.mergeStrategy).toBe('merge_commit');
+    expect(after.mergeCommitSha).toBe(merged.mergeCommitSha);
+    expect(after.mergedChangedFiles?.map((file) => file.path).sort()).toEqual([
+      'a.txt',
+      'b.txt',
+      'c.txt',
+    ]);
+    expect(after.mergedStatText).toContain('a.txt');
+    expect(after.nodes.find((node) => node.nodeId === 'api')?.worktreeState).toBe('merged');
+    expect(manager.getTask(apiNode.taskId!)?.worktreeState).toBe('merged');
+    expect(manager.getTask(apiNode.taskId!)?.worktree?.hasPersistedDiffSnapshot).toBe(true);
+
+    const apiDiff = await callTool('inspect_task_diff', {
+      taskId: apiNode.taskId!,
+      file: 'a.txt',
+    });
+    expect(apiDiff.text).toContain('+from A');
+    const apiStructured = apiDiff.structured as {
+      diff?: { diffPreview?: string; changedFiles?: Array<{ path: string }> };
+    };
+    expect(apiStructured.diff?.diffPreview).toContain('+from A');
+    expect(apiStructured.diff?.changedFiles?.map((file) => file.path)).toEqual(['a.txt']);
+
+    const uiDiff = await callTool('inspect_task_diff', {
+      taskId: uiNode.taskId!,
+      file: 'b.txt',
+    });
+    expect(uiDiff.text).toContain('+from B');
+    const integrateDiff = await callTool('inspect_task_diff', {
+      taskId: integrateNode.taskId!,
+      file: 'c.txt',
+    });
+    expect(integrateDiff.text).toContain('+from C');
+  }, 30000);
 
   it('keeps single-task wait_task behavior and supports batch taskIds with waitMode', async () => {
     const singleDispatch = await callTool('dispatch_task', {
@@ -935,6 +1023,7 @@ describe('Workflow & scheduling MCP tools', () => {
     };
     expect(mergeData.mergeResult.ok).toBe(true);
     expect(mergeData.mergeResult.merged).toBe(true);
+    expect(mergeData.mergeResult.diffStat).toMatch(/^\d+ file\(s\) changed, \+\d+ \/ -\d+$/);
     expect(mergeData.mergeResult.changedFiles.map((file) => file.path)).toContain('solo.txt');
     expect(mergeData.state.usageSummary?.range).toBe('7d');
     expect(

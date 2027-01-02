@@ -72,7 +72,20 @@ restores the 17 legacy standalone tool names.
 If `$ARGUMENTS` is a free-form instruction instead of one of the keywords above, infer the matching
 Commander action, state what you are about to do, and then call the tool.
 
-## 3. Report back
+## 3. Landing, Review & Reporting Rules
+
+- **Never replay diffs via native edit tools**: Strictly never use the built-in `edit_file` /
+  `write_file` (or equivalent native file-edit tools) to manually replay an external Worker's diff;
+  always land changes through Agent Commander merge.
+- **Default `strategy="apply"` without auto-commit**: After landing changes into the main workspace
+  (default `strategy="apply"`), unless the user explicitly asks to commit, do NOT run `git commit`
+  or `git push`; keep the merged edits uncommitted in the main workspace so the user can review
+  file-by-file in the IDE's native Git Review / Source Control view.
+- **Aggregated change summary**: When reporting completion, always provide the aggregated
+  `diffStat` (changed file count and `+added / -deleted` lines) together with pointers to the Agent
+  Commander Panel Diff Reviewer and native Git Review / Source Control.
+
+## 4. Report back
 
 Summarize what changed, which worker produced it, whether it was merged, discarded, or still
 pending, the workflow status/gate state when a workflow was used, and list any decisions the user

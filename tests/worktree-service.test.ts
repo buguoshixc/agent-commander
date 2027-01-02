@@ -91,6 +91,28 @@ class ScriptedFakeAdapter implements ExternalAgentAdapter {
       return { sessionId, stopReason: 'end_turn', outputText: `read ok at ${request.cwd}` };
     }
 
+    if (request.prompt.includes('WRITE_MANY_FILES')) {
+      const manyDir = path.join(request.cwd, 'many');
+      await mkdir(manyDir, { recursive: true });
+      for (let i = 1; i <= 70; i += 1) {
+        const lineCount = i === 70 ? 15 : 120;
+        const lines = Array.from({ length: lineCount }, (_, idx) =>
+          i === 70
+            ? `tail-file-line-${idx + 1}`
+            : `file-${i}-line-${idx + 1}-${'x'.repeat(40)}`,
+        );
+        const fileName = `f${String(i).padStart(2, '0')}.txt`;
+        await writeFile(path.join(manyDir, fileName), `${lines.join('\n')}\n`, 'utf8');
+      }
+      return { sessionId, stopReason: 'end_turn', outputText: 'wrote many files' };
+    }
+
+    if (request.prompt.includes('WRITE_TWO_FILES')) {
+      await writeFile(path.join(request.cwd, 'part1.txt'), 'part one\n', 'utf8');
+      await writeFile(path.join(request.cwd, 'part2.txt'), 'part two\n', 'utf8');
+      return { sessionId, stopReason: 'end_turn', outputText: 'wrote two files' };
+    }
+
     const writeMatch = /WRITE:([^=\s]+)=([^\n]+)/.exec(request.prompt);
     if (writeMatch?.[1] && writeMatch[2] !== undefined) {
       const targetFile = path.join(request.cwd, writeMatch[1]);
@@ -472,4 +494,257 @@ describe('WorktreeService & TaskManager integration', () => {
     expect(existsSync(dirtyTask.worktree!.worktreePath)).toBe(false);
     expect(dataDir).toBeTruthy();
   });
+
+  it('persists pre-merge diff snapshots and replays overview + single-file diffs after worktree removal for all strategies', async () => {
+    const { dataDir, repoDir, manager } = await setupHarness();
+    const strategies = ['apply', 'squash', 'merge_commit', 'keep_branch'] as const;
+    for (const strategy of strategies) {
+      const fileName = `file-${strategy}.txt`;
+      const expectedContent = `content-${strategy}\nsecond-${strategy}\n`;
+      const task = await manager.dispatchTask({
+        prompt: `WRITE:${fileName}=content-${strategy}\\nsecond-${strategy}`,
+        cwd: repoDir,
+        worktreeOptions: { dirtyPolicy: 'head' },
+        waitMs: 10000,
+      });
+      expect(task.status).toBe('completed');
+      const worktreePath = task.worktree!.worktreePath;
+      expect(existsSync(worktreePath)).toBe(true);
+
+      const merge = await manager.mergeTask(task.taskId, strategy);
+      expect(merge.ok, `${strategy}: ${merge.error ?? ''}`).toBe(true);
+      expect(merge.merged).toBe(true);
+      expect(existsSync(worktreePath)).toBe(false);
+      if (strategy === 'keep_branch') {
+        expect(merge.commitSha).toBeTruthy();
+        expect(await git(['branch', '--list', task.worktree!.branch], repoDir)).toContain(
+          task.worktree!.branch,
+        );
+        expect(existsSync(path.join(repoDir, fileName))).toBe(false);
+      } else {
+        expect(await readFile(path.join(repoDir, fileName), 'utf8')).toBe(expectedContent);
+        if (strategy !== 'apply') {
+          expect(merge.commitSha).toBeTruthy();
+        }
+      }
+
+      const snapshotPath = path.join(dataDir, 'tasks', 'diffs', `${task.taskId}.json`);
+      expect(existsSync(snapshotPath)).toBe(true);
+      const mergedTask = manager.getTask(task.taskId)!;
+      expect(mergedTask.worktreeState).toBe('merged');
+      expect(mergedTask.worktree?.mergeStrategy).toBe(strategy);
+      expect(mergedTask.worktree?.mergedAt).toBeTypeOf('number');
+      expect(mergedTask.worktree?.hasPersistedDiffSnapshot).toBe(true);
+      if (strategy !== 'apply') {
+        expect(mergedTask.worktree?.mergeCommitSha).toBeTruthy();
+      }
+
+      const overview = await manager.inspectTaskDiff(task.taskId);
+      expect(overview.diff.changedFiles.map((f) => f.path)).toContain(fileName);
+      expect(overview.diff.diffPreview).toContain(`+++ b/${fileName}`);
+      expect(overview.diff.diffPreview).toContain(`+content-${strategy}`);
+      expect(overview.diff.diffPreview).toContain(`+second-${strategy}`);
+      expect(overview.diff.statText).toBe('1 untracked file(s)');
+
+      const single = await manager.inspectTaskDiff(task.taskId, { file: fileName });
+      expect(single.diff.changedFiles.map((f) => f.path)).toEqual([fileName]);
+      expect(single.diff.diffPreview).toContain(`+++ b/${fileName}`);
+      expect(single.diff.diffPreview).toContain(`+content-${strategy}`);
+      expect(single.diff.diffPreview).toContain(`+second-${strategy}`);
+      expect(single.diff.truncated).toBe(false);
+
+      // Clean main workspace between strategies (apply leaves merged files staged).
+      await git(['add', '-A'], repoDir);
+      if ((await git(['status', '--porcelain'], repoDir)).length > 0) {
+        await git(['commit', '-m', `chore: apply ${strategy} result`], repoDir);
+      }
+    }
+  }, 60000);
+
+  it('replays >60K multi-file apply diffs after cleanup while keeping tail single-file diffs complete', async () => {
+    const { dataDir, repoDir, manager } = await setupHarness();
+    const task = await manager.dispatchTask({
+      prompt: 'WRITE_MANY_FILES',
+      cwd: repoDir,
+      worktreeOptions: { dirtyPolicy: 'head' },
+      waitMs: 20000,
+    });
+    expect(task.status).toBe('completed');
+    const worktreePath = task.worktree!.worktreePath;
+    const merge = await manager.mergeTask(task.taskId, 'apply');
+    expect(merge.ok).toBe(true);
+    expect(merge.merged).toBe(true);
+    expect(existsSync(worktreePath)).toBe(false);
+
+    const overview = await manager.inspectTaskDiff(task.taskId, { maxChars: 60000 });
+    expect(overview.diff.changedFiles).toHaveLength(70);
+    expect(overview.diff.truncated).toBe(true);
+    expect(overview.diff.diffPreview).toContain('... [diff truncated at 60000 chars]');
+
+    const tail = await manager.inspectTaskDiff(task.taskId, { file: 'many/f70.txt' });
+    expect(tail.diff.truncated).toBe(false);
+    expect(tail.diff.changedFiles.map((f) => f.path)).toEqual(['many/f70.txt']);
+    expect(tail.diff.diffPreview).toContain('+++ b/many/f70.txt');
+    expect(tail.diff.diffPreview).toContain('+tail-file-line-1');
+    expect(tail.diff.diffPreview).toContain('+tail-file-line-15');
+    expect(tail.diff.diffPreview).not.toContain('diff truncated');
+
+    const snapshotRaw = await readFile(
+      path.join(dataDir, 'tasks', 'diffs', `${task.taskId}.json`),
+      'utf8',
+    );
+    const snapshot = JSON.parse(snapshotRaw) as {
+      changedFiles: Array<{ path: string }>;
+      fileDiffs: Record<string, string>;
+      statText: string;
+    };
+    expect(snapshot.fileDiffs['many/f70.txt']).toContain('+tail-file-line-15');
+    expect(Object.keys(snapshot.fileDiffs)).toHaveLength(70);
+    expect(snapshot.statText).toContain('70 untracked file(s)');
+    expect(Buffer.byteLength(snapshotRaw, 'utf8')).toBeLessThanOrEqual(8 * 1024 * 1024);
+  }, 60000);
+
+  it('replays from merge/squash/keep_branch commits when snapshots are missing, falls back gracefully, and cleans snapshots on delete + load orphan sweep', async () => {
+    const { dataDir, repoDir, manager } = await setupHarness();
+    for (const strategy of ['merge_commit', 'squash', 'keep_branch'] as const) {
+      const fileName = `tier3-${strategy}.txt`;
+      const task = await manager.dispatchTask({
+        prompt: `WRITE:${fileName}=tier3-${strategy}`,
+        cwd: repoDir,
+        worktreeOptions: { dirtyPolicy: 'head' },
+        waitMs: 10000,
+      });
+      expect(task.status).toBe('completed');
+      const merge = await manager.mergeTask(task.taskId, strategy);
+      expect(merge.ok).toBe(true);
+      expect(merge.merged).toBe(true);
+      expect(existsSync(task.worktree!.worktreePath)).toBe(false);
+      const snapshotPath = path.join(dataDir, 'tasks', 'diffs', `${task.taskId}.json`);
+      expect(existsSync(snapshotPath)).toBe(true);
+      await rm(snapshotPath, { force: true });
+      expect(existsSync(snapshotPath)).toBe(false);
+
+      const overview = await manager.inspectTaskDiff(task.taskId);
+      expect(overview.diff.changedFiles.map((f) => f.path)).toContain(fileName);
+      expect(overview.diff.diffPreview).toContain(`+tier3-${strategy}`);
+      expect(overview.diff.statText).toContain(fileName);
+
+      const single = await manager.inspectTaskDiff(task.taskId, { file: fileName });
+      expect(single.diff.changedFiles.map((f) => f.path)).toEqual([fileName]);
+      expect(single.diff.diffPreview).toContain(`+++ b/${fileName}`);
+      expect(single.diff.diffPreview).toContain(`+tier3-${strategy}`);
+    }
+
+    // Tier 4: apply merge has no commit sha; with snapshot removed it falls back to diffSummary without throwing.
+    const applyFile = 'tier4-apply.txt';
+    const applyTask = await manager.dispatchTask({
+      prompt: `WRITE:${applyFile}=tier4-apply`,
+      cwd: repoDir,
+      worktreeOptions: { dirtyPolicy: 'head' },
+      waitMs: 10000,
+    });
+    expect(applyTask.status).toBe('completed');
+    const applyMerge = await manager.mergeTask(applyTask.taskId, 'apply');
+    expect(applyMerge.merged).toBe(true);
+    await rm(path.join(dataDir, 'tasks', 'diffs', `${applyTask.taskId}.json`), { force: true });
+    const fallback = await manager.inspectTaskDiff(applyTask.taskId);
+    expect(fallback.diff.changedFiles.map((f) => f.path)).toContain(applyFile);
+    const fallbackSingle = await manager.inspectTaskDiff(applyTask.taskId, { file: applyFile });
+    expect(fallbackSingle.diff.changedFiles.map((f) => f.path)).toEqual([applyFile]);
+    expect(typeof fallbackSingle.diff.statText).toBe('string');
+
+    // Deleting a task removes its persisted diff snapshot.
+    const delTask = await manager.dispatchTask({
+      prompt: 'WRITE:delete-me.txt=delete',
+      cwd: repoDir,
+      worktreeOptions: { dirtyPolicy: 'head' },
+      waitMs: 10000,
+    });
+    expect(delTask.status).toBe('completed');
+    expect((await manager.mergeTask(delTask.taskId, 'apply')).merged).toBe(true);
+    const delSnapshot = path.join(dataDir, 'tasks', 'diffs', `${delTask.taskId}.json`);
+    expect(existsSync(delSnapshot)).toBe(true);
+    await manager.deleteTask(delTask.taskId);
+    expect(existsSync(delSnapshot)).toBe(false);
+    expect(existsSync(path.join(dataDir, 'tasks', `${delTask.taskId}.json`))).toBe(false);
+
+    // Orphan diff snapshot is swept on startup load while retained snapshots survive reload.
+    const retainedTask = await manager.dispatchTask({
+      prompt: 'WRITE:retain-me.txt=retain',
+      cwd: repoDir,
+      worktreeOptions: { dirtyPolicy: 'head' },
+      waitMs: 10000,
+    });
+    expect(retainedTask.status).toBe('completed');
+    expect((await manager.mergeTask(retainedTask.taskId, 'apply')).merged).toBe(true);
+    const retainedSnapshot = path.join(dataDir, 'tasks', 'diffs', `${retainedTask.taskId}.json`);
+    expect(existsSync(retainedSnapshot)).toBe(true);
+    const orphanSnapshot = path.join(dataDir, 'tasks', 'diffs', 'tsk_orphan_00000000.json');
+    await mkdir(path.dirname(orphanSnapshot), { recursive: true });
+    await writeFile(
+      orphanSnapshot,
+      JSON.stringify({
+        schemaVersion: 1,
+        taskId: 'tsk_orphan_00000000',
+        capturedAt: Date.now(),
+        changedFiles: [],
+        statText: '',
+        fileDiffs: {},
+      }),
+      'utf8',
+    );
+
+    const store2 = new ConfigStore(dataDir);
+    await store2.load();
+    const registry2 = new AdapterRegistry(store2, (cfg) => new ScriptedFakeAdapter(cfg));
+    const manager2 = new TaskManager(store2, registry2);
+    await manager2.load();
+    expect(existsSync(orphanSnapshot)).toBe(false);
+    expect(existsSync(retainedSnapshot)).toBe(true);
+
+    const reloadedOverview = await manager2.inspectTaskDiff(retainedTask.taskId);
+    expect(reloadedOverview.diff.changedFiles.map((f) => f.path)).toContain('retain-me.txt');
+    expect(reloadedOverview.diff.diffPreview).toContain('+retain');
+    const reloadedSingle = await manager2.inspectTaskDiff(retainedTask.taskId, {
+      file: 'retain-me.txt',
+    });
+    expect(reloadedSingle.diff.diffPreview).toContain('+retain');
+  }, 90000);
+
+  it('preserves previously merged per-file diffs across selective files merges', async () => {
+    const { dataDir, repoDir, manager } = await setupHarness();
+    const task = await manager.dispatchTask({
+      prompt: 'WRITE_TWO_FILES',
+      cwd: repoDir,
+      worktreeOptions: { dirtyPolicy: 'head' },
+      waitMs: 10000,
+    });
+    expect(task.status).toBe('completed');
+    const worktreePath = task.worktree!.worktreePath;
+    const first = await manager.mergeTask(task.taskId, {
+      strategy: 'apply',
+      files: ['part1.txt'],
+    });
+    expect(first.ok).toBe(true);
+    expect(first.worktreeKept).toBe(true);
+    expect(existsSync(worktreePath)).toBe(true);
+
+    // Simulate part1 no longer present in worktree for the second capture; previously
+    // snapshotted per-file diff must still be merged into the final snapshot.
+    await rm(path.join(worktreePath, 'part1.txt'), { force: true });
+    const second = await manager.mergeTask(task.taskId, { strategy: 'apply' });
+    expect(second.ok).toBe(true);
+    expect(second.merged).toBe(true);
+    expect(existsSync(worktreePath)).toBe(false);
+
+    const snapshot = JSON.parse(
+      await readFile(path.join(dataDir, 'tasks', 'diffs', `${task.taskId}.json`), 'utf8'),
+    ) as { fileDiffs: Record<string, string> };
+    expect(snapshot.fileDiffs['part1.txt']).toContain('+part one');
+    expect(snapshot.fileDiffs['part2.txt']).toContain('+part two');
+    const part1 = await manager.inspectTaskDiff(task.taskId, { file: 'part1.txt' });
+    expect(part1.diff.diffPreview).toContain('+part one');
+    const part2 = await manager.inspectTaskDiff(task.taskId, { file: 'part2.txt' });
+    expect(part2.diff.diffPreview).toContain('+part two');
+  }, 30000);
 });

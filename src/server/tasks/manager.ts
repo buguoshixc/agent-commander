@@ -18,6 +18,7 @@ import type {
   PermissionTier,
   SchedulingSnapshot,
   TaskArtifact,
+  TaskDiffSnapshot,
   TaskIndexEntry,
   TaskMetrics,
   TaskMode,
@@ -38,6 +39,7 @@ import {
 } from '../config/store.js';
 import { isModelBlockedByGovernance } from '../config/model-governance.js';
 import {
+  captureWorktreeDiffData,
   inspectWorktreeDiff,
   type MergeWorktreeResult,
   normalizePathForCompare,
@@ -55,8 +57,10 @@ import { resolveEffectiveTaskTimeouts } from './timeouts.js';
 import {
   indexEntryToSummaryTask,
   MAX_ARTIFACTS_PER_TASK,
+  TASK_DIFF_SNAPSHOT_SCHEMA_VERSION,
   taskRecordToIndexEntry,
   TaskStore,
+  type TaskDiffSnapshotInput,
 } from './task-store.js';
 
 export {
@@ -488,7 +492,7 @@ export class TaskManager {
             normalizePathForCompare(rt.record.worktree.worktreePath) === norm
           ) {
             updater(rt.record);
-            rt.record.updatedAt = Date.now();
+            rt.record.updatedAt = Math.max(Date.now(), rt.record.updatedAt + 1);
             if (rt.detailLoaded) {
               rt.detailDirty = true;
             }
@@ -498,6 +502,10 @@ export class TaskManager {
         if (updated) this.touchState();
       },
       saveTasks: () => this.save(),
+      saveTaskDiffSnapshot: (taskId, snapshot, options) =>
+        this.taskStore.saveTaskDiffSnapshot(taskId, snapshot, options),
+      loadTaskDiffSnapshot: (taskId) => this.taskStore.loadTaskDiffSnapshot(taskId),
+      hasTaskDiffSnapshot: (taskId) => this.taskStore.hasTaskDiffSnapshot(taskId),
     });
     if (typeof this.registry.onProbeUpdate === 'function') {
       this.unsubscribeProbeUpdate = this.registry.onProbeUpdate(() => this.touchState());
@@ -544,6 +552,114 @@ export class TaskManager {
   getTask(taskId: string): TaskRecord | undefined {
     const rt = this.runtimes.get(taskId);
     return rt ? structuredClone(rt.record) : undefined;
+  }
+
+  async saveTaskDiffSnapshot(
+    taskId: string,
+    snapshot: TaskDiffSnapshotInput,
+    options?: { mergeExisting?: boolean },
+  ): Promise<void> {
+    await this.taskStore.saveTaskDiffSnapshot(taskId, snapshot, options);
+  }
+
+  async loadTaskDiffSnapshot(taskId: string): Promise<TaskDiffSnapshot | undefined> {
+    return await this.taskStore.loadTaskDiffSnapshot(taskId);
+  }
+
+  async deleteTaskDiffSnapshot(taskId: string): Promise<void> {
+    await this.taskStore.deleteTaskDiffSnapshot(taskId);
+  }
+
+  hasTaskDiffSnapshot(taskId: string): boolean {
+    return this.taskStore.hasTaskDiffSnapshot(taskId);
+  }
+
+  async captureTaskDiffSnapshot(
+    taskId: string,
+    worktree: WorktreeInfo,
+    options?: { mergeExisting?: boolean; timeoutMs?: number },
+  ): Promise<boolean> {
+    if (!existsSync(worktree.worktreePath)) return false;
+    try {
+      const captured = await captureWorktreeDiffData(worktree.worktreePath, {
+        baseSha: worktree.baseSha,
+        baselineSha: worktree.baselineSha ?? worktree.baseSha,
+        timeoutMs: options?.timeoutMs,
+      });
+      await this.taskStore.saveTaskDiffSnapshot(
+        taskId,
+        {
+          schemaVersion: TASK_DIFF_SNAPSHOT_SCHEMA_VERSION,
+          taskId,
+          capturedAt: Date.now(),
+          changedFiles: captured.changedFiles,
+          statText: captured.statText,
+          fileDiffs: captured.fileDiffs,
+          ...(captured.truncated ? { truncated: true } : {}),
+        },
+        { mergeExisting: options?.mergeExisting === true },
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async updateTasksForWorkflowMerge(params: {
+    workflowId: string;
+    nodes: Array<{ nodeId: string; taskIds: string[]; worktreePaths: string[] }>;
+    strategy: WorktreeMergeStrategy;
+    commitSha?: string;
+    mergedAt: number;
+    snapshotTaskIds: ReadonlySet<string>;
+  }): Promise<string[]> {
+    const taskIds = new Set<string>();
+    const worktreePaths = new Set<string>();
+    for (const node of params.nodes) {
+      for (const taskId of node.taskIds) {
+        if (taskId) taskIds.add(taskId);
+      }
+      for (const worktreePath of node.worktreePaths) {
+        if (worktreePath) worktreePaths.add(normalizePathForCompare(worktreePath));
+      }
+    }
+    const updatedTaskIds: string[] = [];
+    for (const rt of this.runtimes.values()) {
+      const rec = rt.record;
+      const recWorktreePath = rec.worktree
+        ? normalizePathForCompare(rec.worktree.worktreePath)
+        : undefined;
+      const matches =
+        taskIds.has(rec.taskId) ||
+        (recWorktreePath !== undefined && worktreePaths.has(recWorktreePath));
+      if (!matches) continue;
+      rec.worktreeState = 'merged';
+      if (rec.worktree) {
+        rec.worktree.mergeStrategy = params.strategy;
+        if (params.commitSha) {
+          rec.worktree.mergeCommitSha = params.commitSha;
+        } else {
+          delete rec.worktree.mergeCommitSha;
+        }
+        rec.worktree.mergedAt = params.mergedAt;
+        if (
+          params.snapshotTaskIds.has(rec.taskId) ||
+          rec.worktree.hasPersistedDiffSnapshot === true
+        ) {
+          rec.worktree.hasPersistedDiffSnapshot = true;
+        }
+      }
+      rec.updatedAt = Math.max(Date.now(), rec.updatedAt + 1);
+      if (rt.detailLoaded) {
+        rt.detailDirty = true;
+      }
+      updatedTaskIds.push(rec.taskId);
+    }
+    if (updatedTaskIds.length > 0) {
+      this.touchState();
+      await this.save();
+    }
+    return updatedTaskIds;
   }
 
   async getTaskDetail(taskId: string): Promise<TaskRecord | undefined> {
@@ -1088,6 +1204,24 @@ export class TaskManager {
     return await this.waitTask(taskId, waitMs);
   }
 
+  private async captureWorktreeDiffBestEffort(runtime: TaskRuntime): Promise<boolean> {
+    const rec = runtime.record;
+    if (!rec.worktree || !existsSync(rec.worktree.worktreePath)) return false;
+    try {
+      rec.diffSummary = await inspectWorktreeDiff(rec.worktree.worktreePath, {
+        baseSha: rec.worktree.baseSha,
+        baselineSha: rec.worktree.baselineSha,
+        maxChars: 16000,
+        timeoutMs: this.configStore.getSettings().worktreeDefaults?.gitTimeoutMs,
+      });
+      runtime.detailDirty = true;
+      this.touchState();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   private async executeInBackground(
     runtime: TaskRuntime,
     adapter: ReturnType<AdapterRegistry['getAdapter']>,
@@ -1096,6 +1230,7 @@ export class TaskManager {
     const rec = runtime.record;
     let apiDurationMs: number | undefined;
     let timedOut = false;
+    let diffCapturedOnNormalPath = false;
     let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
     let idleTimeoutHandle: ReturnType<typeof setTimeout> | undefined;
     let idlePaused = false;
@@ -1159,8 +1294,17 @@ export class TaskManager {
       rec.metrics = computeTaskMetrics(runtime, timedOutAt);
       runtime.detailDirty = true;
       this.touchState();
-      this.notifyWaiters(runtime);
       this.saveInBackground();
+      // Best-effort diff capture for timeout paths whose adapter may never settle;
+      // waiters wake after capture so the returned record already carries changedFiles.
+      void (async () => {
+        await this.captureWorktreeDiffBestEffort(runtime);
+        if (this.disposed) return;
+        runtime.detailDirty = true;
+        this.touchState();
+        this.notifyWaiters(runtime);
+        this.saveInBackground();
+      })();
     };
 
     const scheduleIdleTimer = (): void => {
@@ -1440,14 +1584,12 @@ export class TaskManager {
       }
 
       if (rec.worktree && existsSync(rec.worktree.worktreePath)) {
-        rec.diffSummary = await inspectWorktreeDiff(rec.worktree.worktreePath, {
-          baseSha: rec.worktree.baseSha,
-          baselineSha: rec.worktree.baselineSha,
-          maxChars: 16000,
-        }).catch(() => undefined);
+        diffCapturedOnNormalPath = await this.captureWorktreeDiffBestEffort(runtime);
       }
 
-      rec.stopReason = result.stopReason;
+      if (!timedOut) {
+        rec.stopReason = result.stopReason;
+      }
       const finishedAt = Date.now();
       if (rec.hostHandoff && rec.hostHandoff.state === 'pending') {
         rec.hostHandoff = {
@@ -1497,6 +1639,13 @@ export class TaskManager {
       this.touchState();
     } finally {
       await artifactSaveChain.catch(() => undefined);
+      if (
+        !diffCapturedOnNormalPath &&
+        rec.worktree &&
+        existsSync(rec.worktree.worktreePath)
+      ) {
+        await this.captureWorktreeDiffBestEffort(runtime);
+      }
       clearTimers();
       delete runtime.pauseIdleWatchdog;
       delete runtime.resumeIdleWatchdog;
@@ -1896,6 +2045,10 @@ export class TaskManager {
       }
     }
 
+    if (rec.worktree && existsSync(rec.worktree.worktreePath)) {
+      await this.captureWorktreeDiffBestEffort(runtime);
+    }
+
     await this.finalizeRuntime(runtime);
     runtime.detailDirty = true;
     await this.save();
@@ -2174,13 +2327,47 @@ export class TaskManager {
     if (!detail) return false;
 
     const current = runtime.record;
+    const currentNewer = current.updatedAt > detail.updatedAt;
+    let diffSummary: DiffSummary | undefined;
+    if (currentNewer && current.diffSummary) {
+      diffSummary = structuredClone(current.diffSummary);
+      if (
+        diffSummary.diffPreview.length === 0 &&
+        detail.diffSummary !== undefined &&
+        diffSummary.statText === detail.diffSummary.statText &&
+        detail.diffSummary.diffPreview.length > 0
+      ) {
+        diffSummary.diffPreview = detail.diffSummary.diffPreview;
+      }
+    } else if (detail.diffSummary) {
+      diffSummary = structuredClone(detail.diffSummary);
+    } else if (current.diffSummary) {
+      diffSummary = structuredClone(current.diffSummary);
+    }
+    const worktreeFields = currentNewer
+      ? {
+          ...(current.worktree !== undefined
+            ? { worktree: structuredClone(current.worktree) }
+            : {}),
+          ...(current.worktreeState !== undefined
+            ? { worktreeState: current.worktreeState }
+            : {}),
+        }
+      : {
+          ...(detail.worktree === undefined && current.worktree !== undefined
+            ? { worktree: structuredClone(current.worktree) }
+            : {}),
+          ...(detail.worktreeState === undefined && current.worktreeState !== undefined
+            ? { worktreeState: current.worktreeState }
+            : {}),
+        };
     const merged: TaskRecord = {
       ...detail,
       status: current.status,
       updatedAt: Math.max(detail.updatedAt, current.updatedAt),
       ...(current.completedAt !== undefined ? { completedAt: current.completedAt } : {}),
-      ...(current.worktree !== undefined ? { worktree: structuredClone(current.worktree) } : {}),
-      ...(current.worktreeState !== undefined ? { worktreeState: current.worktreeState } : {}),
+      ...worktreeFields,
+      ...(diffSummary !== undefined ? { diffSummary } : {}),
       ...(current.error !== undefined && detail.error === undefined ? { error: current.error } : {}),
       ...(detail.hostHandoff && current.hostHandoff
         ? {
@@ -2201,6 +2388,12 @@ export class TaskManager {
     };
     runtime.record = merged;
     runtime.detailLoaded = true;
+    if (currentNewer) {
+      runtime.detailDirty = true;
+      runtime.hasDetailFile = true;
+      this.touchState();
+      this.saveInBackground();
+    }
     this.touchHydratedLru(merged.taskId);
     return true;
   }

@@ -7,8 +7,10 @@ import type {
   AgentCapability,
   AgentConfig,
   AgentRuntimeInfo,
+  ChangedFileEntry,
   CostInfo,
   DashboardState,
+  DiffSummary,
   FallbackTarget,
   ModelGovernanceConfig,
   ModelGovernancePolicy,
@@ -19,6 +21,7 @@ import type {
   TaskArtifact,
   TaskRecord,
   TaskStatus,
+  WorktreeInfo,
   WorkflowNode,
   WorkflowNodeStatus,
   WorkflowPattern,
@@ -101,6 +104,7 @@ export interface WorkflowsViewOptions {
   selectedNode?: { workflowId: string; nodeId: string } | undefined;
   expandedWorkflowIds?: ReadonlySet<string>;
   collapsedWorkflowIds?: ReadonlySet<string>;
+  expandedFileListKeys?: ReadonlySet<string>;
   confirmDeleteWorkflowId?: string | undefined;
 }
 
@@ -111,6 +115,523 @@ function escapeHtml(text: string): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+export const FILE_LIST_COLLAPSE_THRESHOLD = 12;
+export const DIFF_FILE_FETCH_MAX_CHARS = 60000;
+
+export interface ChangedFileStatusMeta {
+  code: string;
+  label: string;
+  badgeClass: string;
+}
+
+export function fileStatusMeta(status: ChangedFileEntry['status']): ChangedFileStatusMeta {
+  switch (status) {
+    case 'modified':
+      return {
+        code: 'M',
+        label: 'modified',
+        badgeClass: 'ac-diff-status ac-diff-status--modified',
+      };
+    case 'added':
+      return {
+        code: 'A',
+        label: 'added',
+        badgeClass: 'ac-diff-status ac-diff-status--added',
+      };
+    case 'deleted':
+      return {
+        code: 'D',
+        label: 'deleted',
+        badgeClass: 'ac-diff-status ac-diff-status--deleted',
+      };
+    case 'renamed':
+      return {
+        code: 'R',
+        label: 'renamed',
+        badgeClass: 'ac-diff-status ac-diff-status--renamed',
+      };
+    case 'untracked':
+      return {
+        code: '?',
+        label: 'untracked',
+        badgeClass: 'ac-diff-status ac-diff-status--untracked',
+      };
+    default:
+      return {
+        code: '?',
+        label: 'unknown',
+        badgeClass: 'ac-diff-status ac-diff-status--unknown',
+      };
+  }
+}
+
+export function joinFilePath(basePath: string, relPath: string): string {
+  const base = basePath.replace(/[\\/]+$/, '');
+  const rel = relPath.replace(/^[\\/]+/, '');
+  if (!base) return rel;
+  if (!rel) return base;
+  return `${base}/${rel}`;
+}
+
+export function resolveTaskFileBasePath(task: TaskRecord): string {
+  const fallbackCwd = task.effectiveCwd || task.requestedCwd || '';
+  if (!task.worktree) return fallbackCwd;
+  if (task.worktreeState === 'active' || task.worktreeState === 'conflict') {
+    return task.worktree.worktreePath || task.worktree.repoRoot || fallbackCwd;
+  }
+  // Changed file paths are repository-relative; merged/discarded worktrees may be gone
+  // and task.effectiveCwd can point at a monorepo subdirectory.
+  return task.worktree.repoRoot || fallbackCwd;
+}
+
+function resolveNodeFileBasePath(
+  workflow: WorkflowRecord,
+  node: WorkflowNode,
+  task: TaskRecord | undefined,
+): string {
+  if (node.worktreeState === 'active' || node.worktreeState === 'conflict') {
+    return (
+      node.worktree?.worktreePath ||
+      task?.worktree?.worktreePath ||
+      node.worktree?.repoRoot ||
+      workflow.cwd
+    );
+  }
+  if (node.worktreeState === 'merged' || node.worktreeState === 'discarded') {
+    return (
+      node.worktree?.repoRoot ||
+      task?.worktree?.repoRoot ||
+      workflow.stagingWorktree?.repoRoot ||
+      workflow.cwd
+    );
+  }
+  if (task) return resolveTaskFileBasePath(task);
+  if (node.worktree?.repoRoot) return node.worktree.repoRoot;
+  return workflow.stagingWorktree?.repoRoot || workflow.cwd;
+}
+
+function resolveMergedWorkflowFileBasePath(
+  workflow: WorkflowRecord,
+  taskById?: ReadonlyMap<string, TaskRecord>,
+): string {
+  if (workflow.stagingWorktree?.repoRoot) return workflow.stagingWorktree.repoRoot;
+  for (const node of workflow.nodes) {
+    if (node.worktree?.repoRoot) return node.worktree.repoRoot;
+    if (node.taskId && taskById) {
+      const task = taskById.get(node.taskId);
+      if (task?.worktree?.repoRoot) return task.worktree.repoRoot;
+    }
+  }
+  return workflow.cwd;
+}
+
+export function taskFileListKey(taskId: string): string {
+  return `task:${taskId}`;
+}
+
+export function workflowNodeFileListKey(workflowId: string, nodeId: string): string {
+  return `wf-node:${workflowId}:${nodeId}`;
+}
+
+export function mergedWorkflowFileListKey(workflowId: string): string {
+  return `wf-merged:${workflowId}`;
+}
+
+export function pruneExpandedFileListKeys(
+  keys: Set<string>,
+  removedTaskIds: readonly string[] = [],
+  removedWorkflowIds: readonly string[] = [],
+): void {
+  for (const taskId of removedTaskIds) {
+    const prefix = `task:${taskId}`;
+    for (const key of [...keys]) {
+      if (key === prefix || key.startsWith(`${prefix}:`)) keys.delete(key);
+    }
+  }
+  for (const workflowId of removedWorkflowIds) {
+    for (const key of [...keys]) {
+      if (
+        key.startsWith(`wf-node:${workflowId}:`) ||
+        key === `wf-merged:${workflowId}` ||
+        key.startsWith(`wf-merged:${workflowId}:`)
+      ) {
+        keys.delete(key);
+      }
+    }
+  }
+}
+
+function renderChangedFileChip(
+  entry: ChangedFileEntry,
+  basePath: string,
+  taskId: string | undefined,
+): string {
+  const meta = fileStatusMeta(entry.status);
+  const statusHtml = `<span class="ac-file-chip-status">${escapeHtml(meta.code)}</span>`;
+  const pathHtml = escapeHtml(entry.path);
+  if (entry.status === 'deleted') {
+    if (!taskId) {
+      return `<span class="ac-file-chip ac-file-chip--deleted" title="${escapeHtml(`已删除文件 (${entry.path})`)}">${statusHtml} ${pathHtml}</span>`;
+    }
+    return `<button type="button" class="ac-file-chip ac-file-chip--deleted" data-action="view-diff" data-id="${escapeHtml(taskId)}" data-file="${escapeHtml(entry.path)}" title="${escapeHtml(`已删除文件：查看 Diff (${entry.path})`)}">${statusHtml} ${pathHtml}</button>`;
+  }
+  return `<button type="button" class="ac-file-chip" data-action="open-file" data-path="${escapeHtml(joinFilePath(basePath, entry.path))}" title="${escapeHtml(`打开文件 (${entry.path})`)}">${statusHtml} ${pathHtml}</button>`;
+}
+
+export interface ChangedFilesSectionOptions {
+  files: ChangedFileEntry[];
+  basePath: string;
+  taskId?: string;
+  listKey: string;
+  expanded?: boolean;
+  label?: string;
+}
+
+export function renderChangedFilesSection(options: ChangedFilesSectionOptions): string {
+  const { files, basePath, taskId, listKey } = options;
+  if (files.length === 0) return '';
+  const expanded = options.expanded === true;
+  const collapsible = files.length > FILE_LIST_COLLAPSE_THRESHOLD;
+  const visibleFiles =
+    collapsible && !expanded ? files.slice(0, FILE_LIST_COLLAPSE_THRESHOLD) : files;
+  const chips = visibleFiles
+    .map((entry) => renderChangedFileChip(entry, basePath, taskId))
+    .join('');
+  const toggleHtml = collapsible
+    ? `<div class="ac-files-toggle-row"><button type="button" class="ac-btn ac-btn--sm ac-file-list-toggle" data-action="toggle-file-list" data-file-list-key="${escapeHtml(listKey)}" aria-expanded="${expanded ? 'true' : 'false'}">${expanded ? '收起' : `展开全部 (${files.length})`}</button></div>`
+    : '';
+  const label = options.label ?? `变更文件 (${files.length})：`;
+  return `<div class="ac-changed-files" data-key="files:${escapeHtml(listKey)}">
+    <div class="ac-label" style="margin-bottom:4px;">${escapeHtml(label)}</div>
+    <div class="ac-files">${chips}</div>
+    ${toggleHtml}
+  </div>`;
+}
+
+export type UnifiedDiffLineKind = 'file-header' | 'hunk' | 'add' | 'del' | 'context' | 'meta';
+
+export interface UnifiedDiffLine {
+  kind: UnifiedDiffLineKind;
+  text: string;
+  oldLine?: number;
+  newLine?: number;
+}
+
+const UNIFIED_DIFF_FILE_HEADER_PREFIXES = [
+  'diff --git ',
+  'index ',
+  '--- ',
+  '+++ ',
+  'new file mode ',
+  'deleted file mode ',
+  'old mode ',
+  'new mode ',
+  'similarity index ',
+  'dissimilarity index ',
+  'rename from ',
+  'rename to ',
+  'copy from ',
+  'copy to ',
+  'Binary files ',
+  'GIT binary patch',
+];
+
+export function parseUnifiedDiffLines(diffText: string): UnifiedDiffLine[] {
+  if (!diffText) return [];
+  const rawLines = diffText.split(/\r?\n/);
+  if (rawLines.length > 0 && rawLines[rawLines.length - 1] === '') rawLines.pop();
+  const lines: UnifiedDiffLine[] = [];
+  let oldLine = 1;
+  let newLine = 1;
+  for (const line of rawLines) {
+    if (UNIFIED_DIFF_FILE_HEADER_PREFIXES.some((prefix) => line.startsWith(prefix))) {
+      lines.push({ kind: 'file-header', text: line });
+      continue;
+    }
+    const hunk = /^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/.exec(line);
+    if (hunk) {
+      oldLine = Number(hunk[1]);
+      newLine = Number(hunk[3]);
+      lines.push({ kind: 'hunk', text: line });
+      continue;
+    }
+    if (
+      line.startsWith('\\ ') ||
+      (line.startsWith('... [') && /(truncated|diff truncated)/i.test(line))
+    ) {
+      lines.push({ kind: 'meta', text: line });
+      continue;
+    }
+    if (line.startsWith('+')) {
+      lines.push({ kind: 'add', text: line, newLine });
+      newLine += 1;
+      continue;
+    }
+    if (line.startsWith('-')) {
+      lines.push({ kind: 'del', text: line, oldLine });
+      oldLine += 1;
+      continue;
+    }
+    if (line.startsWith(' ')) {
+      lines.push({ kind: 'context', text: line, oldLine, newLine });
+      oldLine += 1;
+      newLine += 1;
+      continue;
+    }
+    lines.push({ kind: 'meta', text: line });
+  }
+  return lines;
+}
+
+export function renderUnifiedDiffHtml(diffText: string): string {
+  const lines = parseUnifiedDiffLines(diffText);
+  if (lines.length === 0) {
+    return '<div class="ac-empty">(无文本差异)</div>';
+  }
+  const rows = lines
+    .map((line) => {
+      const oldNo = line.oldLine !== undefined ? String(line.oldLine) : '';
+      const newNo = line.newLine !== undefined ? String(line.newLine) : '';
+      return `<div class="ac-diff-line ac-diff-line--${line.kind}" data-diff-kind="${line.kind}"><span class="ac-diff-ln ac-diff-ln--old">${oldNo}</span><span class="ac-diff-ln ac-diff-ln--new">${newNo}</span><code class="ac-diff-text">${escapeHtml(line.text)}</code></div>`;
+    })
+    .join('');
+  return `<div class="ac-diff-lines" role="region" aria-label="Unified diff">${rows}</div>`;
+}
+
+export interface DiffReviewModalState {
+  taskId: string;
+  files: ChangedFileEntry[];
+  overview: DiffSummary;
+  filter: string;
+  selectedFile?: string;
+  activeDiff?: DiffSummary;
+  loadingFile?: string;
+  error?: string;
+  worktree?: WorktreeInfo;
+  worktreePath?: string;
+}
+
+export interface DiffSummaryResponse {
+  diff: DiffSummary;
+  worktree?: WorktreeInfo;
+}
+
+export type FetchTaskDiffFn = (args: {
+  taskId: string;
+  file?: string;
+  maxChars?: number;
+}) => Promise<DiffSummaryResponse | undefined>;
+
+export function diffFileCacheKey(taskId: string, file: string): string {
+  return `${taskId}\u0000${file}`;
+}
+
+export function createDiffReviewModalState(input: {
+  taskId: string;
+  files?: ChangedFileEntry[];
+  overview?: DiffSummary;
+  worktree?: WorktreeInfo;
+  worktreePath?: string;
+}): DiffReviewModalState {
+  const files = input.files ?? input.overview?.changedFiles ?? [];
+  return {
+    taskId: input.taskId,
+    files,
+    overview:
+      input.overview ?? { changedFiles: files, statText: '', diffPreview: '', truncated: false },
+    filter: '',
+    ...(input.worktree ? { worktree: input.worktree } : {}),
+    ...(input.worktreePath ? { worktreePath: input.worktreePath } : {}),
+  };
+}
+
+export async function focusDiffFileInState(
+  state: DiffReviewModalState,
+  file: string | undefined,
+  deps: { cache: Map<string, DiffSummary>; fetchDiff: FetchTaskDiffFn },
+): Promise<boolean> {
+  state.error = undefined;
+  if (!file) {
+    state.selectedFile = undefined;
+    state.activeDiff = undefined;
+    state.loadingFile = undefined;
+    return false;
+  }
+  const entry = state.files.find((item) => item.path === file);
+  const target = entry?.path ?? file;
+  state.selectedFile = target;
+  state.loadingFile = undefined;
+  const cacheKey = diffFileCacheKey(state.taskId, target);
+  const cached = deps.cache.get(cacheKey);
+  if (cached) {
+    state.activeDiff = cached;
+    return false;
+  }
+  state.activeDiff = undefined;
+  state.loadingFile = target;
+  try {
+    const res = await deps.fetchDiff({
+      taskId: state.taskId,
+      file: target,
+      maxChars: DIFF_FILE_FETCH_MAX_CHARS,
+    });
+    if (res?.diff) {
+      deps.cache.set(cacheKey, res.diff);
+      if (!state.worktree && res.worktree) state.worktree = res.worktree;
+    }
+  } catch (err) {
+    if (state.selectedFile === target) {
+      state.error = err instanceof Error ? err.message : String(err);
+    }
+  } finally {
+    if (state.selectedFile === target) {
+      state.loadingFile = undefined;
+      const fetched = deps.cache.get(cacheKey);
+      if (fetched) state.activeDiff = fetched;
+    }
+  }
+  // Never replace the full left-hand changedFiles list with the single-file RPC response.
+  return true;
+}
+
+export async function openDiffReviewSession(
+  taskId: string,
+  options: {
+    file?: string;
+    knownFiles?: ChangedFileEntry[];
+    worktree?: WorktreeInfo;
+    cache: Map<string, DiffSummary>;
+    fetchDiff: FetchTaskDiffFn;
+    onOverview?: (state: DiffReviewModalState) => void;
+  },
+): Promise<DiffReviewModalState> {
+  let overviewRes: DiffSummaryResponse | undefined;
+  let overviewError: string | undefined;
+  try {
+    overviewRes = await options.fetchDiff({ taskId });
+  } catch (err) {
+    overviewError = err instanceof Error ? err.message : String(err);
+  }
+  const overviewFromRpc = overviewRes?.diff;
+  const fallbackFiles = options.knownFiles ?? [];
+  const files =
+    overviewFromRpc && overviewFromRpc.changedFiles.length > 0
+      ? overviewFromRpc.changedFiles
+      : fallbackFiles;
+  const overview: DiffSummary =
+    overviewFromRpc ?? { changedFiles: files, statText: '', diffPreview: '', truncated: false };
+  const worktree = overviewRes?.worktree ?? options.worktree;
+  const state = createDiffReviewModalState({
+    taskId,
+    files,
+    overview,
+    ...(worktree ? { worktree } : {}),
+  });
+  if (!overviewRes && overviewError) state.error = overviewError;
+  let focusPromise: Promise<boolean> | undefined;
+  if (options.file) {
+    focusPromise = focusDiffFileInState(state, options.file, {
+      cache: options.cache,
+      fetchDiff: options.fetchDiff,
+    });
+  }
+  options.onOverview?.(state);
+  if (focusPromise) await focusPromise;
+  return state;
+}
+
+export interface DiffReviewModalRenderOptions {
+  basePath?: string;
+  worktreePath?: string;
+}
+
+export function renderDiffReviewModal(
+  state: DiffReviewModalState,
+  options: DiffReviewModalRenderOptions = {},
+): string {
+  const basePath = options.basePath ?? '';
+  const worktreePath = options.worktreePath ?? state.worktreePath ?? state.worktree?.worktreePath ?? '';
+  const filter = state.filter ?? '';
+  const normalizedFilter = filter.trim().toLowerCase();
+  const files = state.files ?? [];
+  const visibleFiles = normalizedFilter
+    ? files.filter((entry) => entry.path.toLowerCase().includes(normalizedFilter))
+    : files;
+  const selectedEntry = state.selectedFile
+    ? files.find((entry) => entry.path === state.selectedFile)
+    : undefined;
+  const selectedMeta = selectedEntry ? fileStatusMeta(selectedEntry.status) : undefined;
+  const selectedIsDeleted = selectedEntry?.status === 'deleted';
+  const openAbsPath =
+    state.selectedFile && !selectedIsDeleted && basePath
+      ? joinFilePath(basePath, state.selectedFile)
+      : '';
+  const activeDiff = state.selectedFile ? state.activeDiff : state.overview;
+  const loadingSelected = Boolean(state.selectedFile && state.loadingFile === state.selectedFile);
+  const fileItems = visibleFiles
+    .map((entry) => {
+      const meta = fileStatusMeta(entry.status);
+      const active = state.selectedFile === entry.path;
+      return `<button type="button" class="ac-diff-file-item${active ? ' is-active' : ''}" data-action="select-diff-file" data-file="${escapeHtml(entry.path)}" data-key="diff-file:${escapeHtml(entry.path)}" aria-current="${active ? 'true' : 'false'}" title="${escapeHtml(entry.path)}">
+        <span class="${meta.badgeClass}" title="${escapeHtml(meta.label)}" aria-label="${escapeHtml(meta.label)}">${escapeHtml(meta.code)}</span>
+        <span class="ac-diff-file-path">${escapeHtml(entry.path)}</span>
+      </button>`;
+    })
+    .join('');
+  const scopeTitle = state.selectedFile ?? '全部概览';
+  const statText = activeDiff?.statText ?? '';
+  const diffHtml = loadingSelected
+    ? '<div class="ac-empty">正在加载该文件 Diff...</div>'
+    : state.error
+      ? `<div class="ac-empty ac-diff-error" role="alert">${escapeHtml(state.error)}</div>`
+      : renderUnifiedDiffHtml(activeDiff?.diffPreview ?? '');
+  return `
+    <div class="ac-modal-backdrop" id="diff-backdrop">
+      <div class="ac-modal ac-diff-modal">
+        <div class="ac-card-row ac-diff-modal-head">
+          <div>
+            <strong>变更 Diff 审查 · ${escapeHtml(state.taskId)}</strong>
+            ${worktreePath ? `<div class="ac-muted ac-mono">${escapeHtml(worktreePath)}</div>` : ''}
+          </div>
+          <button type="button" class="ac-btn ac-btn--sm" data-action="close-diff">关闭</button>
+        </div>
+        <div class="ac-diff-layout">
+          <aside class="ac-diff-sidebar" aria-label="变更文件列表">
+            <div class="ac-diff-filter">
+              <input id="diff-file-filter" class="ac-input ac-diff-filter-input" type="text" data-key="diff-file-filter" placeholder="筛选文件名..." value="${escapeHtml(filter)}" autocomplete="off" aria-label="筛选文件名" />
+            </div>
+            <div class="ac-diff-file-list" data-preserve-scroll="diff-files" data-key="diff-file-list">
+              <button type="button" class="ac-diff-file-item${state.selectedFile ? '' : ' is-active'}" data-action="select-diff-file" data-file="" data-key="diff-file:__overview__" aria-current="${state.selectedFile ? 'false' : 'true'}">
+                <span class="ac-diff-file-count">${files.length}</span>
+                <span class="ac-diff-file-path">全部概览</span>
+              </button>
+              ${fileItems}
+              ${visibleFiles.length === 0 ? '<div class="ac-muted ac-diff-no-match">无匹配文件</div>' : ''}
+            </div>
+          </aside>
+          <section class="ac-diff-main" aria-label="代码审查">
+            <div class="ac-diff-toolbar">
+              <div class="ac-diff-scope">
+                <strong class="ac-diff-scope-title">
+                  ${selectedMeta ? `<span class="${selectedMeta.badgeClass}" title="${escapeHtml(selectedMeta.label)}">${escapeHtml(selectedMeta.code)}</span> ` : ''}${escapeHtml(scopeTitle)}
+                </strong>
+                ${statText ? `<span class="ac-muted ac-mono ac-diff-stat">${escapeHtml(statText)}</span>` : ''}
+              </div>
+              <div class="ac-control-group">
+                ${openAbsPath ? `<button type="button" class="ac-btn ac-btn--sm" data-action="open-file" data-path="${escapeHtml(openAbsPath)}">在侧栏打开文件</button>` : ''}
+              </div>
+            </div>
+            <div class="ac-diff-content" data-preserve-scroll="diff-body" data-key="diff-body">
+              ${diffHtml}
+            </div>
+            ${activeDiff?.truncated ? '<div class="ac-diff-truncated-note">Diff 已截断，可在左侧按文件查看完整内容，或使用「在侧栏打开文件」。</div>' : ''}
+          </section>
+        </div>
+      </div>
+    </div>
+  `;
 }
 
 function truncateBlock(text: string, limit: number): string {
@@ -714,6 +1235,7 @@ function renderNodeDetailDrawer(
   task: TaskRecord | undefined,
   now: number,
   busyAction: boolean,
+  expandedFileListKeys?: ReadonlySet<string>,
 ): string {
   const title = node.title?.trim() || node.nodeId;
   const workflowId = escapeHtml(workflow.workflowId);
@@ -741,6 +1263,8 @@ function renderNodeDetailDrawer(
         ? '验证失败'
         : '验证输出';
   const conflictFiles = node.conflictFiles ?? [];
+  const nodeChangedFiles = node.diffSummary?.changedFiles ?? task?.diffSummary?.changedFiles ?? [];
+  const nodeFileListKey = workflowNodeFileListKey(workflow.workflowId, node.nodeId);
 
   const actionButtons: string[] = [];
   if (hasWorktree && node.taskId) {
@@ -837,6 +1361,17 @@ function renderNodeDetailDrawer(
             </div>`
           : ''
       }
+      ${
+        nodeChangedFiles.length > 0
+          ? `<div class="ac-node-detail-block">${renderChangedFilesSection({
+              files: nodeChangedFiles,
+              basePath: resolveNodeFileBasePath(workflow, node, task),
+              taskId: node.taskId,
+              listKey: nodeFileListKey,
+              expanded: expandedFileListKeys?.has(nodeFileListKey) ?? false,
+            })}</div>`
+          : ''
+      }
       ${actionButtons.length > 0 ? `<div class="ac-control-group">${actionButtons.join('')}</div>` : ''}
     </div>
   `;
@@ -865,6 +1400,7 @@ function renderArenaCard(
   winnerNodeId: string | undefined,
   now: number,
   busyAction: boolean,
+  expandedFileListKeys?: ReadonlySet<string>,
 ): string {
   const workflowId = escapeHtml(workflow.workflowId);
   const nodeId = escapeHtml(node.nodeId);
@@ -898,6 +1434,8 @@ function renderArenaCard(
   const diffButton = node.taskId
     ? `<button class="ac-btn ac-btn--sm" data-action="view-diff" data-id="${escapeHtml(node.taskId)}" ${busyAction ? 'disabled' : ''}>查看 Diff</button>`
     : '';
+  const changedFiles = node.diffSummary?.changedFiles ?? task?.diffSummary?.changedFiles ?? [];
+  const fileListKey = workflowNodeFileListKey(workflow.workflowId, node.nodeId);
 
   return `
     <div class="ac-arena-card${isWinner ? ' is-winner' : ''}" data-wf-id="${workflowId}" data-node-id="${nodeId}">
@@ -923,6 +1461,17 @@ function renderArenaCard(
             : `<button class="ac-btn ac-btn--primary ac-btn--sm" data-action="wf-select-winner" data-wf-id="${workflowId}" data-node-id="${nodeId}" ${canSelectWinner ? '' : 'disabled'}${selectDisabledReason ? ` title="${escapeHtml(selectDisabledReason)}"` : ''}>设为胜出并合并</button>`
         }
       </div>
+      ${
+        changedFiles.length > 0
+          ? renderChangedFilesSection({
+              files: changedFiles,
+              basePath: resolveNodeFileBasePath(workflow, node, task),
+              taskId: node.taskId,
+              listKey: fileListKey,
+              expanded: expandedFileListKeys?.has(fileListKey) ?? false,
+            })
+          : ''
+      }
     </div>
   `;
 }
@@ -932,6 +1481,7 @@ function renderArenaView(
   taskById: ReadonlyMap<string, TaskRecord>,
   now: number,
   busyAction: boolean,
+  expandedFileListKeys?: ReadonlySet<string>,
 ): string {
   const candidates = getBestOfNCandidateNodes(workflow);
   if (candidates.length === 0) return '';
@@ -940,7 +1490,15 @@ function renderArenaView(
     .map((node) => {
       const taskId = node.taskId;
       const task = taskId ? taskById.get(taskId) : undefined;
-      return renderArenaCard(workflow, node, task, winnerNodeId, now, busyAction);
+      return renderArenaCard(
+        workflow,
+        node,
+        task,
+        winnerNodeId,
+        now,
+        busyAction,
+        expandedFileListKeys,
+      );
     })
     .join('');
   return `
@@ -1145,12 +1703,37 @@ function renderWorkflowCard(
       ${renderWorkflowDagSvg(workflow, selectedNodeId, taskById)}
       ${
         selectedNode
-          ? renderNodeDetailDrawer(workflow, selectedNode, selectedTask, now, options.busyAction)
+          ? renderNodeDetailDrawer(
+              workflow,
+              selectedNode,
+              selectedTask,
+              now,
+              options.busyAction,
+              options.expandedFileListKeys,
+            )
           : ''
       }
       ${
         workflow.pattern === 'best_of_n'
-          ? renderArenaView(workflow, taskById, now, options.busyAction)
+          ? renderArenaView(
+              workflow,
+              taskById,
+              now,
+              options.busyAction,
+              options.expandedFileListKeys,
+            )
+          : ''
+      }
+      ${
+        workflow.mergedChangedFiles && workflow.mergedChangedFiles.length > 0
+          ? renderChangedFilesSection({
+              files: workflow.mergedChangedFiles,
+              basePath: resolveMergedWorkflowFileBasePath(workflow, taskById),
+              taskId: workflow.nodes.find((node) => node.taskId)?.taskId,
+              listKey: mergedWorkflowFileListKey(workflow.workflowId),
+              expanded: options.expandedFileListKeys?.has(mergedWorkflowFileListKey(workflow.workflowId)) ?? false,
+              label: `合并变更文件 (${workflow.mergedChangedFiles.length})：`,
+            })
           : ''
       }
       ${renderConflictAndMergeBar(workflow, options.busyAction)}
@@ -1392,6 +1975,7 @@ export interface TaskCardOptions {
   confirmDelete?: boolean;
   detailLoading?: boolean;
   artifactDataUrls?: ReadonlyMap<string, string>;
+  expandedFileListKeys?: ReadonlySet<string>;
 }
 
 function formatArtifactBytes(bytes: number): string {
@@ -1464,8 +2048,9 @@ export function renderTaskCard(
   const canStop = task.status === 'running' || task.status === 'waiting_approval';
   const canWorktreeAct = taskHasActiveWorktree(task) && !canStop;
   const terminal = isTerminalTaskStatus(task.status);
-  const basePath = task.worktree?.worktreePath ?? task.effectiveCwd;
+  const basePath = resolveTaskFileBasePath(task);
   const changed = task.diffSummary?.changedFiles ?? [];
+  const fileListKey = taskFileListKey(task.taskId);
   const recentTools = task.toolActivities.slice(-5);
   const chevron = expanded ? '▾' : '▸';
   const promptSingleLine = task.prompt.replace(/\s+/g, ' ').trim();
@@ -1593,17 +2178,13 @@ export function renderTaskCard(
 
       ${
         changed.length > 0
-          ? `<div>
-              <div class="ac-label" style="margin-bottom:4px;">变更文件 (${changed.length})：</div>
-              <div class="ac-files">
-                ${changed
-                  .slice(0, 12)
-                  .map(
-                    (f) => `<button class="ac-file-chip" data-action="open-file" data-path="${escapeHtml(`${basePath.replace(/[\\/]$/, '')}/${f.path}`)}" title="打开文件">${escapeHtml(f.status[0]?.toUpperCase() ?? 'M')} ${escapeHtml(f.path)}</button>`,
-                  )
-                  .join('')}
-              </div>
-            </div>`
+          ? renderChangedFilesSection({
+              files: changed,
+              basePath,
+              taskId: task.taskId,
+              listKey: fileListKey,
+              expanded: options.expandedFileListKeys?.has(fileListKey) ?? false,
+            })
           : ''
       }
 

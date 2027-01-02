@@ -14,6 +14,7 @@ import type {
   ManageWorktreeResult,
   MergeTaskOptions,
   PermissionTier,
+  TaskDiffSnapshot,
   TaskRecord,
   WorktreeDispatchOptions,
   WorktreeInfo,
@@ -25,8 +26,10 @@ import type {
   WorktreeSyncMode,
   WorktreeSyncResult,
 } from '../../shared/types.js';
+import { formatDiffStatSummary } from '../../shared/diff-stat.js';
 import { DEFAULT_AUTO_PRUNE_HOURS, resolveWorktreeConfig } from './worktree-config.js';
 import {
+  captureWorktreeDiffData,
   createWorktree,
   detectGitContext,
   inspectWorktreeDiff,
@@ -46,12 +49,14 @@ import {
   runGitBuffer,
   runGitWithStdin,
   toPosixRelPath,
+  unquoteGitPath,
 } from './worktree-git.js';
 import {
   mergeWorktree,
   type MergeWorktreeOptions,
   type MergeWorktreeResult,
 } from './worktree-merge.js';
+import { TASK_DIFF_SNAPSHOT_SCHEMA_VERSION } from '../tasks/task-store.js';
 
 export interface WorktreeServiceHost {
   readonly worktreeBaseDir: string;
@@ -63,6 +68,13 @@ export interface WorktreeServiceHost {
     updater: (record: TaskRecord) => void,
   ): void;
   saveTasks(): Promise<void>;
+  saveTaskDiffSnapshot?(
+    taskId: string,
+    snapshot: TaskDiffSnapshot,
+    options?: { mergeExisting?: boolean },
+  ): Promise<void>;
+  loadTaskDiffSnapshot?(taskId: string): Promise<TaskDiffSnapshot | undefined>;
+  hasTaskDiffSnapshot?(taskId: string): boolean;
 }
 
 export type DispatchWorktreePreparation =
@@ -91,6 +103,59 @@ interface GitRegisteredWorktree {
 
 function isTaskActive(task: TaskRecord): boolean {
   return task.status === 'running' || task.status === 'waiting_approval';
+}
+
+function normalizeDiffRequestFile(file: string | undefined): string | undefined {
+  if (!file) return undefined;
+  let normalized = file.replace(/\\/g, '/');
+  while (normalized.startsWith('./')) {
+    normalized = normalized.slice(2);
+  }
+  return normalized.length > 0 ? normalized : undefined;
+}
+
+function truncateDiffPreviewText(
+  text: string,
+  maxChars: number,
+): { text: string; truncated: boolean } {
+  if (text.length > maxChars) {
+    return {
+      text: `${text.slice(0, maxChars)}\n... [diff truncated at ${maxChars} chars]`,
+      truncated: true,
+    };
+  }
+  return { text, truncated: false };
+}
+
+function filterChangedFilesForFile(
+  changedFiles: ChangedFileEntry[],
+  requestedFile: string | undefined,
+): ChangedFileEntry[] {
+  if (!requestedFile) return changedFiles;
+  return changedFiles.filter(
+    (entry) => normalizeDiffRequestFile(entry.path) === requestedFile,
+  );
+}
+
+function extractFileStatText(statText: string, requestedFile: string | undefined): string {
+  if (!requestedFile) return statText;
+  const matched: string[] = [];
+  for (const line of statText.split(/\r?\n/)) {
+    const pipeIdx = line.indexOf('|');
+    if (pipeIdx < 0) continue;
+    const pathPart = normalizeDiffRequestFile(line.slice(0, pipeIdx).trim());
+    if (pathPart === requestedFile) {
+      matched.push(line);
+    }
+  }
+  return matched.length > 0 ? matched.join('\n') : statText;
+}
+
+function hasSnapshotTruncationMarker(diffText: string): boolean {
+  return (
+    diffText.includes('persisted diff snapshot size cap reached') ||
+    diffText.includes('persisted snapshot per-file capture limit')
+  );
 }
 
 function resolveReuseEffectiveCwd(
@@ -371,18 +436,212 @@ export class WorktreeService {
     task: TaskRecord,
     options?: { file?: string; maxChars?: number },
   ): Promise<DiffSummary> {
-    const targetDir =
-      task.worktree && existsSync(task.worktree.worktreePath)
-        ? task.worktree.worktreePath
-        : task.effectiveCwd;
+    const maxChars = options?.maxChars ?? 60000;
+    const timeoutMs = this.getGitTimeoutMs();
+    const normalizedRequestedFile = normalizeDiffRequestFile(options?.file);
 
-    return await inspectWorktreeDiff(targetDir, {
-      baseSha: task.worktree?.baseSha,
-      baselineSha: task.worktree?.baselineSha,
-      file: options?.file,
-      maxChars: options?.maxChars ?? 60000,
-      timeoutMs: this.getGitTimeoutMs(),
-    });
+    // Tier 1: live worktree (or direct workspace for non-worktree tasks).
+    if (task.worktree?.worktreePath && existsSync(task.worktree.worktreePath)) {
+      try {
+        return await inspectWorktreeDiff(task.worktree.worktreePath, {
+          baseSha: task.worktree.baseSha,
+          baselineSha: task.worktree.baselineSha,
+          file: normalizedRequestedFile,
+          maxChars,
+          timeoutMs,
+        });
+      } catch {
+        // Fall through to persisted snapshot / commit replay / summary tiers.
+      }
+    } else if (!task.worktree && task.effectiveCwd && existsSync(task.effectiveCwd)) {
+      try {
+        return await inspectWorktreeDiff(task.effectiveCwd, {
+          file: normalizedRequestedFile,
+          maxChars,
+          timeoutMs,
+        });
+      } catch {
+        // Fall through to snapshot / summary tiers.
+      }
+    }
+
+    // Tier 2: persisted pre-merge diff snapshot (tasks/diffs/<taskId>.json).
+    let snapshot: TaskDiffSnapshot | undefined;
+    if (this.host.loadTaskDiffSnapshot) {
+      snapshot = await this.host.loadTaskDiffSnapshot(task.taskId).catch(() => undefined);
+    }
+    if (snapshot) {
+      const fromSnapshot = this.inspectDiffFromSnapshot(snapshot, options, maxChars);
+      if (fromSnapshot) return fromSnapshot;
+    }
+
+    // Tier 3: replay from the merge/squash/keep_branch commit recorded on WorktreeInfo.
+    const fromCommit = await this.inspectDiffFromCommitReplay(task, options, maxChars);
+    if (fromCommit) return fromCommit;
+
+    // Tier 4: graceful task.diffSummary fallback (never throws).
+    return this.inspectDiffFromSummary(task, options, maxChars);
+  }
+
+  private inspectDiffFromSnapshot(
+    snapshot: TaskDiffSnapshot,
+    options: { file?: string; maxChars?: number } | undefined,
+    maxChars: number,
+  ): DiffSummary | undefined {
+    const requestedFile = normalizeDiffRequestFile(options?.file);
+    const fileDiffs = snapshot.fileDiffs ?? {};
+
+    if (requestedFile) {
+      const matchedKey = Object.keys(fileDiffs).find(
+        (key) => normalizeDiffRequestFile(key) === requestedFile,
+      );
+      if (matchedKey === undefined) return undefined;
+      const rawDiff = fileDiffs[matchedKey] ?? '';
+      const { text, truncated } = truncateDiffPreviewText(rawDiff, maxChars);
+      const filteredFiles = filterChangedFilesForFile(snapshot.changedFiles, requestedFile);
+      return {
+        changedFiles:
+          filteredFiles.length > 0
+            ? filteredFiles.map((entry) => ({ ...entry }))
+            : snapshot.changedFiles.map((entry) => ({ ...entry })),
+        statText: extractFileStatText(snapshot.statText, requestedFile),
+        diffPreview: text,
+        truncated: truncated || hasSnapshotTruncationMarker(rawDiff),
+      };
+    }
+
+    const parts: string[] = [];
+    const seenKeys = new Set<string>();
+    for (const entry of snapshot.changedFiles) {
+      const key = normalizeDiffRequestFile(entry.path);
+      if (!key || seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      const diff = fileDiffs[key];
+      if (diff !== undefined) parts.push(diff);
+    }
+    for (const [rawKey, diff] of Object.entries(fileDiffs)) {
+      const key = normalizeDiffRequestFile(rawKey);
+      if (!key || seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      parts.push(diff);
+    }
+    const { text, truncated } = truncateDiffPreviewText(parts.join('\n\n'), maxChars);
+    return {
+      changedFiles: snapshot.changedFiles.map((entry) => ({ ...entry })),
+      statText: snapshot.statText,
+      diffPreview: text,
+      truncated: truncated || snapshot.truncated === true,
+    };
+  }
+
+  private async inspectDiffFromCommitReplay(
+    task: TaskRecord,
+    options: { file?: string; maxChars?: number } | undefined,
+    maxChars: number,
+  ): Promise<DiffSummary | undefined> {
+    const worktree = task.worktree;
+    if (!worktree?.repoRoot || !worktree.mergeCommitSha) return undefined;
+    if (!existsSync(worktree.repoRoot)) return undefined;
+
+    const timeoutMs = this.getGitTimeoutMs();
+    const requestedFile = normalizeDiffRequestFile(options?.file);
+    const fileArgs = requestedFile ? ['--', requestedFile] : [];
+    const sha = worktree.mergeCommitSha;
+    const parentSpec = `${sha}^1`;
+
+    let parentExists = false;
+    try {
+      await runGit(
+        ['rev-parse', '--verify', '--quiet', `${parentSpec}^{commit}`],
+        worktree.repoRoot,
+        { timeoutMs },
+      );
+      parentExists = true;
+    } catch {
+      parentExists = false;
+    }
+
+    try {
+      const nameStatusArgs = parentExists
+        ? ['diff', '--name-status', parentSpec, sha, ...fileArgs]
+        : ['show', '--name-status', '--format=', sha, ...fileArgs];
+      const statArgs = parentExists
+        ? ['diff', '--stat', parentSpec, sha, ...fileArgs]
+        : ['show', '--stat', '--format=', sha, ...fileArgs];
+      const diffArgs = parentExists
+        ? ['diff', parentSpec, sha, ...fileArgs]
+        : ['show', '--patch', '--format=', sha, ...fileArgs];
+
+      const [{ stdout: nameStatusOut }, { stdout: statOut }, { stdout: diffOut }] =
+        await Promise.all([
+          runGit(nameStatusArgs, worktree.repoRoot, { timeoutMs }),
+          runGit(statArgs, worktree.repoRoot, { timeoutMs }),
+          runGit(diffArgs, worktree.repoRoot, { timeoutMs }),
+        ]);
+
+      const changedFiles: ChangedFileEntry[] = [];
+      const seenPaths = new Set<string>();
+      for (const line of nameStatusOut.split(/\r?\n/)) {
+        if (!line.trim()) continue;
+        const parts = line.split('\t');
+        if (parts.length < 2) continue;
+        const code = parts[0]?.[0] ?? 'M';
+        const filePath = normalizeDiffRequestFile(
+          unquoteGitPath(parts[parts.length - 1] ?? ''),
+        );
+        if (!filePath || seenPaths.has(filePath)) continue;
+        seenPaths.add(filePath);
+        changedFiles.push({
+          path: filePath,
+          status:
+            code === 'A'
+              ? 'added'
+              : code === 'D'
+                ? 'deleted'
+                : code === 'R'
+                  ? 'renamed'
+                  : code === 'M'
+                    ? 'modified'
+                    : 'unknown',
+        });
+      }
+
+      const { text, truncated } = truncateDiffPreviewText(diffOut, maxChars);
+      const statText =
+        statOut.trim() ||
+        (changedFiles.length === 0 ? 'No changes.' : `${changedFiles.length} file(s) changed`);
+      return {
+        changedFiles: requestedFile
+          ? filterChangedFilesForFile(changedFiles, requestedFile)
+          : changedFiles,
+        statText,
+        diffPreview: text,
+        truncated,
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
+  private inspectDiffFromSummary(
+    task: TaskRecord,
+    options: { file?: string; maxChars?: number } | undefined,
+    maxChars: number,
+  ): DiffSummary {
+    const requestedFile = normalizeDiffRequestFile(options?.file);
+    const summary = task.diffSummary;
+    if (!summary) {
+      return { changedFiles: [], statText: 'No changes.', diffPreview: '', truncated: false };
+    }
+    const { text, truncated } = truncateDiffPreviewText(summary.diffPreview ?? '', maxChars);
+    return {
+      changedFiles: filterChangedFilesForFile(summary.changedFiles ?? [], requestedFile).map(
+        (entry) => ({ ...entry }),
+      ),
+      statText: extractFileStatText(summary.statText ?? '', requestedFile),
+      diffPreview: text,
+      truncated: truncated || summary.truncated === true,
+    };
   }
 
   async mergeTask(
@@ -396,10 +655,13 @@ export class WorktreeService {
     }
 
     if (task.worktreeState === 'merged') {
+      const alreadyFiles = task.diffSummary?.changedFiles ?? [];
+      const diffStat = formatDiffStatSummary(alreadyFiles, task.diffSummary?.statText);
       return {
         ok: true,
         merged: true,
-        changedFiles: task.diffSummary?.changedFiles ?? [],
+        changedFiles: alreadyFiles,
+        ...(diffStat ? { diffStat } : {}),
         mergedFiles: task.worktree.mergedFiles,
         note: 'Task worktree was already merged.',
       };
@@ -417,20 +679,75 @@ export class WorktreeService {
         ? { strategy: strategyOrOptions }
         : { ...(strategyOrOptions ?? {}) };
 
+    // Capture the complete pre-merge diff snapshot while the worktree still exists.
+    let snapshotSaved = false;
+    let capturedStatText: string | undefined;
+    if (existsSync(task.worktree.worktreePath)) {
+      try {
+        const captured = await captureWorktreeDiffData(task.worktree.worktreePath, {
+          baseSha: task.worktree.baseSha,
+          baselineSha: task.worktree.baselineSha ?? task.worktree.baseSha,
+          timeoutMs: this.getGitTimeoutMs(),
+        });
+        capturedStatText = captured.statText;
+        if (this.host.saveTaskDiffSnapshot) {
+          await this.host.saveTaskDiffSnapshot(
+            task.taskId,
+            {
+              schemaVersion: TASK_DIFF_SNAPSHOT_SCHEMA_VERSION,
+              taskId: task.taskId,
+              capturedAt: Date.now(),
+              changedFiles: captured.changedFiles,
+              statText: captured.statText,
+              fileDiffs: captured.fileDiffs,
+              ...(captured.truncated ? { truncated: true } : {}),
+            },
+            {
+              mergeExisting:
+                (normalizedOpts.files?.length ?? 0) > 0 ||
+                (task.worktree.mergedFiles?.length ?? 0) > 0,
+            },
+          );
+          snapshotSaved = true;
+        }
+      } catch {
+        snapshotSaved = false;
+      }
+    }
+
     const res = await mergeWorktree(task.worktree, {
       ...normalizedOpts,
       timeoutMs: this.getGitTimeoutMs(),
     });
+    const diffStat = formatDiffStatSummary(
+      res.changedFiles,
+      capturedStatText ?? task.diffSummary?.statText,
+    );
+    if (diffStat) res.diffStat = diffStat;
 
     const wtPath = task.worktree.worktreePath;
     if (res.ok && res.merged) {
       const nextState: NonNullable<TaskRecord['worktreeState']> = res.worktreeKept
         ? 'active'
         : 'merged';
+      const mergedAt = Date.now();
+      const mergeStrategy = res.strategy ?? normalizedOpts.strategy ?? 'apply';
       this.host.updateWorktreeAcrossTasks(wtPath, (rec) => {
         rec.worktreeState = nextState;
-        if (rec.worktree && res.mergedFiles) {
-          rec.worktree.mergedFiles = [...res.mergedFiles];
+        if (rec.worktree) {
+          if (res.mergedFiles) {
+            rec.worktree.mergedFiles = [...res.mergedFiles];
+          }
+          rec.worktree.mergeStrategy = mergeStrategy;
+          if (res.commitSha) {
+            rec.worktree.mergeCommitSha = res.commitSha;
+          } else {
+            delete rec.worktree.mergeCommitSha;
+          }
+          rec.worktree.mergedAt = mergedAt;
+          if (snapshotSaved) {
+            rec.worktree.hasPersistedDiffSnapshot = true;
+          }
         }
       });
     } else if (res.conflict) {

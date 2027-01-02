@@ -11,12 +11,14 @@ import { McpServer, type RegisteredTool } from '@modelcontextprotocol/sdk/server
 import { z } from 'zod';
 import type {
   AgentQuotaStatus,
+  ChangedFileEntry,
   DiffSummary,
   ManageWorktreeResult,
   TaskRecord,
   ToolProfile,
   UsageDashboardSummary,
 } from '../../shared/types.js';
+import { formatDiffStatSummary } from '../../shared/diff-stat.js';
 import { APP_VERSION } from '../../shared/version.js';
 import { isTransientProbeTimeoutError } from '../adapters/acp-adapter.js';
 import type { AdapterRegistry } from '../adapters/registry.js';
@@ -212,6 +214,10 @@ function compactTaskForModel(
     task.outputText.length > maxOutputChars
       ? `${task.outputText.slice(0, maxOutputChars)}\n... [output truncated (${maxOutputChars}/${outputTotalChars} chars); inspect full output/diff in Agent Commander panel via open_commander_panel]`
       : task.outputText;
+  const diffStat = task.diffSummary
+    ? formatDiffStatSummary(task.diffSummary.changedFiles, task.diffSummary.statText) ??
+      task.diffSummary.statText
+    : undefined;
   return {
     taskId: task.taskId,
     sessionId: task.sessionId,
@@ -305,7 +311,7 @@ function compactTaskForModel(
         }
       : {}),
     changedFiles: task.diffSummary?.changedFiles,
-    diffStat: task.diffSummary?.statText,
+    diffStat,
     usage: task.usage,
     metrics: task.metrics,
     durationMs: (task.completedAt ?? Date.now()) - task.createdAt,
@@ -408,6 +414,18 @@ function formatUsageSummaryText(summary: UsageDashboardSummary): string {
     }),
   ];
   return lines.join('\n');
+}
+
+const CHANGED_FILES_TEXT_LIMIT = 30;
+
+function formatChangedFilesText(changedFiles: readonly ChangedFileEntry[]): string {
+  const shown = changedFiles
+    .slice(0, CHANGED_FILES_TEXT_LIMIT)
+    .map((file) => `${file.status}:${file.path}`)
+    .join(', ');
+  const hiddenCount = changedFiles.length - CHANGED_FILES_TEXT_LIMIT;
+  const moreSuffix = hiddenCount > 0 ? `, ... (+${hiddenCount} more)` : '';
+  return `Changed files (${changedFiles.length}): ${shown}${moreSuffix}`;
 }
 
 function summarizeTaskText(
@@ -521,11 +539,13 @@ function summarizeTaskText(
       }
     }
     if (task.diffSummary && task.diffSummary.changedFiles.length > 0) {
-      lines.push(
-        `Changed files (${task.diffSummary.changedFiles.length}): ${task.diffSummary.changedFiles
-          .map((f) => `${f.status}:${f.path}`)
-          .join(', ')}`,
-      );
+      lines.push(formatChangedFilesText(task.diffSummary.changedFiles));
+    }
+    const failedDiffStat = task.diffSummary
+      ? formatDiffStatSummary(task.diffSummary.changedFiles, task.diffSummary.statText)
+      : undefined;
+    if (failedDiffStat) {
+      lines.push(`DiffStat: ${failedDiffStat}`);
     }
     if (task.outputText) {
       const previewLimit = 1200;
@@ -549,14 +569,14 @@ function summarizeTaskText(
   }
   const filesInfo =
     task.diffSummary && task.diffSummary.changedFiles.length > 0
-      ? `\nChanged files (${task.diffSummary.changedFiles.length}): ${task.diffSummary.changedFiles
-          .map((f) => `${f.status}:${f.path}`)
-          .join(', ')}`
+      ? `\n${formatChangedFilesText(task.diffSummary.changedFiles)}`
       : '';
   const totalChars = task.outputTextLength ?? task.outputText.length;
   const truncated = task.outputText.length > maxOutputChars || Boolean(task.outputTextTruncated);
-  const diffStatBlock =
-    truncated && task.diffSummary?.statText ? `\nDiffStat:\n${task.diffSummary.statText}` : '';
+  const diffStat = task.diffSummary
+    ? formatDiffStatSummary(task.diffSummary.changedFiles, task.diffSummary.statText)
+    : undefined;
+  const diffStatBlock = diffStat ? `\nDiffStat: ${diffStat}` : '';
   const body = task.outputText
     ? truncated
       ? `\n\n${task.outputText.slice(0, maxOutputChars)}\n... [output truncated (${Math.min(task.outputText.length, maxOutputChars)}/${totalChars} chars); open Agent Commander panel via open_commander_panel to inspect full output/diff]`
@@ -598,7 +618,7 @@ function formatDiffResultForModel(
       taskId: res.taskId,
       ...(res.worktree ? { worktree: res.worktree } : {}),
       diff,
-      diffStat: diff.statText,
+      diffStat: formatDiffStatSummary(diff.changedFiles, diff.statText) ?? diff.statText,
       truncated,
       ...(panelHint ? { panelHint } : {}),
     },
@@ -1395,9 +1415,10 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
           res.conflictFiles && res.conflictFiles.length > 0
             ? ` Conflict files: ${res.conflictFiles.join(', ')}.`
             : '';
+        const diffStatSuffix = res.diffStat ? ` DiffStat: ${res.diffStat}.` : '';
         const summary = res.merged
-          ? `Merged task ${args.taskId} (${res.changedFiles.length} file(s)). ${res.note ?? ''}`
-          : `Merge blocked for task ${args.taskId}: ${res.error ?? 'conflict'}${conflictSuffix}`;
+          ? `Merged task ${args.taskId} (${res.changedFiles.length} file(s)).${diffStatSuffix} ${res.note ?? ''}`
+          : `Merge blocked for task ${args.taskId}: ${res.error ?? 'conflict'}${conflictSuffix}${diffStatSuffix}`;
         return {
           content: [{ type: 'text', text: summary }],
           structuredContent: {
@@ -1462,9 +1483,10 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
           res.conflictFiles && res.conflictFiles.length > 0
             ? ` Conflict files: ${res.conflictFiles.join(', ')}.`
             : '';
+        const diffStatSuffix = res.diffStat ? ` DiffStat: ${res.diffStat}.` : '';
         const summary = res.merged
-          ? `Merged task ${args.taskId} (${res.changedFiles.length} file(s)). ${res.note ?? ''}`
-          : `Merge blocked for task ${args.taskId}: ${res.error ?? 'conflict'}${conflictSuffix}`;
+          ? `Merged task ${args.taskId} (${res.changedFiles.length} file(s)).${diffStatSuffix} ${res.note ?? ''}`
+          : `Merge blocked for task ${args.taskId}: ${res.error ?? 'conflict'}${conflictSuffix}${diffStatSuffix}`;
         return {
           content: [{ type: 'text', text: summary }],
           structuredContent: {
@@ -1846,7 +1868,14 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
         backgroundProbe: true,
       });
       return {
-        content: [{ type: 'text', text: mergeResult.merged ? 'Merged' : mergeResult.error ?? 'Failed' }],
+        content: [
+          {
+            type: 'text',
+            text: mergeResult.merged
+              ? `Merged${mergeResult.diffStat ? ` (DiffStat: ${mergeResult.diffStat})` : ''}`
+              : mergeResult.error ?? 'Failed',
+          },
+        ],
         structuredContent: {
           mergeResult,
           state,

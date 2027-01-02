@@ -1,11 +1,13 @@
-import { existsSync } from 'node:fs';
+import { existsSync, unlinkSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { appendFile, mkdir, readFile, rm, unlink, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, readdir, readFile, rm, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type {
+  ChangedFileEntry,
   HostHandoff,
   TaskArchiveEntry,
   TaskArtifact,
+  TaskDiffSnapshot,
   TaskDetailFile,
   TaskIndexEntry,
   TaskIndexFile,
@@ -20,6 +22,8 @@ import {
 
 export const TASK_INDEX_SCHEMA_VERSION = 1;
 export const TASK_DETAIL_SCHEMA_VERSION = 1;
+export const TASK_DIFF_SNAPSHOT_SCHEMA_VERSION = 1;
+export const MAX_TASK_DIFF_SNAPSHOT_BYTES = 8 * 1024 * 1024;
 export const DEFAULT_MAX_ACTIVE_TASKS = 100;
 export const DEFAULT_MAX_ARCHIVE_ENTRIES = 1000;
 export const DEFAULT_ARCHIVE_RETENTION_DAYS = 30;
@@ -33,6 +37,26 @@ export const MAX_TASK_ARTIFACT_BYTES = 8 * 1024 * 1024;
 export const MAX_ARTIFACTS_PER_TASK = 24;
 const RESTART_TASK_ERROR = 'Plugin server restarted before task completed.';
 const RESTART_HOST_HANDOFF_ERROR = 'Plugin server restarted before host handoff completed.';
+const SNAPSHOT_DIFF_TRUNCATION_MARKER =
+  '\n... [diff truncated: persisted diff snapshot size cap reached]';
+const SNAPSHOT_STAT_TRUNCATION_MARKER =
+  '\n... [stat truncated: persisted diff snapshot size cap reached]';
+const ALLOWED_CHANGED_FILE_STATUSES = new Set<ChangedFileEntry['status']>([
+  'modified',
+  'added',
+  'deleted',
+  'renamed',
+  'untracked',
+  'unknown',
+]);
+
+export type { TaskDiffSnapshot } from '../../shared/types.js';
+
+export type TaskDiffSnapshotInput = Pick<
+  TaskDiffSnapshot,
+  'changedFiles' | 'statText' | 'fileDiffs' | 'truncated'
+> &
+  Partial<Pick<TaskDiffSnapshot, 'schemaVersion' | 'taskId' | 'capturedAt'>>;
 
 const MIME_TO_EXT: Record<string, string> = {
   'image/png': 'png',
@@ -376,12 +400,189 @@ function parseArchiveLines(raw: string): TaskArchiveEntry[] {
   return out;
 }
 
+export function normalizeDiffSnapshotFilePath(filePath: string): string {
+  let normalized = filePath.replace(/\\/g, '/');
+  while (normalized.startsWith('./')) {
+    normalized = normalized.slice(2);
+  }
+  return normalized;
+}
+
+function normalizeSnapshotForStorage(
+  taskId: string,
+  snapshot: TaskDiffSnapshotInput,
+  now: number,
+): TaskDiffSnapshot {
+  const changedFiles: ChangedFileEntry[] = [];
+  const seenPaths = new Set<string>();
+  const rawChangedFiles = Array.isArray(snapshot.changedFiles) ? snapshot.changedFiles : [];
+  for (const entry of rawChangedFiles) {
+    if (!entry || typeof entry.path !== 'string' || entry.path.length === 0) continue;
+    const normalizedPath = normalizeDiffSnapshotFilePath(entry.path);
+    if (!normalizedPath || seenPaths.has(normalizedPath)) continue;
+    seenPaths.add(normalizedPath);
+    changedFiles.push({
+      path: normalizedPath,
+      status: ALLOWED_CHANGED_FILE_STATUSES.has(entry.status) ? entry.status : 'unknown',
+    });
+  }
+  const fileDiffs: Record<string, string> = {};
+  const rawFileDiffs =
+    snapshot.fileDiffs && typeof snapshot.fileDiffs === 'object' && !Array.isArray(snapshot.fileDiffs)
+      ? snapshot.fileDiffs
+      : {};
+  for (const [rawKey, value] of Object.entries(rawFileDiffs)) {
+    if (typeof value !== 'string') continue;
+    const key = normalizeDiffSnapshotFilePath(rawKey);
+    if (!key) continue;
+    fileDiffs[key] = value;
+  }
+  return {
+    schemaVersion: TASK_DIFF_SNAPSHOT_SCHEMA_VERSION,
+    taskId,
+    capturedAt:
+      typeof snapshot.capturedAt === 'number' && Number.isFinite(snapshot.capturedAt)
+        ? snapshot.capturedAt
+        : now,
+    changedFiles,
+    statText: typeof snapshot.statText === 'string' ? snapshot.statText : '',
+    fileDiffs,
+    ...(snapshot.truncated === true ? { truncated: true } : {}),
+  };
+}
+
+function mergeSnapshotWithExisting(
+  existing: TaskDiffSnapshot,
+  incoming: TaskDiffSnapshot,
+): TaskDiffSnapshot {
+  const incomingPaths = new Set(incoming.changedFiles.map((entry) => entry.path));
+  const changedFiles: ChangedFileEntry[] = [...incoming.changedFiles];
+  for (const entry of existing.changedFiles) {
+    if (!incomingPaths.has(entry.path)) changedFiles.push(entry);
+  }
+  const fileDiffs: Record<string, string> = {
+    ...existing.fileDiffs,
+    ...incoming.fileDiffs,
+  };
+  return {
+    schemaVersion: TASK_DIFF_SNAPSHOT_SCHEMA_VERSION,
+    taskId: incoming.taskId,
+    capturedAt: incoming.capturedAt,
+    changedFiles,
+    statText: incoming.statText,
+    fileDiffs,
+    ...(existing.truncated === true || incoming.truncated === true ? { truncated: true } : {}),
+  };
+}
+
+function serializedSnapshotBytes(snapshot: TaskDiffSnapshot): number {
+  return Buffer.byteLength(JSON.stringify(snapshot), 'utf8') + 1;
+}
+
+function enforceSnapshotSizeCap(snapshot: TaskDiffSnapshot): TaskDiffSnapshot {
+  const cap = MAX_TASK_DIFF_SNAPSHOT_BYTES;
+  if (serializedSnapshotBytes(snapshot) <= cap) return snapshot;
+
+  const base: TaskDiffSnapshot = {
+    ...snapshot,
+    changedFiles: snapshot.changedFiles.map((entry) => ({ ...entry })),
+    fileDiffs: {},
+  };
+  let baseSnapshot = base;
+  if (serializedSnapshotBytes(baseSnapshot) > cap) {
+    // Retain as much of statText as fits; changedFiles are kept in full.
+    let lo = 0;
+    let hi = snapshot.statText.length;
+    let bestStatText = '';
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const candidate: TaskDiffSnapshot = {
+        ...base,
+        statText: `${snapshot.statText.slice(0, mid)}${SNAPSHOT_STAT_TRUNCATION_MARKER}`,
+        truncated: true,
+      };
+      if (serializedSnapshotBytes(candidate) <= cap) {
+        bestStatText = candidate.statText;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    baseSnapshot = { ...base, statText: bestStatText, truncated: true };
+  }
+
+  const result: TaskDiffSnapshot = {
+    ...baseSnapshot,
+    fileDiffs: {},
+    ...(snapshot.truncated === true ? { truncated: true } : {}),
+  };
+  if (serializedSnapshotBytes(result) > cap) {
+    return { ...result, fileDiffs: {}, truncated: true };
+  }
+
+  const orderedKeys: string[] = [];
+  const seenKeys = new Set<string>();
+  for (const entry of snapshot.changedFiles) {
+    const key = normalizeDiffSnapshotFilePath(entry.path);
+    if (!seenKeys.has(key) && Object.prototype.hasOwnProperty.call(snapshot.fileDiffs, key)) {
+      seenKeys.add(key);
+      orderedKeys.push(key);
+    }
+  }
+  for (const key of Object.keys(snapshot.fileDiffs)) {
+    if (!seenKeys.has(key)) {
+      seenKeys.add(key);
+      orderedKeys.push(key);
+    }
+  }
+
+  // First pass: keep every complete per-file diff that fits, skipping oversize files
+  // so smaller later files can still be retained.
+  const skippedKeys: string[] = [];
+  for (const key of orderedKeys) {
+    const diff = snapshot.fileDiffs[key];
+    if (typeof diff !== 'string') continue;
+    result.fileDiffs[key] = diff;
+    if (serializedSnapshotBytes(result) > cap) {
+      delete result.fileDiffs[key];
+      skippedKeys.push(key);
+    }
+  }
+
+  if (skippedKeys.length > 0) {
+    result.truncated = true;
+    const key = skippedKeys[0]!;
+    const fullDiff = snapshot.fileDiffs[key] ?? '';
+    let lo = 0;
+    let hi = fullDiff.length;
+    let bestDiff: string | undefined;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      result.fileDiffs[key] = `${fullDiff.slice(0, mid)}${SNAPSHOT_DIFF_TRUNCATION_MARKER}`;
+      if (serializedSnapshotBytes(result) <= cap) {
+        bestDiff = result.fileDiffs[key];
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (bestDiff !== undefined) {
+      result.fileDiffs[key] = bestDiff;
+    } else {
+      delete result.fileDiffs[key];
+    }
+  }
+
+  return result;
+}
+
 export class TaskStore {
   readonly dataDir: string;
   readonly legacyTasksPath: string;
   readonly legacyBackupPath: string;
   readonly indexPath: string;
   readonly tasksDir: string;
+  readonly diffsDir: string;
   readonly artifactsDir: string;
   readonly archiveDir: string;
   readonly archivePath: string;
@@ -396,6 +597,7 @@ export class TaskStore {
     this.legacyBackupPath = path.join(this.dataDir, 'tasks.json.bak');
     this.indexPath = path.join(this.dataDir, 'tasks-index.json');
     this.tasksDir = path.join(this.dataDir, 'tasks');
+    this.diffsDir = path.join(this.tasksDir, 'diffs');
     this.artifactsDir = path.join(this.tasksDir, 'artifacts');
     this.archiveDir = path.join(this.tasksDir, 'archive');
     this.archivePath = path.join(this.archiveDir, 'tasks-archive.jsonl');
@@ -421,6 +623,102 @@ export class TaskStore {
       throw new Error(`Unsafe taskId for artifact path: ${taskId}`);
     }
     return path.join(this.artifactsDir, taskId);
+  }
+
+  diffPath(taskId: string): string {
+    if (!isSafeTaskId(taskId)) {
+      throw new Error(`Unsafe taskId for diff snapshot path: ${taskId}`);
+    }
+    return path.join(this.diffsDir, `${taskId}.json`);
+  }
+
+  hasTaskDiffSnapshot(taskId: string): boolean {
+    if (!isSafeTaskId(taskId)) return false;
+    return existsSync(this.diffPath(taskId));
+  }
+
+  async saveTaskDiffSnapshot(
+    taskId: string,
+    snapshot: TaskDiffSnapshotInput,
+    options?: { mergeExisting?: boolean },
+  ): Promise<void> {
+    if (!isSafeTaskId(taskId)) return;
+    const now = this.now();
+    let normalized = normalizeSnapshotForStorage(taskId, snapshot, now);
+    if (options?.mergeExisting) {
+      const existing = await this.loadTaskDiffSnapshot(taskId);
+      if (existing) {
+        normalized = mergeSnapshotWithExisting(existing, normalized);
+      }
+    }
+    const capped = enforceSnapshotSizeCap(normalized);
+    await atomicWriteJson(this.diffPath(taskId), capped, { pretty: false });
+  }
+
+  async deleteTaskDiffSnapshot(taskId: string): Promise<void> {
+    if (!isSafeTaskId(taskId)) return;
+    await unlink(this.diffPath(taskId)).catch(() => undefined);
+  }
+
+  async loadTaskDiffSnapshot(taskId: string): Promise<TaskDiffSnapshot | undefined> {
+    if (!isSafeTaskId(taskId)) return undefined;
+    const filePath = this.diffPath(taskId);
+    if (!existsSync(filePath)) return undefined;
+    try {
+      const raw = await readFile(filePath, 'utf8');
+      const parsed = JSON.parse(raw) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+      const candidate = parsed as Partial<TaskDiffSnapshot>;
+      const changedFiles: ChangedFileEntry[] = [];
+      for (const entry of Array.isArray(candidate.changedFiles) ? candidate.changedFiles : []) {
+        if (!entry || typeof entry !== 'object') continue;
+        const rawEntry = entry as Partial<ChangedFileEntry>;
+        if (typeof rawEntry.path !== 'string' || rawEntry.path.length === 0) continue;
+        changedFiles.push({
+          path: normalizeDiffSnapshotFilePath(rawEntry.path),
+          status:
+            typeof rawEntry.status === 'string' &&
+            ALLOWED_CHANGED_FILE_STATUSES.has(rawEntry.status as ChangedFileEntry['status'])
+              ? (rawEntry.status as ChangedFileEntry['status'])
+              : 'unknown',
+        });
+      }
+      const fileDiffs: Record<string, string> = {};
+      if (
+        candidate.fileDiffs &&
+        typeof candidate.fileDiffs === 'object' &&
+        !Array.isArray(candidate.fileDiffs)
+      ) {
+        for (const [rawKey, value] of Object.entries(candidate.fileDiffs)) {
+          if (typeof value !== 'string') continue;
+          const key = normalizeDiffSnapshotFilePath(rawKey);
+          if (key) fileDiffs[key] = value;
+        }
+      }
+      const capturedAt =
+        typeof candidate.capturedAt === 'number' && Number.isFinite(candidate.capturedAt)
+          ? candidate.capturedAt
+          : this.now();
+      return {
+        schemaVersion:
+          typeof candidate.schemaVersion === 'number'
+            ? candidate.schemaVersion
+            : TASK_DIFF_SNAPSHOT_SCHEMA_VERSION,
+        taskId,
+        capturedAt,
+        changedFiles,
+        statText: typeof candidate.statText === 'string' ? candidate.statText : '',
+        fileDiffs,
+        ...(candidate.truncated === true ? { truncated: true } : {}),
+      };
+    } catch (error) {
+      process.stderr.write(
+        `[agent-commander] Failed to load task diff snapshot ${taskId}: ${
+          error instanceof Error ? error.message : String(error)
+        }\n`,
+      );
+      return undefined;
+    }
   }
 
   async saveImageArtifact(
@@ -499,13 +797,17 @@ export class TaskStore {
    */
   async load(): Promise<TaskStoreLoadResult> {
     await mkdir(this.dataDir, { recursive: true });
-    const [rootClean, tasksClean, archiveClean] = await Promise.all([
+    const [rootClean, tasksClean, diffsClean, archiveClean] = await Promise.all([
       cleanupOrphanTmpFiles(this.dataDir),
       cleanupOrphanTmpFiles(this.tasksDir),
+      cleanupOrphanTmpFiles(this.diffsDir),
       cleanupOrphanTmpFiles(this.archiveDir),
     ]);
     const orphansCleaned =
-      rootClean.removed.length + tasksClean.removed.length + archiveClean.removed.length;
+      rootClean.removed.length +
+      tasksClean.removed.length +
+      diffsClean.removed.length +
+      archiveClean.removed.length;
 
     const hasIndex = existsSync(this.indexPath);
     const hasLegacy = existsSync(this.legacyTasksPath);
@@ -522,6 +824,7 @@ export class TaskStore {
 
     if (!hasIndex) {
       await this.pruneArchive().catch(() => undefined);
+      await this.sweepOrphanDiffSnapshots(new Set()).catch(() => undefined);
       return {
         entries: [],
         migratedFromLegacy: false,
@@ -590,6 +893,9 @@ export class TaskStore {
       await this.writeIndex(kept);
     }
 
+    await this.sweepOrphanDiffSnapshots(new Set(kept.map((entry) => entry.taskId))).catch(
+      () => undefined,
+    );
     await this.pruneArchive().catch(() => undefined);
 
     return {
@@ -671,14 +977,19 @@ export class TaskStore {
 
     if (input.archivedEntries && input.archivedEntries.length > 0) {
       await this.appendArchiveEntries(input.archivedEntries);
+    }
+
+    // Commit the index before deleting detail/diff files so a crash mid-persist
+    // never leaves the index pointing at already-deleted detail files.
+    await this.writeIndex(input.indexEntries);
+
+    if (input.archivedEntries && input.archivedEntries.length > 0) {
       await this.deleteTaskDetailFiles(input.archivedEntries.map((entry) => entry.taskId));
     }
 
     if (input.deletedTaskIds && input.deletedTaskIds.length > 0) {
       await this.deleteTaskDetailFiles(input.deletedTaskIds);
     }
-
-    await this.writeIndex(input.indexEntries);
   }
 
   partitionRetention<
@@ -773,10 +1084,35 @@ export class TaskStore {
     for (const taskId of taskIds) {
       if (!isSafeTaskId(taskId)) continue;
       await unlink(this.detailPath(taskId)).catch(() => undefined);
+      try {
+        unlinkSync(this.diffPath(taskId));
+      } catch {
+        // Snapshot may not exist for tasks without worktree changes.
+      }
       await rm(this.taskArtifactsDir(taskId), { recursive: true, force: true }).catch(
         () => undefined,
       );
     }
+  }
+
+  private async sweepOrphanDiffSnapshots(retainedTaskIds: Set<string>): Promise<number> {
+    if (!existsSync(this.diffsDir)) return 0;
+    let entries;
+    try {
+      entries = await readdir(this.diffsDir, { withFileTypes: true });
+    } catch {
+      return 0;
+    }
+    let removed = 0;
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      if (!entry.name.endsWith('.json')) continue;
+      const taskId = entry.name.slice(0, -'.json'.length);
+      if (!taskId || retainedTaskIds.has(taskId)) continue;
+      await unlink(path.join(this.diffsDir, entry.name)).catch(() => undefined);
+      removed += 1;
+    }
+    return removed;
   }
 
   private async backupLegacyTasksFile(): Promise<string> {
@@ -866,6 +1202,9 @@ export class TaskStore {
 
     // 4. Safely back up legacy tasks.json -> tasks.json.bak ONLY after index + details succeed.
     const backupPath = await this.backupLegacyTasksFile();
+    await this.sweepOrphanDiffSnapshots(new Set(kept.map((rec) => rec.taskId))).catch(
+      () => undefined,
+    );
 
     return {
       entries: indexEntries,

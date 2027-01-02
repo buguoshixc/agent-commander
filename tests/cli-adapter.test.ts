@@ -717,6 +717,42 @@ console.log(JSON.stringify({ type: 'final', sessionId, text: 'Final: ' + stdinTe
     expect(res2.outputText).toBe('Final: round 2');
   });
 
+  it('handles a child process that exits immediately without reading a large stdin prompt (no EPIPE crash)', async () => {
+    const dir = await makeTempDir();
+    const adapter = new CliAdapter({
+      id: 'mock-exit-early',
+      name: 'Mock Exit Early CLI',
+      protocol: 'cli',
+      command: process.execPath,
+      args: ['-e', 'process.exit(1)'],
+      enabled: true,
+      cliOptions: {
+        promptVia: 'stdin',
+        argsTemplate: [],
+        outputFormat: 'text',
+      },
+    });
+
+    const uncaught: unknown[] = [];
+    const onUncaughtException = (error: unknown): void => {
+      uncaught.push(error);
+    };
+    process.on('uncaughtException', onUncaughtException);
+    try {
+      await expect(
+        adapter.runTurn(
+          { cwd: dir, prompt: 'x'.repeat(256 * 1024) },
+          { onPermissionRequest: async () => 'allow' },
+        ),
+      ).rejects.toThrow(/exited with code 1/);
+      // Allow any pending stdin pipe error event to surface before asserting.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    } finally {
+      process.off('uncaughtException', onUncaughtException);
+    }
+    expect(uncaught).toEqual([]);
+  });
+
   it('executes plain text CLI via argument template and handles cancellation', async () => {
     const dir = await makeTempDir();
     const scriptPath = path.join(dir, 'mock-text-cli.mjs');

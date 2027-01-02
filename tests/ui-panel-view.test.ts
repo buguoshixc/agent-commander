@@ -5,10 +5,13 @@ import { HOST_MODELS } from '../src/shared/host-models.js';
 import type {
   AgentConfig,
   AgentRuntimeInfo,
+  ChangedFileEntry,
   CommanderSettings,
   DashboardState,
+  DiffSummary,
   SchedulingSnapshot,
   TaskRecord,
+  WorktreeInfo,
   WorkflowNode,
   WorkflowRecord,
 } from '../src/shared/types.js';
@@ -19,22 +22,33 @@ import {
   buildQuotaUpdatePayload,
   buildSchedulingUpdatePayload,
   collectFormFields,
+  diffFileCacheKey,
+  focusDiffFileInState,
   formatModelKeyValueMapInput,
   formatModelPatternListInput,
   isAttentionTask,
   isAttentionWorkflow,
+  mergedWorkflowFileListKey,
+  openDiffReviewSession,
   parseModelKeyValueMapInput,
   parseModelPatternListInput,
+  parseUnifiedDiffLines,
+  pruneExpandedFileListKeys,
   renderAgentForm,
   renderAgentsTabView,
   renderBoardToolbar,
+  renderDiffReviewModal,
   renderGroupedModelOptions,
   renderHeaderView,
   renderHostReasoningSelectContent,
   renderModelGovernanceCard,
   renderSchedulingSettingsCard,
   renderTaskCard,
+  renderUnifiedDiffHtml,
   renderWorkflowsSection,
+  resolveTaskFileBasePath,
+  taskFileListKey,
+  workflowNodeFileListKey,
 } from '../src/ui/workflows-view.js';
 
 const NOW = 1_700_000_000_000;
@@ -2026,5 +2040,524 @@ describe('sandboxed panel UX and cache safeguards in main.ts', () => {
     expect(loadSource).toContain('taskDetailCache.set(taskId, sc.task as TaskRecord);');
     expect(loadSource).toContain('while (taskDetailCache.size > MAX_TASK_DETAIL_CACHE_ENTRIES)');
     expect(loadSource).toContain('taskDetailCache.delete(oldestKey);');
+  });
+});
+
+describe('post-merge file chips, large file lists, and file-level Diff reviewer', () => {
+  const makeChangedFiles = (
+    count: number,
+    status: ChangedFileEntry['status'] = 'modified',
+  ): ChangedFileEntry[] =>
+    Array.from({ length: count }, (_value, index) => ({
+      path: `src/file-${String(index + 1).padStart(3, '0')}.ts`,
+      status,
+    }));
+
+  const makeDiffSummary = (overrides: Partial<DiffSummary> = {}): DiffSummary => ({
+    changedFiles: [],
+    statText: '1 file changed, 1 insertion(+)',
+    diffPreview: '',
+    truncated: false,
+    ...overrides,
+  });
+
+  it('resolves task file base paths for active/conflict vs merged/discarded and monorepo subdirectories', () => {
+    const worktree: WorktreeInfo = {
+      repoRoot: '/repo',
+      worktreePath: '/repo/.worktrees/tsk_1',
+      branch: 'ac/tsk_1',
+      baseSha: 'abc',
+      baseBranch: 'main',
+      baseDirty: false,
+      subdirRel: 'packages/app',
+    };
+    expect(
+      resolveTaskFileBasePath(
+        makeTask({
+          taskId: 'tsk_active',
+          effectiveCwd: '/repo/packages/app',
+          worktree,
+          worktreeState: 'active',
+        }),
+      ),
+    ).toBe('/repo/.worktrees/tsk_1');
+    expect(
+      resolveTaskFileBasePath(
+        makeTask({
+          taskId: 'tsk_conflict',
+          effectiveCwd: '/repo/packages/app',
+          worktree,
+          worktreeState: 'conflict',
+        }),
+      ),
+    ).toBe('/repo/.worktrees/tsk_1');
+    // Merged/discarded tasks have deleted worktrees and changedFiles are repo-root relative,
+    // even when task.effectiveCwd points at a monorepo subdirectory.
+    for (const state of ['merged', 'discarded', undefined] as const) {
+      expect(
+        resolveTaskFileBasePath(
+          makeTask({
+            taskId: `tsk_${state ?? 'none'}`,
+            effectiveCwd: '/repo/packages/app',
+            worktree,
+            ...(state ? { worktreeState: state } : {}),
+          }),
+        ),
+      ).toBe('/repo');
+    }
+    expect(
+      resolveTaskFileBasePath(
+        makeTask({ taskId: 'tsk_plain', effectiveCwd: '/workspace/project' }),
+      ),
+    ).toBe('/workspace/project');
+  });
+
+  it('renders active vs merged file chip paths, has no monorepo subdir drift, and routes deleted chips to the Diff modal', () => {
+    const worktree: WorktreeInfo = {
+      repoRoot: '/repo',
+      worktreePath: '/repo/.worktrees/tsk_chip',
+      branch: 'ac/tsk_chip',
+      baseSha: 'abc',
+      baseBranch: 'main',
+      baseDirty: false,
+      subdirRel: 'packages/app',
+    };
+    const changedFiles: ChangedFileEntry[] = [
+      { path: 'packages/app/src/active.ts', status: 'modified' },
+      { path: 'packages/app/src/deleted.ts', status: 'deleted' },
+      { path: 'packages/app/src/renamed.ts', status: 'renamed' },
+      { path: 'packages/app/src/added.ts', status: 'added' },
+      { path: 'packages/app/src/new-untracked.ts', status: 'untracked' },
+    ];
+    const activeTask = makeTask({
+      taskId: 'tsk_chip',
+      status: 'running',
+      completedAt: undefined,
+      effectiveCwd: '/repo/packages/app',
+      worktree,
+      worktreeState: 'active',
+      diffSummary: makeDiffSummary({ changedFiles }),
+    });
+    const activeHtml = renderTaskCard(activeTask, NOW, { expanded: true });
+    expect(activeHtml).toContain(
+      'data-path="/repo/.worktrees/tsk_chip/packages/app/src/active.ts"',
+    );
+    // Deleted chip opens the Diff modal pre-focused on that file instead of openFileInPane.
+    expect(activeHtml).toContain('data-action="view-diff" data-id="tsk_chip" data-file="packages/app/src/deleted.ts"');
+    expect(activeHtml).not.toContain(
+      'data-path="/repo/.worktrees/tsk_chip/packages/app/src/deleted.ts"',
+    );
+    expect(activeHtml).toContain('data-path="/repo/.worktrees/tsk_chip/packages/app/src/added.ts"');
+    expect(activeHtml).toContain('>?</span> packages/app/src/new-untracked.ts');
+    expect(activeHtml).toContain('>R</span> packages/app/src/renamed.ts');
+
+    const mergedTask = makeTask({
+      taskId: 'tsk_chip',
+      status: 'completed',
+      effectiveCwd: '/repo/packages/app',
+      worktree,
+      worktreeState: 'merged',
+      diffSummary: makeDiffSummary({ changedFiles }),
+    });
+    const mergedHtml = renderTaskCard(mergedTask, NOW, { expanded: true });
+    expect(mergedHtml).toContain('data-path="/repo/packages/app/src/active.ts"');
+    expect(mergedHtml).not.toContain('/repo/.worktrees/tsk_chip/packages/app/src/active.ts');
+    expect(mergedHtml).not.toContain('/repo/packages/app/packages/app/src/active.ts');
+  });
+
+  it('collapses 70+ changed files to 12 chips, expands/collapses via toggle state, and prunes deleted keys', () => {
+    const files = makeChangedFiles(70);
+    const task = makeTask({
+      taskId: 'tsk_many',
+      status: 'completed',
+      diffSummary: makeDiffSummary({ changedFiles: files }),
+    });
+    const collapsed = renderTaskCard(task, NOW, { expanded: true });
+    expect(collapsed).toContain('data-action="toggle-file-list"');
+    expect(collapsed).toContain('data-file-list-key="task:tsk_many"');
+    expect(collapsed).toContain('展开全部 (70)');
+    expect(collapsed).not.toContain('收起');
+    expect(collapsed.match(/class="ac-file-chip"/g)).toHaveLength(12);
+    expect(collapsed).toContain('src/file-012.ts');
+    expect(collapsed).not.toContain('src/file-013.ts');
+
+    const expandedKeys = new Set<string>([taskFileListKey('tsk_many')]);
+    const expanded = renderTaskCard(task, NOW, {
+      expanded: true,
+      expandedFileListKeys: expandedKeys,
+    });
+    expect(expanded).toContain('收起');
+    expect(expanded).not.toContain('展开全部 (70)');
+    expect(expanded.match(/class="ac-file-chip"/g)).toHaveLength(70);
+    expect(expanded).toContain('src/file-070.ts');
+
+    // Re-render with updated task data and the same expansion set keeps the list expanded.
+    const rerendered = renderTaskCard({ ...task, updatedAt: task.updatedAt + 1000 }, NOW, {
+      expanded: true,
+      expandedFileListKeys: expandedKeys,
+    });
+    expect(rerendered).toContain('收起');
+    expect(rerendered.match(/class="ac-file-chip"/g)).toHaveLength(70);
+
+    const workflow = makeWorkflow({
+      workflowId: 'wf_many',
+      status: 'completed',
+      mergeState: 'merged',
+      mergedChangedFiles: files,
+      nodes: [
+        makeNode({
+          nodeId: 'n1',
+          status: 'completed',
+          taskId: 'tsk_many',
+          worktree: {
+            repoRoot: '/repo',
+            worktreePath: '/repo/.worktrees/n1-deleted',
+            branch: 'ac/n1',
+            baseSha: 'abc',
+            baseBranch: 'main',
+            baseDirty: false,
+          },
+          worktreeState: 'merged',
+          diffSummary: makeDiffSummary({ changedFiles: files }),
+        }),
+      ],
+    });
+    const mergedCollapsed = renderWorkflowsSection([workflow], [task], NOW, {
+      busyAction: false,
+      expandedWorkflowIds: new Set(['wf_many']),
+    });
+    expect(mergedCollapsed).toContain(
+      `data-file-list-key="${mergedWorkflowFileListKey('wf_many')}"`,
+    );
+    expect(mergedCollapsed).toContain('展开全部 (70)');
+    expect(mergedCollapsed).toContain('data-path="/repo/src/file-001.ts"');
+    expect(mergedCollapsed).not.toContain('/repo/.worktrees/n1-deleted/src/file-001.ts');
+
+    const mergedExpanded = renderWorkflowsSection([workflow], [task], NOW, {
+      busyAction: false,
+      expandedWorkflowIds: new Set(['wf_many']),
+      expandedFileListKeys: new Set([mergedWorkflowFileListKey('wf_many')]),
+    });
+    expect(mergedExpanded).toContain(`data-file-list-key="${mergedWorkflowFileListKey('wf_many')}"`);
+    expect(mergedExpanded).toContain('收起');
+
+    const nodeDrawer = renderWorkflowsSection([workflow], [task], NOW, {
+      busyAction: false,
+      expandedWorkflowIds: new Set(['wf_many']),
+      selectedNode: { workflowId: 'wf_many', nodeId: 'n1' },
+    });
+    expect(nodeDrawer).toContain('data-file-list-key="wf-node:wf_many:n1"');
+    expect(nodeDrawer).toContain('展开全部 (70)');
+    const nodeExpanded = renderWorkflowsSection([workflow], [task], NOW, {
+      busyAction: false,
+      expandedWorkflowIds: new Set(['wf_many']),
+      selectedNode: { workflowId: 'wf_many', nodeId: 'n1' },
+      expandedFileListKeys: new Set([workflowNodeFileListKey('wf_many', 'n1')]),
+    });
+    expect(nodeExpanded).toContain('data-file-list-key="wf-node:wf_many:n1"');
+    expect(nodeExpanded.match(/class="ac-file-chip"/g)?.length ?? 0).toBeGreaterThanOrEqual(70);
+
+    const pruneKeys = new Set<string>([
+      'task:tsk_many',
+      'task:tsk_keep',
+      'wf-node:wf_many:n1',
+      'wf-node:wf_keep:n1',
+      'wf-merged:wf_many',
+      'wf-merged:wf_keep',
+    ]);
+    pruneExpandedFileListKeys(pruneKeys, ['tsk_many'], ['wf_many']);
+    expect([...pruneKeys].sort()).toEqual(['task:tsk_keep', 'wf-merged:wf_keep', 'wf-node:wf_keep:n1']);
+  });
+
+  it('wires expandedFileListKeys/toggle-file-list and fileDiffCache in main.ts', () => {
+    const mainSource = readFileSync(resolve('src/ui/main.ts'), 'utf8');
+    expect(mainSource).toContain('const expandedFileListKeys = new Set<string>();');
+    expect(mainSource).toContain("if (action === 'toggle-file-list')");
+    expect(mainSource).toContain('target.dataset.fileListKey');
+    expect(mainSource).toContain('pruneExpandedFileListKeys(');
+    expect(mainSource).toContain('const fileDiffCache = new Map<string, DiffSummary>();');
+    expect(mainSource).toContain('openDiffReviewSession(');
+    expect(mainSource).toContain('focusDiffFileInState(');
+    expect(mainSource).toContain('renderDiffReviewModal(');
+    expect(mainSource).toContain("callServer('app_get_task_diff'");
+    expect(mainSource).toContain('target.dataset.file');
+    expect(mainSource).toContain("el.id === 'diff-file-filter'");
+  });
+
+  it('renders the split Diff reviewer with status badges, filter, open-file button, and scroll preservation', () => {
+    const files: ChangedFileEntry[] = [
+      { path: 'src/modified.ts', status: 'modified' },
+      { path: 'src/added.ts', status: 'added' },
+      { path: 'src/deleted.ts', status: 'deleted' },
+      { path: 'src/renamed.ts', status: 'renamed' },
+      { path: 'src/untracked.ts', status: 'untracked' },
+    ];
+    const overview = makeDiffSummary({
+      changedFiles: files,
+      statText: '5 files changed, 10 insertions(+), 3 deletions(-)',
+      diffPreview:
+        'diff --git a/src/modified.ts b/src/modified.ts\n--- a/src/modified.ts\n+++ b/src/modified.ts\n@@ -1,2 +1,2 @@\n-old\n+new\n context',
+    });
+    const state = {
+      taskId: 'tsk_diff',
+      files,
+      overview,
+      filter: 'added',
+      selectedFile: 'src/added.ts',
+      activeDiff: makeDiffSummary({
+        changedFiles: [files[1]!],
+        statText: 'src/added.ts | 1 +',
+        diffPreview: 'diff --git a/src/added.ts b/src/added.ts\n@@ -0,0 +1 @@\n+export const added = 1;',
+      }),
+    };
+    const html = renderDiffReviewModal(state, { basePath: '/repo' });
+    expect(html).toContain('变更 Diff 审查 · tsk_diff');
+    expect(html).toContain('id="diff-file-filter"');
+    expect(html).toContain('value="added"');
+    expect(html).toContain('id="diff-file-filter"');
+    expect(html).toContain('全部概览');
+    expect(html).toContain('data-preserve-scroll="diff-files"');
+    expect(html).toContain('data-preserve-scroll="diff-body"');
+    expect(html).toContain('在侧栏打开文件');
+    expect(html).toContain('data-path="/repo/src/added.ts"');
+    expect(html).toContain('ac-diff-status--added');
+    expect(html).toContain('src/added.ts');
+    expect(html).not.toContain('data-file="src/modified.ts"');
+
+    // Overview shows all file items with semantic status badges.
+    const overviewHtml = renderDiffReviewModal(
+      { ...state, filter: '', selectedFile: undefined, activeDiff: undefined },
+      { basePath: '/repo' },
+    );
+    for (const badge of ['M', 'A', 'D', 'R', '?']) {
+      expect(overviewHtml).toContain(`>${badge}</span>`);
+    }
+    expect(overviewHtml).toContain('ac-diff-status--modified');
+    expect(overviewHtml).toContain('ac-diff-status--added');
+    expect(overviewHtml).toContain('ac-diff-status--deleted');
+    expect(overviewHtml).toContain('ac-diff-status--renamed');
+    expect(overviewHtml).toContain('ac-diff-status--untracked');
+    expect(overviewHtml).toContain('全部概览');
+    expect(overviewHtml).not.toContain('在侧栏打开文件');
+
+    // Deleted selected file never offers "open in sidebar".
+    const deletedHtml = renderDiffReviewModal(
+      {
+        ...state,
+        filter: '',
+        selectedFile: 'src/deleted.ts',
+        activeDiff: makeDiffSummary({
+          changedFiles: [files[2]!],
+          statText: 'src/deleted.ts | 2 --',
+          diffPreview: 'diff --git a/src/deleted.ts b/src/deleted.ts\n@@ -1,2 +0,0 @@\n-old\n-lines',
+        }),
+      },
+      { basePath: '/repo' },
+    );
+    expect(deletedHtml).toContain('src/deleted.ts');
+    expect(deletedHtml).toContain('ac-diff-status--deleted');
+    expect(deletedHtml).not.toContain('在侧栏打开文件');
+    expect(deletedHtml).not.toContain('data-path="/repo/src/deleted.ts"');
+  });
+
+  it('fetches single-file diffs on demand, reuses fileDiffCache, and never narrows the full left file list', async () => {
+    const files: ChangedFileEntry[] = [
+      { path: 'src/a.ts', status: 'modified' },
+      { path: 'src/b.ts', status: 'modified' },
+      { path: 'src/c.ts', status: 'deleted' },
+    ];
+    const overviewDiff = makeDiffSummary({
+      changedFiles: files,
+      statText: '3 files changed, 4 insertions(+), 1 deletion(-)',
+      diffPreview: 'diff --git a/src/a.ts b/src/a.ts\n@@ -1 +1 @@\n-a\n+b',
+    });
+    const singleFileDiff = (file: string): DiffSummary =>
+      makeDiffSummary({
+        changedFiles: [files.find((entry) => entry.path === file)!],
+        statText: `${file} | 1 +`,
+        diffPreview: `diff --git a/${file} b/${file}\n@@ -1 +1 @@\n-old-${file}\n+new-${file}`,
+      });
+    const calls: Array<{ taskId: string; file?: string; maxChars?: number }> = [];
+    const fetchDiff = async (args: { taskId: string; file?: string; maxChars?: number }) => {
+      calls.push(args);
+      if (args.file) {
+        return { diff: singleFileDiff(args.file) };
+      }
+      return { diff: overviewDiff };
+    };
+    const cache = new Map<string, DiffSummary>();
+    const state = await openDiffReviewSession('tsk_cache', {
+      file: 'src/b.ts',
+      knownFiles: files,
+      cache,
+      fetchDiff,
+    });
+    expect(calls.map((call) => call.file)).toEqual([undefined, 'src/b.ts']);
+    expect(calls[1]?.maxChars).toBe(60000);
+    // Single-file RPC returned 1 changedFiles entry, but the full left list stays intact.
+    expect(state.files.map((entry) => entry.path)).toEqual(['src/a.ts', 'src/b.ts', 'src/c.ts']);
+    expect(state.overview.changedFiles).toHaveLength(3);
+    expect(state.selectedFile).toBe('src/b.ts');
+    expect(state.activeDiff?.diffPreview).toContain('src/b.ts');
+    expect(cache.get(diffFileCacheKey('tsk_cache', 'src/b.ts'))).toBeDefined();
+
+    // Re-selecting the cached file does not issue a duplicate single-file RPC.
+    const beforeCachedCalls = calls.length;
+    await focusDiffFileInState(state, 'src/a.ts', { cache, fetchDiff });
+    expect(calls.length).toBe(beforeCachedCalls + 1);
+    expect(calls[calls.length - 1]?.file).toBe('src/a.ts');
+    expect(state.files).toHaveLength(3);
+    await focusDiffFileInState(state, 'src/b.ts', { cache, fetchDiff });
+    expect(calls.length).toBe(beforeCachedCalls + 1);
+    expect(state.selectedFile).toBe('src/b.ts');
+    expect(state.activeDiff?.diffPreview).toContain('src/b.ts');
+
+    // Reopening directly on a cached file fetches only the overview, not the file again.
+    const callsBeforeReopen = calls.length;
+    const reopened = await openDiffReviewSession('tsk_cache', {
+      file: 'src/b.ts',
+      knownFiles: files,
+      cache,
+      fetchDiff,
+    });
+    expect(calls.length).toBe(callsBeforeReopen + 1);
+    expect(calls[calls.length - 1]?.file).toBeUndefined();
+    expect(reopened.files).toHaveLength(3);
+    expect(reopened.selectedFile).toBe('src/b.ts');
+
+    // Selecting overview clears the active file diff without any RPC.
+    await focusDiffFileInState(reopened, undefined, { cache, fetchDiff });
+    expect(calls.length).toBe(callsBeforeReopen + 1);
+    expect(reopened.selectedFile).toBeUndefined();
+    expect(reopened.activeDiff).toBeUndefined();
+  });
+
+  it('parses unified diffs into line-numbered semantic rows with hunk resets and meta notices', () => {
+    const diff = [
+      'diff --git a/src/a.ts b/src/a.ts',
+      'index 1111111..2222222 100644',
+      '--- a/src/a.ts',
+      '+++ b/src/a.ts',
+      'new file mode 100644',
+      'rename from old.ts',
+      'rename to new.ts',
+      '@@ -10,3 +10,4 @@ function demo() {',
+      ' context line',
+      '-old line',
+      '+new line',
+      '+added second',
+      ' tail context',
+      '\\ No newline at end of file',
+      '... [diff truncated at 60000 chars]',
+    ].join('\n');
+    const parsed = parseUnifiedDiffLines(diff);
+    expect(parsed.map((line) => line.kind)).toEqual([
+      'file-header',
+      'file-header',
+      'file-header',
+      'file-header',
+      'file-header',
+      'file-header',
+      'file-header',
+      'hunk',
+      'context',
+      'del',
+      'add',
+      'add',
+      'context',
+      'meta',
+      'meta',
+    ]);
+    expect(parsed[7]?.text).toBe('@@ -10,3 +10,4 @@ function demo() {');
+    expect(parsed[8]).toMatchObject({ kind: 'context', oldLine: 10, newLine: 10 });
+    expect(parsed[9]).toMatchObject({ kind: 'del', oldLine: 11 });
+    expect(parsed[10]).toMatchObject({ kind: 'add', newLine: 11 });
+    expect(parsed[11]).toMatchObject({ kind: 'add', newLine: 12 });
+    expect(parsed[12]).toMatchObject({ kind: 'context', oldLine: 12, newLine: 13 });
+    expect(parsed[13]).toMatchObject({ kind: 'meta' });
+    expect(parsed[14]).toMatchObject({ kind: 'meta' });
+
+    // A second hunk resets both counters.
+    const multiHunk = parseUnifiedDiffLines(
+      ['@@ -1,2 +1,2 @@', '-a', '+b', '@@ -20,1 +20,2 @@', ' c', '+d'].join('\n'),
+    );
+    expect(multiHunk[1]).toMatchObject({ kind: 'del', oldLine: 1 });
+    expect(multiHunk[2]).toMatchObject({ kind: 'add', newLine: 1 });
+    expect(multiHunk[4]).toMatchObject({ kind: 'context', oldLine: 20, newLine: 20 });
+    expect(multiHunk[5]).toMatchObject({ kind: 'add', newLine: 21 });
+
+    const html = renderUnifiedDiffHtml(diff);
+    expect(html).toContain('ac-diff-line--file-header');
+    expect(html).toContain('ac-diff-line--hunk');
+    expect(html).toContain('ac-diff-line--context');
+    expect(html).toContain('ac-diff-line--del');
+    expect(html).toContain('ac-diff-line--add');
+    expect(html).toContain('ac-diff-line--meta');
+    expect(html).toContain('<span class="ac-diff-ln ac-diff-ln--old">11</span>');
+    expect(html).toContain('<span class="ac-diff-ln ac-diff-ln--new">12</span>');
+    expect(html).toContain('\\ No newline at end of file');
+    expect(html).toContain('... [diff truncated at 60000 chars]');
+  });
+
+  it('strictly escapes XSS payloads in filenames, attributes, stat text, and diff lines', () => {
+    const evilPath = '<img src=x onerror=alert(1)>.ts';
+    const evilScript = '<script>alert("xss")</script>';
+    const evilFiles: ChangedFileEntry[] = [
+      { path: evilPath, status: 'modified' },
+      { path: 'src/deleted-<script>alert(1)</script>.ts', status: 'deleted' },
+    ];
+    const task = makeTask({
+      taskId: 'tsk_xss',
+      status: 'completed',
+      diffSummary: makeDiffSummary({ changedFiles: evilFiles }),
+    });
+    const cardHtml = renderTaskCard(task, NOW, { expanded: true });
+    expect(cardHtml).not.toContain('<script>alert');
+    expect(cardHtml).not.toContain('<img src=x onerror=alert(1)>');
+    expect(cardHtml).toContain('&lt;img src=x onerror=alert(1)&gt;.ts');
+
+    const diffPreview = [
+      `diff --git a/${evilPath} b/${evilPath}`,
+      `--- a/${evilPath}`,
+      `+++ b/${evilPath}`,
+      '@@ -1,2 +1,2 @@',
+      `-${evilScript}`,
+      `+<img src=x onerror=alert(1)>`,
+      ` ... [diff truncated at 60000 chars] ${evilScript}`,
+    ].join('\n');
+    const state = {
+      taskId: `tsk_${evilScript}`,
+      files: evilFiles,
+      overview: makeDiffSummary({
+        changedFiles: evilFiles,
+        statText: `stat ${evilScript}`,
+        diffPreview,
+      }),
+      filter: '',
+      selectedFile: evilPath,
+      activeDiff: makeDiffSummary({
+        changedFiles: [evilFiles[0]!],
+        statText: `single ${evilScript}`,
+        diffPreview,
+      }),
+    };
+    const modalHtml = renderDiffReviewModal(state, { basePath: '/repo/<script>' });
+    expect(modalHtml).not.toContain('<script>');
+    expect(modalHtml).not.toContain('<img src=x onerror=');
+    expect(modalHtml).toContain('&lt;script&gt;');
+    expect(modalHtml).toContain('&lt;img src=x onerror=alert(1)&gt;');
+    expect(modalHtml).toContain('data-file="&lt;img src=x onerror=alert(1)&gt;.ts"');
+    expect(modalHtml).toContain('data-path="/repo/&lt;script&gt;/&lt;img src=x onerror=alert(1)&gt;.ts"');
+
+    const deletedModal = renderDiffReviewModal(
+      {
+        ...state,
+        selectedFile: evilFiles[1]!.path,
+        activeDiff: makeDiffSummary({ changedFiles: [evilFiles[1]!], diffPreview }),
+      },
+      { basePath: '/repo' },
+    );
+    expect(deletedModal).not.toContain('<script>');
+    expect(deletedModal).not.toContain('在侧栏打开文件');
   });
 });

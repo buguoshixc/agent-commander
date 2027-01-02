@@ -534,3 +534,61 @@ describe('host-aware MCP tool descriptions', () => {
     }
   });
 });
+
+describe('multi-host landing, review, and reporting rules sync', () => {
+  const ruleDocs = [
+    'plugin/rules/AGENTS.md',
+    'plugin/skills/agent-commander/SKILL.md',
+    'plugin/skills/commander-swarm/SKILL.md',
+    'claude-plugin/skills/agent-commander/SKILL.md',
+    'claude-plugin/commands/commander.md',
+    'codex-plugin/skills/agent-commander/SKILL.md',
+    'opencode-plugin/skills/agent-commander/SKILL.md',
+    'opencode-plugin/commands/commander.md',
+    'qoder-plugin/skills/agent-commander/SKILL.md',
+    'qoder-plugin/commands/commander.md',
+  ];
+
+  it('documents no-replay, default apply without auto-commit, and diffStat + native Git Review reporting in all 10 host docs', () => {
+    for (const relativePath of ruleDocs) {
+      const doc = readFileSync(path.resolve(relativePath), 'utf8');
+      expect(doc, `${relativePath}: edit_file`).toContain('edit_file');
+      expect(doc, `${relativePath}: write_file`).toContain('write_file');
+      expect(doc, `${relativePath}: replay diff`).toMatch(/replay[^.\n]*diff/i);
+      expect(doc, `${relativePath}: native edit`).toMatch(/native (edit tools|file-edit tools)/i);
+      expect(doc, `${relativePath}: apply strategy`).toContain('strategy="apply"');
+      expect(doc, `${relativePath}: git commit`).toContain('git commit');
+      expect(doc, `${relativePath}: git push`).toContain('git push');
+      expect(doc, `${relativePath}: uncommitted`).toMatch(/uncommitted/i);
+      expect(doc, `${relativePath}: diffStat`).toContain('diffStat');
+      expect(doc, `${relativePath}: +added/-deleted`).toMatch(/\+added\s*\/\s*-deleted/);
+      expect(doc, `${relativePath}: Diff Reviewer`).toMatch(/Diff Reviewer/);
+      expect(doc, `${relativePath}: Git Review`).toContain('Git Review');
+      expect(doc, `${relativePath}: Source Control`).toContain('Source Control');
+    }
+  });
+
+  it('removes Antigravity-only complete_host entries from Qoder skill and docs', () => {
+    const qoderSkill = readFileSync(
+      path.resolve('qoder-plugin/skills/agent-commander/SKILL.md'),
+      'utf8',
+    );
+    expect(qoderSkill).not.toContain('complete_host');
+    expect(qoderSkill).not.toContain('complete_host_task');
+    for (const relativePath of [
+      'qoder-plugin/commands/commander.md',
+      'qoder-plugin/README.md',
+    ]) {
+      const doc = readFileSync(path.resolve(relativePath), 'utf8');
+      expect(doc, relativePath).not.toContain('complete_host');
+    }
+  });
+
+  it('keeps plugin/rules/AGENTS.md within its byte and token budget', () => {
+    const agentsMd = readFileSync(path.resolve('plugin/rules/AGENTS.md'), 'utf8');
+    const bytes = Buffer.byteLength(agentsMd, 'utf8');
+    expect(bytes).toBeLessThanOrEqual(2880);
+    expect(Math.round(bytes / 4)).toBeLessThanOrEqual(720);
+    expect(bytes).toBeLessThanOrEqual(2860);
+  });
+});

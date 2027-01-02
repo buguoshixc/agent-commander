@@ -8,6 +8,7 @@ import type {
   WorkflowNode,
   WorkflowRecord,
 } from '../../shared/types.js';
+import { formatDiffStatSummary } from '../../shared/diff-stat.js';
 import {
   supportsAntigravityHostSubagent,
   type HostPlatform,
@@ -425,8 +426,10 @@ function compactWorkflowForModel(workflow: WorkflowRecord): Record<string, unkno
 }
 
 function compactMergeResultForModel(result: WorkflowMergeResult): Record<string, unknown> {
+  const diffStat = result.diffStat ?? formatDiffStatSummary(result.changedFiles, result.statText);
   return {
     ...result,
+    ...(diffStat ? { diffStat } : {}),
     verifyOutput:
       result.verifyOutput !== undefined
         ? truncateText(result.verifyOutput, MERGE_VERIFY_OUTPUT_LIMIT)
@@ -617,6 +620,10 @@ function formatMergeResultText(result: WorkflowMergeResult): string {
       ? `Merged workflow ${result.workflowId} (${result.changedFiles.length} file(s), nodes=${nodeList}). ${result.note ?? ''}`
       : `Merge blocked for workflow ${result.workflowId} (nodes=${nodeList}): ${result.error ?? 'conflict'}`;
   const extra: string[] = [];
+  const diffStat = result.diffStat ?? formatDiffStatSummary(result.changedFiles, result.statText);
+  if (diffStat) {
+    extra.push(`DiffStat: ${diffStat}`);
+  }
   if (result.changedFiles.length > 0) {
     extra.push(
       `Changed files (${result.changedFiles.length}): ${result.changedFiles

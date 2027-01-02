@@ -101,6 +101,11 @@ When a task requires operating native desktop applications or OS-level GUI (whic
 5. **Merge (confirm with user first)**: Call `manage_worktree({ action: "merge", taskId, strategy?, files?, commitMessage?, keepBranch?, keepWorktree? })` (`strategy`: `"apply"` default 3-way patch, `"merge_commit"`, `"squash"`, or `"keep_branch"`). Selective `files` merges keep the worktree active until all changes are merged; conflicts keep the worktree intact and return `conflictFiles`.
 6. **Discard**: Call `manage_task({ action: "discard", taskId })` to abandon changes and remove the worktree and branch.
 
+### Landing, Review & Reporting Rules
+- **Never replay diffs via native edit tools**: Strictly never use the built-in `edit_file` / `write_file` (or equivalent native file-edit tools) to manually replay an external Worker's diff; always land changes through Agent Commander merge.
+- **Default `strategy="apply"` without auto-commit**: After landing changes into the main workspace (default `strategy="apply"`), unless the user explicitly asks to commit, do NOT run `git commit` or `git push`; keep the merged edits uncommitted in the main workspace so the user can review file-by-file in the IDE's native Git Review / Source Control view.
+- **Aggregated change summary**: When reporting completion, always provide the aggregated `diffStat` (changed file count and `+added / -deleted` lines) together with pointers to the Agent Commander Panel Diff Reviewer and native Git Review / Source Control.
+
 ## 6. Multi-Task Workflows (`dispatch_workflow`)
 Call `dispatch_workflow({ cwd, pattern?, name?, waitMs?, onNodeError?, budget?, ... })` with an absolute `cwd`. `waitMs: 0` (default) dispatches asynchronously and returns `workflowId`; positive `waitMs` (max `150000`) waits for the first event.
 

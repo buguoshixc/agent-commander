@@ -1,8 +1,10 @@
 export {
+  captureWorktreeDiffData,
   createWorktree,
   detectGitContext,
   inspectWorktreeDiff,
   removeWorktree,
+  type CapturedWorktreeDiffData,
   type CreateWorktreeOptions,
   type GitContext,
   type RemoveWorktreeOptions,

@@ -194,6 +194,8 @@ export interface PendingApproval {
   createdAt: number;
 }
 
+export type WorktreeMergeStrategy = 'apply' | 'merge_commit' | 'squash' | 'keep_branch';
+
 export interface WorktreeInfo {
   repoRoot: string;
   worktreePath: string;
@@ -211,6 +213,10 @@ export interface WorktreeInfo {
   executedSetupCommands?: string[];
   skippedSetupCommands?: string[];
   mergedFiles?: string[];
+  mergeCommitSha?: string;
+  mergeStrategy?: WorktreeMergeStrategy;
+  mergedAt?: number;
+  hasPersistedDiffSnapshot?: boolean;
   createdAt?: number;
 }
 
@@ -224,6 +230,16 @@ export interface DiffSummary {
   statText: string;
   diffPreview: string;
   truncated: boolean;
+}
+
+export interface TaskDiffSnapshot {
+  schemaVersion: number;
+  taskId: string;
+  capturedAt: number;
+  changedFiles: ChangedFileEntry[];
+  statText: string;
+  fileDiffs: Record<string, string>;
+  truncated?: boolean;
 }
 
 export interface UsageInfo {
@@ -693,10 +709,14 @@ export interface WorkflowMergeResult {
   workflowId: string;
   nodeIds: string[];
   changedFiles: ChangedFileEntry[];
+  diffStat?: string;
   conflictMatrix?: WorkflowConflictMatrix;
   verifyPassed?: boolean;
   verifyExitCode?: number;
   verifyOutput?: string;
+  mergeStrategy?: WorktreeMergeStrategy;
+  mergeCommitSha?: string;
+  statText?: string;
   stagingWorktree?: WorktreeInfo;
   note?: string;
   error?: string;
@@ -714,6 +734,11 @@ export interface WorkflowRecord {
   nodes: WorkflowNode[];
   patternMeta?: Record<string, unknown>;
   mergeState?: 'pending' | 'merged' | 'conflict' | 'discarded';
+  mergeStrategy?: WorktreeMergeStrategy;
+  mergeCommitSha?: string;
+  mergedChangedFiles?: ChangedFileEntry[];
+  mergedStatText?: string;
+  mergedAt?: number;
   stagingWorktree?: WorktreeInfo;
   lastConflictMatrix?: WorkflowConflictMatrix;
   createdAt: number;
@@ -724,8 +749,6 @@ export interface WorkflowRecord {
 // === Worktree Enhancement Types ===
 
 export type DirtyWorkspacePolicy = 'ask' | 'snapshot-dirty' | 'head' | 'fail';
-
-export type WorktreeMergeStrategy = 'apply' | 'merge_commit' | 'squash' | 'keep_branch';
 
 export type WorktreeSyncMode = 'rebase' | 'merge';
 

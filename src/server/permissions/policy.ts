@@ -1,3 +1,4 @@
+import { existsSync, realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { CliPermissionTier, PermissionTier } from '../../shared/types.js';
@@ -463,13 +464,48 @@ const SEARCH_LONG_VALUE_OPTIONS = new Set([
   '--regex-size-limit',
 ]);
 
+function resolveRealOrNearest(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  const filesystemRoot = path.parse(resolved).root;
+  const trailing: string[] = [];
+  let cursor = resolved;
+
+  while (!existsSync(cursor)) {
+    const parent = path.dirname(cursor);
+    if (parent === cursor) {
+      return resolved;
+    }
+    trailing.unshift(path.basename(cursor));
+    cursor = parent;
+  }
+
+  // Synthetic paths in tests often only share an existing drive/filesystem root;
+  // keeping them lexical avoids changing their meaning on systems where the root
+  // itself realpaths differently (e.g. /tmp -> /private/tmp).
+  if (cursor === filesystemRoot) {
+    return resolved;
+  }
+
+  let realBase: string;
+  try {
+    realBase = realpathSync.native(cursor);
+  } catch {
+    try {
+      realBase = realpathSync(cursor);
+    } catch {
+      realBase = cursor;
+    }
+  }
+  return trailing.length > 0 ? path.join(realBase, ...trailing) : realBase;
+}
+
 function normalizeForCompare(p: string): string {
-  const resolved = path.resolve(p);
+  const resolved = resolveRealOrNearest(p);
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
 export function isPathInsideRoot(root: string, target: string): boolean {
-  const normRoot = normalizeForCompare(root);
+  const normRoot = normalizeForCompare(path.resolve(root));
   const normTarget = normalizeForCompare(path.resolve(root, target));
   const rel = path.relative(normRoot, normTarget);
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
@@ -521,19 +557,35 @@ function findStrictAllowedRoot(
   return undefined;
 }
 
-function isSensitivePath(root: string, target: string): string | undefined {
-  const resolved = path.resolve(root, target);
+function getNormalizedHomePathVariants(): string[] {
+  const variants = new Set<string>();
+  for (const home of [os.homedir(), resolveRealOrNearest(os.homedir())]) {
+    variants.add(home.replace(/\\/g, '/').toLowerCase());
+  }
+  return [...variants];
+}
+
+function classifySensitiveResolvedPath(resolved: string): string | undefined {
   const normalizedSlashes = resolved.replace(/\\/g, '/').toLowerCase();
-  const homeSlashes = os.homedir().replace(/\\/g, '/').toLowerCase();
+  const segments = normalizedSlashes.split('/').filter(Boolean);
+  const baseName = segments[segments.length - 1] ?? '';
 
   if (normalizedSlashes.includes('/.git/hooks') || normalizedSlashes.endsWith('/.git/config')) {
     return '目标路径涉及受保护的 .git/hooks 或 .git/config';
   }
+  if (segments.includes('.git')) {
+    return '目标路径涉及受保护的 .git 目录';
+  }
   const sensitiveUserDirs = ['/.ssh', '/.aws', '/.gnupg', '/.kube'];
-  for (const dir of sensitiveUserDirs) {
-    if (normalizedSlashes.startsWith(`${homeSlashes}${dir}`)) {
-      return `目标路径涉及用户敏感凭据目录 (${dir.slice(1)})`;
+  for (const homeSlashes of getNormalizedHomePathVariants()) {
+    for (const dir of sensitiveUserDirs) {
+      if (normalizedSlashes.startsWith(`${homeSlashes}${dir}`)) {
+        return `目标路径涉及用户敏感凭据目录 (${dir.slice(1)})`;
+      }
     }
+  }
+  if (baseName === '.env' || baseName.startsWith('.env.')) {
+    return `目标路径涉及敏感环境变量文件 (${path.basename(resolved)})`;
   }
   if (
     normalizedSlashes.startsWith('c:/windows') ||
@@ -546,25 +598,51 @@ function isSensitivePath(root: string, target: string): string | undefined {
   return undefined;
 }
 
+function isSensitivePath(root: string, target: string): string | undefined {
+  const lexicalResolved = path.resolve(root, target);
+  const lexicalResult = classifySensitiveResolvedPath(lexicalResolved);
+  if (lexicalResult) {
+    return lexicalResult;
+  }
+  const realResolved = resolveRealOrNearest(lexicalResolved);
+  if (realResolved !== lexicalResolved) {
+    return classifySensitiveResolvedPath(realResolved);
+  }
+  return undefined;
+}
+
+function classifyCompanionSensitiveResolvedPath(resolved: string): string | undefined {
+  const normalizedSlashes = resolved.replace(/\\/g, '/').toLowerCase();
+  const baseName = path.posix.basename(normalizedSlashes);
+
+  for (const homeSlashes of getNormalizedHomePathVariants()) {
+    if (
+      normalizedSlashes === `${homeSlashes}/.gemini/antigravity` ||
+      normalizedSlashes.startsWith(`${homeSlashes}/.gemini/antigravity/`)
+    ) {
+      return '目标路径涉及 Antigravity / Powertools 私有配置数据目录 (~/.gemini/antigravity)';
+    }
+  }
+  if (baseName === '.env' || baseName.startsWith('.env.')) {
+    return `目标路径涉及敏感环境变量文件 (${path.basename(resolved)})`;
+  }
+  return undefined;
+}
+
 export function isCompanionSensitivePath(root: string, target: string): string | undefined {
   const baseSensitive = isSensitivePath(root, target);
   if (baseSensitive) {
     return baseSensitive;
   }
 
-  const resolved = path.resolve(root, target);
-  const normalizedSlashes = resolved.replace(/\\/g, '/').toLowerCase();
-  const homeSlashes = os.homedir().replace(/\\/g, '/').toLowerCase();
-  const baseName = path.posix.basename(normalizedSlashes);
-
-  if (
-    normalizedSlashes === `${homeSlashes}/.gemini/antigravity` ||
-    normalizedSlashes.startsWith(`${homeSlashes}/.gemini/antigravity/`)
-  ) {
-    return '目标路径涉及 Antigravity / Powertools 私有配置数据目录 (~/.gemini/antigravity)';
+  const lexicalResolved = path.resolve(root, target);
+  const lexicalResult = classifyCompanionSensitiveResolvedPath(lexicalResolved);
+  if (lexicalResult) {
+    return lexicalResult;
   }
-  if (baseName === '.env' || baseName.startsWith('.env.')) {
-    return `目标路径涉及敏感环境变量文件 (${path.basename(resolved)})`;
+  const realResolved = resolveRealOrNearest(lexicalResolved);
+  if (realResolved !== lexicalResolved) {
+    return classifyCompanionSensitiveResolvedPath(realResolved);
   }
   return undefined;
 }

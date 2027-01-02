@@ -293,11 +293,14 @@ describe('Worktree enhancement MCP tools', () => {
       worktreeKept: boolean;
       mergedFiles: string[];
       remainingFiles: string[];
+      diffStat?: string;
     };
     expect(mergeOneData.merged).toBe(true);
     expect(mergeOneData.worktreeKept).toBe(true);
     expect(mergeOneData.mergedFiles).toEqual(['one.ts']);
     expect(mergeOneData.remainingFiles).toEqual(['two.ts']);
+    expect(mergeOneData.diffStat).toMatch(/^\d+ file\(s\) changed, \+\d+ \/ -\d+$/);
+    expect(JSON.stringify(mergeOne.content)).toContain('DiffStat:');
     expect(existsSync(path.join(repoDir, 'one.ts'))).toBe(true);
     expect(existsSync(path.join(repoDir, 'two.ts'))).toBe(false);
 
@@ -310,12 +313,39 @@ describe('Worktree enhancement MCP tools', () => {
     });
     expect(appMergeRest.isError).not.toBe(true);
     const appMergeData = appMergeRest.structuredContent as unknown as {
-      mergeResult: { merged: boolean; worktreeKept: boolean };
+      mergeResult: { merged: boolean; worktreeKept: boolean; diffStat?: string };
       state: { tasks: unknown[] };
     };
     expect(appMergeData.mergeResult.merged).toBe(true);
     expect(appMergeData.mergeResult.worktreeKept).toBe(false);
+    expect(appMergeData.mergeResult.diffStat).toMatch(/^\d+ file\(s\) changed, \+\d+ \/ -\d+$/);
     expect(await readFile(path.join(repoDir, 'two.ts'), 'utf8')).toBe('export const two = 2;\n');
+
+    // manage_worktree(action="merge") returns the same aggregated diffStat in structured + text output.
+    const thirdDispatch = await client.callTool({
+      name: 'dispatch_task',
+      arguments: {
+        prompt: 'WRITE_THIRD',
+        cwd: repoDir,
+        worktreeOptions: { dirtyPolicy: 'snapshot-dirty' },
+        waitMs: 5000,
+      },
+    });
+    expect(thirdDispatch.isError).not.toBe(true);
+    const thirdTaskId = (thirdDispatch.structuredContent as unknown as { taskId: string }).taskId;
+    const manageMerge = await client.callTool({
+      name: 'manage_worktree',
+      arguments: { action: 'merge', taskId: thirdTaskId, strategy: 'apply' },
+    });
+    expect(manageMerge.isError).not.toBe(true);
+    const manageMergeData = manageMerge.structuredContent as unknown as {
+      merged: boolean;
+      diffStat?: string;
+    };
+    expect(manageMergeData.merged).toBe(true);
+    expect(manageMergeData.diffStat).toMatch(/^\d+ file\(s\) changed, \+\d+ \/ -\d+$/);
+    expect(JSON.stringify(manageMerge.content)).toContain('DiffStat:');
+    expect(await readFile(path.join(repoDir, 'out.ts'), 'utf8')).toBe('export const out = 1;\n');
 
     // 5. app_manage_worktree prune dryRun returns result + updated state
     const appPrune = await client.callTool({

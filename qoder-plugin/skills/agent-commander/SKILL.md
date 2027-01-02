@@ -29,10 +29,10 @@ By default (`toolProfile: "compact"`), the server exposes **10 flat model-visibl
 `manage_workflow`, `manage_worktree`, `resolve_approval`, and `open_commander_panel`.
 
 - `list_agents` absorbs usage stats (`includeUsage: true`, `usageRange`, `agentId`) and defaults to available & enabled workers + `unavailableCount` (`includeUnavailable: true` lists all presets).
-- `manage_task` consolidates `action: "status" | "cancel" | "discard" | "complete_host"`.
+- `manage_task` consolidates `action: "status" | "cancel" | "discard"`.
 - `manage_worktree` consolidates `action: "list" | "preflight" | "sync" | "prune" | "diff" | "merge"`.
 - `manage_workflow` absorbs workflow merging as `action: "merge"`.
-- Setting `toolProfile: "full"` in `config.json` or the Control Panel (**Agent 与模型 -> MCP 工具集**) restores all 17 legacy standalone tool names (`get_usage_stats`, `get_task_status`, `cancel_task`, `discard_task`, `complete_host_task`, `inspect_task_diff`, `merge_task`, `merge_workflow`).
+- Setting `toolProfile: "full"` in `config.json` or the Control Panel (**Agent 与模型 -> MCP 工具集**) restores all 17 legacy standalone tool names (`get_usage_stats`, `get_task_status`, `cancel_task`, `discard_task`, `inspect_task_diff`, `merge_task`, `merge_workflow`).
 
 ### Response Budgeting
 - `wait_task` caps oversized task output (8,000 chars text / 12,000 chars structured; scaled per-task for batch `taskIds`) and includes `diffStat` plus a pointer to `open_commander_panel`.
@@ -136,6 +136,18 @@ By default (`toolProfile: "compact"`), the server exposes **10 flat model-visibl
 6. **Discard / Cancel**: Call `manage_task({ action: "discard", taskId })` to abandon changes and
    delete the worktree/branch; call `manage_task({ action: "cancel", taskId })` to stop an active
    task without deleting its worktree.
+
+### Landing, Review & Reporting Rules
+- **Never replay diffs via native edit tools**: Strictly never use the built-in `edit_file` /
+  `write_file` (or equivalent native file-edit tools) to manually replay an external Worker's diff;
+  always land changes through Agent Commander merge.
+- **Default `strategy="apply"` without auto-commit**: After landing changes into the main workspace
+  (default `strategy="apply"`), unless the user explicitly asks to commit, do NOT run `git commit`
+  or `git push`; keep the merged edits uncommitted in the main workspace so the user can review
+  file-by-file in the IDE's native Git Review / Source Control view.
+- **Aggregated change summary**: When reporting completion, always provide the aggregated
+  `diffStat` (changed file count and `+added / -deleted` lines) together with pointers to the Agent
+  Commander Panel Diff Reviewer and native Git Review / Source Control.
 
 ## 6. Multi-Task Workflows (`dispatch_workflow`)
 

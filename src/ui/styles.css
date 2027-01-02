@@ -2191,3 +2191,326 @@ body {
   object-fit: contain;
   border-radius: 6px;
 }
+
+/* ===== Changed-file chips & file-level Diff code reviewer modal ===== */
+
+.ac-changed-files {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ac-files-toggle-row {
+  display: flex;
+  justify-content: flex-start;
+  margin-top: 2px;
+}
+
+.ac-file-chip-status {
+  font-weight: 700;
+  margin-right: 2px;
+}
+
+.ac-file-chip--deleted {
+  border-color: var(--ac-danger-border);
+  background: var(--ac-danger-bg);
+  color: var(--ac-danger);
+}
+
+.ac-file-chip--deleted:hover {
+  border-color: var(--ac-danger);
+  color: var(--ac-danger);
+}
+
+.ac-modal.ac-diff-modal {
+  width: min(1180px, 100%);
+  max-height: 92vh;
+  padding: 14px;
+}
+
+.ac-diff-modal-head {
+  flex: 0 0 auto;
+}
+
+.ac-diff-layout {
+  display: flex;
+  gap: 12px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.ac-diff-sidebar {
+  flex: 0 0 280px;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-right: 10px;
+  border-right: 1px solid var(--ac-border-secondary);
+}
+
+.ac-diff-filter {
+  flex: 0 0 auto;
+}
+
+.ac-diff-file-list {
+  flex: 1 1 auto;
+  min-height: 120px;
+  max-height: 60vh;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ac-diff-file-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 5px 6px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ac-text);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ac-diff-file-item:hover {
+  background: var(--ac-bg-secondary);
+}
+
+.ac-diff-file-item.is-active {
+  background: var(--ac-info-bg);
+  border-color: var(--ac-info-border);
+}
+
+.ac-diff-file-path {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.ac-diff-file-count {
+  flex: 0 0 auto;
+  min-width: 16px;
+  color: var(--ac-text-secondary);
+  font-size: 10.5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  text-align: center;
+}
+
+.ac-diff-status {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  border: 1px solid var(--ac-border-secondary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.ac-diff-status--modified {
+  color: var(--ac-warning);
+  background: var(--ac-warning-bg);
+  border-color: var(--ac-warning-border);
+}
+
+.ac-diff-status--added {
+  color: var(--ac-success);
+  background: var(--ac-success-bg);
+  border-color: var(--ac-success-border);
+}
+
+.ac-diff-status--deleted {
+  color: var(--ac-danger);
+  background: var(--ac-danger-bg);
+  border-color: var(--ac-danger-border);
+}
+
+.ac-diff-status--renamed {
+  color: var(--ac-info);
+  background: var(--ac-info-bg);
+  border-color: var(--ac-info-border);
+}
+
+.ac-diff-status--untracked,
+.ac-diff-status--unknown {
+  color: var(--ac-text-secondary);
+  background: var(--ac-bg-tertiary);
+}
+
+.ac-diff-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ac-diff-toolbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ac-diff-scope {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ac-diff-scope-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  overflow-wrap: anywhere;
+}
+
+.ac-diff-stat {
+  white-space: pre-wrap;
+}
+
+.ac-diff-content {
+  flex: 1 1 auto;
+  min-height: 200px;
+  max-height: 64vh;
+  overflow: auto;
+  border: 1px solid var(--ac-border-secondary);
+  border-radius: 8px;
+  background: var(--ac-bg);
+}
+
+.ac-diff-lines {
+  display: flex;
+  flex-direction: column;
+  min-width: max-content;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.ac-diff-line {
+  display: flex;
+  align-items: flex-start;
+  min-width: 100%;
+  white-space: pre;
+}
+
+.ac-diff-ln {
+  flex: 0 0 44px;
+  padding: 0 6px;
+  text-align: right;
+  color: var(--ac-text-tertiary);
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+  border-right: 1px solid var(--ac-border-secondary);
+}
+
+.ac-diff-text {
+  flex: 1 1 auto;
+  padding: 0 8px;
+  color: inherit;
+  font: inherit;
+  white-space: pre;
+}
+
+.ac-diff-line--file-header {
+  background: var(--ac-bg-tertiary);
+  color: var(--ac-text-secondary);
+  font-weight: 600;
+}
+
+.ac-diff-line--hunk {
+  background: rgba(99, 102, 241, 0.16);
+  color: #4f46e5;
+  font-weight: 600;
+}
+
+.ac-diff-line--add {
+  background: var(--ac-success-bg);
+  color: var(--ac-success);
+}
+
+.ac-diff-line--del {
+  background: var(--ac-danger-bg);
+  color: var(--ac-danger);
+}
+
+.ac-diff-line--context {
+  background: transparent;
+  color: var(--ac-text);
+}
+
+.ac-diff-line--meta {
+  background: var(--ac-bg-secondary);
+  color: var(--ac-text-secondary);
+  font-style: italic;
+}
+
+.ac-diff-truncated-note {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--ac-warning);
+}
+
+.ac-diff-error {
+  color: var(--ac-danger);
+}
+
+:root[data-theme="dark"] .ac-diff-line--hunk {
+  background: rgba(129, 140, 248, 0.22);
+  color: #a5b4fc;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .ac-diff-line--hunk {
+    background: rgba(129, 140, 248, 0.22);
+    color: #a5b4fc;
+  }
+}
+
+@media (max-width: 720px) {
+  .ac-diff-layout {
+    flex-direction: column;
+    overflow: auto;
+  }
+
+  .ac-diff-sidebar {
+    flex: 0 0 auto;
+    padding-right: 0;
+    padding-bottom: 8px;
+    border-right: none;
+    border-bottom: 1px solid var(--ac-border-secondary);
+  }
+
+  .ac-diff-file-list {
+    flex-direction: row;
+    flex-wrap: wrap;
+    max-height: 160px;
+  }
+
+  .ac-diff-file-item {
+    width: auto;
+    max-width: 100%;
+  }
+
+  .ac-diff-content {
+    max-height: 55vh;
+  }
+}

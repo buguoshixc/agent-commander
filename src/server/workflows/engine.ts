@@ -23,7 +23,9 @@ import type {
   WorkflowRecord,
   WorkflowStatus,
   WorktreeInfo,
+  WorktreeMergeStrategy,
 } from '../../shared/types.js';
+import { formatDiffStatSummary } from '../../shared/diff-stat.js';
 import {
   resolveAgentDefaultModel,
   type ConfigStore,
@@ -66,6 +68,7 @@ import {
 import { renderPromptTemplate, type TemplateDepData } from './template.js';
 import {
   atomicStagingMerge,
+  cleanupWorktree,
   createInheritedWorktree,
   createIntegratedWorktree,
   pruneOrphanWorktrees,
@@ -451,7 +454,7 @@ function nodeHasProtectedWorktree(node: WorkflowNode): boolean {
   );
 }
 
-function workflowHasProtectedWorktrees(workflow: WorkflowRecord): boolean {
+export function workflowHasProtectedWorktrees(workflow: WorkflowRecord): boolean {
   return Boolean(workflow.stagingWorktree) || workflow.nodes.some(nodeHasProtectedWorktree);
 }
 
@@ -2666,6 +2669,126 @@ export class WorkflowEngine {
     );
   }
 
+  /**
+   * Collects completed upstream ancestor nodes whose worktrees were superseded by
+   * `inherit` / `integrate` content flow into the selected merge nodes. Unrelated
+   * branches and unselected Best-of-N candidates are intentionally left untouched.
+   */
+  private collectSupersededUpstreamNodes(
+    workflow: WorkflowRecord,
+    selectedNodes: WorkflowNode[],
+  ): WorkflowNode[] {
+    const selectedIds = new Set(selectedNodes.map((node) => node.nodeId));
+    const byId = new Map(workflow.nodes.map((node) => [node.nodeId, node]));
+    const supersededIds = new Set<string>();
+    const queue: WorkflowNode[] = [...selectedNodes];
+    const visited = new Set<string>();
+
+    while (queue.length > 0) {
+      const node = queue.shift();
+      if (!node || visited.has(node.nodeId)) continue;
+      visited.add(node.nodeId);
+      if (node.workspaceMode !== 'inherit' && node.workspaceMode !== 'integrate') continue;
+
+      let upstreamNodes: WorkflowNode[] = [];
+      if (node.workspaceMode === 'integrate') {
+        upstreamNodes = this.collectUpstreamWorktreeNodes(workflow, node);
+      } else {
+        const parent = this.findUpstreamWorktreeNode(workflow, node);
+        if (parent) upstreamNodes = [parent];
+      }
+
+      for (const candidate of upstreamNodes) {
+        if (candidate.nodeId === node.nodeId) continue;
+        if (selectedIds.has(candidate.nodeId)) continue;
+        if (candidate.status !== 'completed') continue;
+        if (!this.nodeHasActiveWorktreeOnDisk(candidate)) continue;
+        supersededIds.add(candidate.nodeId);
+        const supersededNode = byId.get(candidate.nodeId);
+        if (supersededNode && !visited.has(supersededNode.nodeId)) {
+          queue.push(supersededNode);
+        }
+      }
+    }
+
+    return topologicalSortNodes(workflow.nodes).filter((node) =>
+      supersededIds.has(node.nodeId),
+    );
+  }
+
+  private async capturePreMergeDiffSnapshots(
+    workflow: WorkflowRecord,
+    mergedNodes: WorkflowNode[],
+  ): Promise<{ snapshotSavedTaskIds: Set<string>; snapshotSavedNodeIds: Set<string> }> {
+    const snapshotSavedTaskIds = new Set<string>();
+    const snapshotSavedNodeIds = new Set<string>();
+    if (mergedNodes.length === 0) {
+      return { snapshotSavedTaskIds, snapshotSavedNodeIds };
+    }
+
+    const timeoutMs = this.configStore.getSettings().worktreeDefaults?.gitTimeoutMs;
+    const allTasks = this.taskManager.listTasks();
+    const captures = new Map<
+      string,
+      { taskId: string; worktree: WorktreeInfo; nodeIds: Set<string> }
+    >();
+
+    for (const task of allTasks) {
+      const matchingNodes = mergedNodes.filter((node) => {
+        if (task.workflowId === workflow.workflowId && task.nodeId === node.nodeId) return true;
+        if (node.taskId && node.taskId === task.taskId) return true;
+        if (node.attemptTaskIds.includes(task.taskId)) return true;
+        if (
+          task.worktree &&
+          node.worktree &&
+          normalizePathForCompare(task.worktree.worktreePath) ===
+            normalizePathForCompare(node.worktree.worktreePath)
+        ) {
+          return true;
+        }
+        return false;
+      });
+      if (matchingNodes.length === 0) continue;
+      const worktree =
+        task.worktree ?? matchingNodes.find((node) => node.worktree)?.worktree ?? undefined;
+      if (!worktree || !existsSync(worktree.worktreePath)) continue;
+      const existing = captures.get(task.taskId);
+      if (existing) {
+        for (const node of matchingNodes) existing.nodeIds.add(node.nodeId);
+      } else {
+        captures.set(task.taskId, {
+          taskId: task.taskId,
+          worktree,
+          nodeIds: new Set(matchingNodes.map((node) => node.nodeId)),
+        });
+      }
+    }
+
+    // Ensure nodes without a live TaskRecord still get a snapshot keyed by node.taskId.
+    for (const node of mergedNodes) {
+      if (!node.taskId || captures.has(node.taskId)) continue;
+      if (!node.worktree || !existsSync(node.worktree.worktreePath)) continue;
+      captures.set(node.taskId, {
+        taskId: node.taskId,
+        worktree: node.worktree,
+        nodeIds: new Set([node.nodeId]),
+      });
+    }
+
+    for (const capture of captures.values()) {
+      const saved = await this.taskManager.captureTaskDiffSnapshot(
+        capture.taskId,
+        capture.worktree,
+        { mergeExisting: true, timeoutMs },
+      );
+      if (!saved) continue;
+      snapshotSavedTaskIds.add(capture.taskId);
+      for (const nodeId of capture.nodeIds) snapshotSavedNodeIds.add(nodeId);
+    }
+
+    return { snapshotSavedTaskIds, snapshotSavedNodeIds };
+  }
+
   private async mergeWorkflowInternal(
     input: MergeWorkflowInput,
   ): Promise<WorkflowMergeResult> {
@@ -2700,6 +2823,8 @@ export class WorkflowEngine {
       selectedNodes = this.selectDefaultMergeNodes(workflow);
     }
 
+    const supersededNodes = this.collectSupersededUpstreamNodes(workflow, selectedNodes);
+    const mergedNodes = [...selectedNodes, ...supersededNodes];
     const nodeIds = selectedNodes.map((node) => node.nodeId);
     if (selectedNodes.length === 0) {
       workflow.lastConflictMatrix = {
@@ -2743,6 +2868,10 @@ export class WorkflowEngine {
       };
     }
 
+    const snapshotInfo = dryRun
+      ? { snapshotSavedTaskIds: new Set<string>(), snapshotSavedNodeIds: new Set<string>() }
+      : await this.capturePreMergeDiffSnapshots(workflow, mergedNodes);
+
     const res = await atomicStagingMerge({
       repoRoot: gitCtx.repoRoot,
       workflowId: workflow.workflowId,
@@ -2763,10 +2892,66 @@ export class WorkflowEngine {
     workflow.lastConflictMatrix = structuredClone(res.conflictMatrix);
     if (!dryRun) {
       if (res.merged) {
-        workflow.mergeState = 'merged';
-        for (const node of selectedNodes) {
-          node.worktreeState = 'merged';
+        const mergedAt = Date.now();
+        const strategy: WorktreeMergeStrategy = res.strategy ?? input.strategy ?? 'apply';
+        const cleanedWorktreePaths = new Set<string>();
+        for (const node of mergedNodes) {
+          const wt = node.worktree;
+          if (!wt?.worktreePath) continue;
+          const norm = normalizePathForCompare(wt.worktreePath);
+          if (cleanedWorktreePaths.has(norm)) continue;
+          cleanedWorktreePaths.add(norm);
+          try {
+            await cleanupWorktree(wt);
+          } catch (error) {
+            process.stderr.write(
+              `[agent-commander] Failed to clean up merged worktree ${wt.worktreePath}: ${errorMessage(error)}\n`,
+            );
+          }
         }
+        for (const node of mergedNodes) {
+          node.worktreeState = 'merged';
+          if (node.worktree) {
+            node.worktree.mergeStrategy = strategy;
+            if (res.mergeCommitSha) {
+              node.worktree.mergeCommitSha = res.mergeCommitSha;
+            } else {
+              delete node.worktree.mergeCommitSha;
+            }
+            node.worktree.mergedAt = mergedAt;
+            if (
+              snapshotInfo.snapshotSavedNodeIds.has(node.nodeId) ||
+              (node.taskId !== undefined &&
+                snapshotInfo.snapshotSavedTaskIds.has(node.taskId))
+            ) {
+              node.worktree.hasPersistedDiffSnapshot = true;
+            }
+          }
+        }
+        await this.taskManager.updateTasksForWorkflowMerge({
+          workflowId: workflow.workflowId,
+          nodes: mergedNodes.map((node) => ({
+            nodeId: node.nodeId,
+            taskIds: [node.taskId, ...node.attemptTaskIds].filter(
+              (id): id is string => typeof id === 'string' && id.length > 0,
+            ),
+            worktreePaths: node.worktree?.worktreePath ? [node.worktree.worktreePath] : [],
+          })),
+          strategy,
+          ...(res.mergeCommitSha ? { commitSha: res.mergeCommitSha } : {}),
+          mergedAt,
+          snapshotTaskIds: snapshotInfo.snapshotSavedTaskIds,
+        });
+        workflow.mergeState = 'merged';
+        workflow.mergeStrategy = strategy;
+        if (res.mergeCommitSha) {
+          workflow.mergeCommitSha = res.mergeCommitSha;
+        } else {
+          delete workflow.mergeCommitSha;
+        }
+        workflow.mergedChangedFiles = structuredClone(res.changedFiles);
+        workflow.mergedStatText = res.statText ?? '';
+        workflow.mergedAt = mergedAt;
         delete workflow.stagingWorktree;
       } else if (res.conflict) {
         workflow.mergeState = 'conflict';
@@ -2784,6 +2969,7 @@ export class WorkflowEngine {
     workflow.updatedAt = Date.now();
     await this.save();
 
+    const diffStat = formatDiffStatSummary(res.changedFiles, res.statText);
     return {
       ok: res.ok,
       dryRun: res.dryRun,
@@ -2792,10 +2978,18 @@ export class WorkflowEngine {
       workflowId: workflow.workflowId,
       nodeIds,
       changedFiles: res.changedFiles,
+      ...(diffStat ? { diffStat } : {}),
       conflictMatrix: res.conflictMatrix,
       ...(res.verifyPassed !== undefined ? { verifyPassed: res.verifyPassed } : {}),
       ...(res.verifyExitCode !== undefined ? { verifyExitCode: res.verifyExitCode } : {}),
       ...(res.verifyOutput !== undefined ? { verifyOutput: res.verifyOutput } : {}),
+      ...(res.merged && workflow.mergeStrategy
+        ? { mergeStrategy: workflow.mergeStrategy }
+        : {}),
+      ...(res.merged && workflow.mergeCommitSha
+        ? { mergeCommitSha: workflow.mergeCommitSha }
+        : {}),
+      ...(res.statText !== undefined ? { statText: res.statText } : {}),
       ...(res.stagingWorktree ? { stagingWorktree: res.stagingWorktree } : {}),
       ...(res.note ? { note: res.note } : {}),
       ...(res.error ? { error: res.error } : {}),

@@ -24,21 +24,30 @@ import {
   buildQuotaUpdatePayload,
   buildSchedulingUpdatePayload,
   collectFormFields,
+  focusDiffFileInState,
   isAttentionTask,
   isAttentionWorkflow,
   isTerminalTaskStatus,
   isTerminalWorkflowStatus,
+  openDiffReviewSession,
+  pruneExpandedFileListKeys,
   renderAgentsTabView,
   renderBatchApprovalBar,
   renderBoardToolbar,
+  renderDiffReviewModal,
   renderHeaderView,
   renderHostReasoningSelectContent,
   renderTaskCard as renderTaskCardView,
   renderWorkflowCards,
+  resolveTaskFileBasePath,
   taskHasActiveWorktree,
   workflowHasUnmergedWorktrees,
 } from './workflows-view.js';
-import type { BoardFilter, WorkflowsViewOptions } from './workflows-view.js';
+import type {
+  BoardFilter,
+  DiffReviewModalState,
+  WorkflowsViewOptions,
+} from './workflows-view.js';
 import { computePollDelayMs, patchElementHtml } from './dom-patch.js';
 
 type WebBridgeInitialTab = 'workers' | 'agents' | 'usage';
@@ -87,7 +96,7 @@ let inFlightPoll = false;
 let pollTimer: number | undefined;
 let toastTimer: number | undefined;
 let toastMessage: { text: string; isError?: boolean } | undefined;
-let diffModal: { taskId: string; diff: DiffSummary; worktreePath?: string } | undefined;
+let diffModal: DiffReviewModalState | undefined;
 let artifactModal: { taskId: string; artifactId: string } | undefined;
 let showAgentForm = false;
 let editingAgentId: string | undefined;
@@ -106,6 +115,8 @@ const expandedTaskIds = new Set<string>();
 const collapsedTaskIds = new Set<string>();
 const expandedWorkflowIds = new Set<string>();
 const collapsedWorkflowIds = new Set<string>();
+const expandedFileListKeys = new Set<string>();
+const fileDiffCache = new Map<string, DiffSummary>();
 export const MAX_TASK_DETAIL_CACHE_ENTRIES = 64;
 const taskDetailCache = new Map<string, TaskRecord>();
 const loadingTaskDetailIds = new Set<string>();
@@ -727,6 +738,70 @@ async function openFileInPane(absPath: string): Promise<void> {
   );
 }
 
+function findTaskForDiff(taskId: string): TaskRecord | undefined {
+  const fromState = currentState?.tasks.find((task) => task.taskId === taskId);
+  if (fromState && fromState.detailLoaded === false) {
+    return mergeTaskWithCachedDetail(fromState);
+  }
+  if (fromState) return fromState;
+  return taskDetailCache.get(taskId);
+}
+
+async function fetchTaskDiff(args: {
+  taskId: string;
+  file?: string;
+  maxChars?: number;
+}): Promise<{ diff: DiffSummary; worktree?: TaskRecord['worktree'] } | undefined> {
+  const maxChars = args.maxChars ?? (args.file !== undefined ? 60000 : undefined);
+  const sc = await callServer('app_get_task_diff', {
+    taskId: args.taskId,
+    ...(args.file !== undefined ? { file: args.file } : {}),
+    ...(maxChars !== undefined ? { maxChars } : {}),
+  });
+  if (!sc || !sc.diff || typeof sc.diff !== 'object') return undefined;
+  const worktree =
+    sc.worktree && typeof sc.worktree === 'object'
+      ? (sc.worktree as TaskRecord['worktree'])
+      : undefined;
+  return { diff: sc.diff as DiffSummary, ...(worktree ? { worktree } : {}) };
+}
+
+function resolveDiffModalBasePath(state: DiffReviewModalState): string {
+  const task = findTaskForDiff(state.taskId);
+  if (task) return resolveTaskFileBasePath(task);
+  if (state.worktree) return state.worktree.repoRoot || state.worktree.worktreePath;
+  return '';
+}
+
+async function openDiffReviewModal(taskId: string, file?: string): Promise<void> {
+  const task = findTaskForDiff(taskId);
+  const state = await openDiffReviewSession(taskId, {
+    ...(file ? { file } : {}),
+    knownFiles: task?.diffSummary?.changedFiles ?? [],
+    ...(task?.worktree ? { worktree: task.worktree } : {}),
+    cache: fileDiffCache,
+    fetchDiff: fetchTaskDiff,
+    onOverview: (overviewState) => {
+      diffModal = overviewState;
+      render();
+    },
+  });
+  diffModal = state;
+  render();
+}
+
+async function selectDiffFile(file?: string): Promise<void> {
+  const state = diffModal;
+  if (!state) return;
+  const promise = focusDiffFileInState(state, file, {
+    cache: fileDiffCache,
+    fetchDiff: fetchTaskDiff,
+  });
+  render();
+  await promise;
+  if (diffModal === state) render();
+}
+
 function renderPendingApprovals(approvals: PendingApproval[]): string {
   if (approvals.length === 0) return '';
   return `
@@ -857,6 +932,7 @@ function renderWorkersTab(state: DashboardState): string {
     selectedNode: selectedWorkflowNode,
     expandedWorkflowIds,
     collapsedWorkflowIds,
+    expandedFileListKeys,
     confirmDeleteWorkflowId,
   };
 
@@ -875,6 +951,7 @@ function renderWorkersTab(state: DashboardState): string {
       confirmDelete: confirmDeleteTaskId === task.taskId,
       detailLoading: loadingTaskDetailIds.has(task.taskId),
       artifactDataUrls: artifactDataUrlCache,
+      expandedFileListKeys,
     });
   };
 
@@ -1337,23 +1414,11 @@ function renderExportModal(): string {
 
 function renderDiffModal(): string {
   if (!diffModal) return '';
-  return `
-    <div class="ac-modal-backdrop" id="diff-backdrop">
-      <div class="ac-modal">
-        <div class="ac-card-row">
-          <div>
-            <strong>变更 Diff 审查 · ${escapeHtml(diffModal.taskId)}</strong>
-            ${diffModal.worktreePath ? `<div class="ac-muted ac-mono">${escapeHtml(diffModal.worktreePath)}</div>` : ''}
-          </div>
-          <button class="ac-btn ac-btn--sm" data-action="close-diff">关闭</button>
-        </div>
-        <div class="ac-muted ac-mono">${escapeHtml(diffModal.diff.statText)}</div>
-        <div class="ac-modal-body">
-          <pre class="ac-pre" style="max-height:none;">${escapeHtml(diffModal.diff.diffPreview || '(无文本差异)')}</pre>
-        </div>
-      </div>
-    </div>
-  `;
+  const basePath = resolveDiffModalBasePath(diffModal);
+  return renderDiffReviewModal(diffModal, {
+    basePath,
+    worktreePath: basePath,
+  });
 }
 
 function renderArtifactModal(): string {
@@ -1574,6 +1639,13 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
 }
 
 function pruneDeletedState(removedTaskIds?: unknown, removedWorkflowIds?: unknown): void {
+  const removedTaskIdList = Array.isArray(removedTaskIds)
+    ? removedTaskIds.filter((entry): entry is string => typeof entry === 'string')
+    : [];
+  const removedWorkflowIdList = Array.isArray(removedWorkflowIds)
+    ? removedWorkflowIds.filter((entry): entry is string => typeof entry === 'string')
+    : [];
+  pruneExpandedFileListKeys(expandedFileListKeys, removedTaskIdList, removedWorkflowIdList);
   if (Array.isArray(removedTaskIds)) {
     for (const entry of removedTaskIds) {
       if (typeof entry !== 'string') continue;
@@ -1581,10 +1653,14 @@ function pruneDeletedState(removedTaskIds?: unknown, removedWorkflowIds?: unknow
       collapsedTaskIds.delete(entry);
       taskDetailCache.delete(entry);
       loadingTaskDetailIds.delete(entry);
+      for (const key of [...fileDiffCache.keys()]) {
+        if (key.startsWith(`${entry}\u0000`)) fileDiffCache.delete(key);
+      }
       for (const key of [...artifactDataUrlCache.keys()]) {
         if (key.startsWith(`${entry}:`)) artifactDataUrlCache.delete(key);
       }
       if (artifactModal?.taskId === entry) artifactModal = undefined;
+      if (diffModal?.taskId === entry) diffModal = undefined;
       if (confirmDeleteTaskId === entry) confirmDeleteTaskId = undefined;
     }
   }
@@ -1610,8 +1686,12 @@ async function deleteTaskRecord(taskId: string, discardWorktree: boolean): Promi
     if (!sc) return;
     expandedTaskIds.delete(taskId);
     collapsedTaskIds.delete(taskId);
+    expandedFileListKeys.delete(`task:${taskId}`);
     taskDetailCache.delete(taskId);
     loadingTaskDetailIds.delete(taskId);
+    for (const key of [...fileDiffCache.keys()]) {
+      if (key.startsWith(`${taskId}\u0000`)) fileDiffCache.delete(key);
+    }
     await applyMutationState(sc);
     const deleted = sc.deleted !== false;
     setToast(deleted ? '已删除任务记录' : `任务 ${taskId} 未被删除`, !deleted);
@@ -2035,6 +2115,22 @@ document.addEventListener('click', (event) => {
     render();
     return;
   }
+  if (action === 'select-diff-file') {
+    const file = target.dataset.file || undefined;
+    void selectDiffFile(file);
+    return;
+  }
+  if (action === 'toggle-file-list') {
+    const fileListKey = target.dataset.fileListKey ?? '';
+    if (!fileListKey) return;
+    if (expandedFileListKeys.has(fileListKey)) {
+      expandedFileListKeys.delete(fileListKey);
+    } else {
+      expandedFileListKeys.add(fileListKey);
+    }
+    render();
+    return;
+  }
   if (action === 'close-export') {
     exportModal = undefined;
     render();
@@ -2376,17 +2472,10 @@ document.addEventListener('click', (event) => {
   }
 
   if (action === 'view-diff') {
+    const file = target.dataset.file || undefined;
+    if (!id) return;
     void runAction(async () => {
-      const sc = await callServer('app_get_task_diff', { taskId: id });
-      if (sc && sc.diff) {
-        const wt = sc.worktree as { worktreePath?: string } | undefined;
-        diffModal = {
-          taskId: id,
-          diff: sc.diff as DiffSummary,
-          worktreePath: wt?.worktreePath,
-        };
-        render();
-      }
+      await openDiffReviewModal(id, file);
     });
     return;
   }
@@ -2626,10 +2715,18 @@ document.addEventListener('click', (event) => {
 document.addEventListener('input', (event) => {
   clearFormErrorFromEventTarget(event.target);
   const el = event.target as HTMLInputElement | null;
-  if (!el || el.id !== 'agent-search-input') return;
-  if (agentSearchQuery === el.value) return;
-  agentSearchQuery = el.value;
-  render();
+  if (!el) return;
+  if (el.id === 'agent-search-input') {
+    if (agentSearchQuery === el.value) return;
+    agentSearchQuery = el.value;
+    render();
+    return;
+  }
+  if (el.id === 'diff-file-filter') {
+    if (!diffModal || diffModal.filter === el.value) return;
+    diffModal.filter = el.value;
+    render();
+  }
 });
 
 document.addEventListener(

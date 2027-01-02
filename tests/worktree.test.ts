@@ -90,6 +90,36 @@ describe('worktree manager', () => {
     expect(newMain).toBe('export const x = 42;\n');
   });
 
+  it('flags >300-line untracked file truncation in overview and returns full untracked file diff for single-file queries', async () => {
+    const { repoDir, worktreeBase } = await initRepoWithCommit();
+    const wt = await createWorktree(repoDir, 'task-untracked-long', worktreeBase);
+
+    const lines = Array.from({ length: 350 }, (_, idx) => `line-${idx + 1}`);
+    const content = `${lines.join('\n')}\n`;
+    await writeFile(path.join(wt.worktreePath, 'long-untracked.txt'), content, 'utf8');
+    const expectedOmitted = lines.length - 300;
+
+    // Multi-file overview: first 300 lines + exact omission marker + truncated=true
+    const overview = await inspectWorktreeDiff(wt.worktreePath, { baseSha: wt.baseSha });
+    expect(overview.truncated).toBe(true);
+    expect(overview.diffPreview).toContain('+line-1\n');
+    expect(overview.diffPreview).toContain(`... [+${expectedOmitted} more lines]`);
+    expect(overview.diffPreview).not.toContain('+line-350');
+
+    // Single-file query: all lines returned without the 300-line preview cut
+    const single = await inspectWorktreeDiff(wt.worktreePath, {
+      baseSha: wt.baseSha,
+      file: 'long-untracked.txt',
+    });
+    expect(single.truncated).toBe(false);
+    expect(single.diffPreview).toContain('+line-1\n');
+    expect(single.diffPreview).toContain('+line-350');
+    expect(single.diffPreview).not.toContain('more lines]');
+    expect(single.changedFiles.map((f) => f.path)).toEqual(['long-untracked.txt']);
+
+    await removeWorktree(wt);
+  });
+
   it('preserves worktree and leaves main repo untouched on conflict with structured conflictFiles', async () => {
     const { repoDir, worktreeBase } = await initRepoWithCommit();
     const wt = await createWorktree(repoDir, 'task-conflict', worktreeBase);

@@ -32,6 +32,7 @@ import { TaskManager } from '../src/server/tasks/manager.js';
 import { TaskStore } from '../src/server/tasks/task-store.js';
 import { UsageLedger } from '../src/server/usage/ledger.js';
 import { WorkflowEngine } from '../src/server/workflows/engine.js';
+import { formatDiffStatSummary } from '../src/shared/diff-stat.js';
 import type { AgentConfig } from '../src/shared/types.js';
 
 const execFileAsync = promisify(execFile);
@@ -143,6 +144,14 @@ class CompactTestAdapter implements ExternalAgentAdapter {
       await writeFile(path.join(request.cwd, 'wf-a.txt'), 'workflow A\n', 'utf8');
     } else if (request.prompt.includes('WRITE_MERGE')) {
       await writeFile(path.join(request.cwd, 'merged.ts'), 'export const merged = 1;\n', 'utf8');
+    } else if (request.prompt.includes('MANY_FILES')) {
+      for (let index = 1; index <= 42; index += 1) {
+        await writeFile(
+          path.join(request.cwd, `many-${String(index).padStart(2, '0')}.txt`),
+          `file ${index}\n`,
+          'utf8',
+        );
+      }
     }
 
     return {
@@ -613,7 +622,13 @@ describe('Consolidated compact tools (manage_task, manage_worktree, manage_workf
       arguments: { action: 'merge', taskId, strategy: 'apply' },
     })) as unknown as ToolCallResult;
     expect(mergeTaskRes.isError).not.toBe(true);
-    expect((mergeTaskRes.structuredContent as { merged: boolean }).merged).toBe(true);
+    const mergeTaskSc = mergeTaskRes.structuredContent as {
+      merged: boolean;
+      diffStat?: string;
+    };
+    expect(mergeTaskSc.merged).toBe(true);
+    expect(mergeTaskSc.diffStat).toMatch(/^\d+ file\(s\) changed, \+\d+ \/ -\d+$/);
+    expect(getResponseText(mergeTaskRes)).toContain('DiffStat:');
     expect(await readFile(path.join(repoDir, 'merged.ts'), 'utf8')).toBe('export const merged = 1;\n');
 
     // Workflow merge via manage_workflow(action="merge")
@@ -655,11 +670,72 @@ describe('Consolidated compact tools (manage_task, manage_worktree, manage_workf
       arguments: { workflowId, action: 'merge', dryRun: false, strategy: 'apply' },
     })) as unknown as ToolCallResult;
     expect(wfMerged.isError).not.toBe(true);
-    expect((wfMerged.structuredContent as { ok: boolean; merged: boolean })).toMatchObject({
+    const wfMergedSc = wfMerged.structuredContent as {
+      ok: boolean;
+      merged: boolean;
+      diffStat?: string;
+    };
+    expect(wfMergedSc).toMatchObject({
       ok: true,
       merged: true,
     });
+    expect(wfMergedSc.diffStat).toMatch(/^\d+ file\(s\) changed, \+\d+ \/ -\d+$/);
+    expect(getResponseText(wfMerged)).toContain('DiffStat:');
     expect(await readFile(path.join(repoDir, 'wf-a.txt'), 'utf8')).toBe('workflow A\n');
+  });
+
+  it('emits single-line DiffStat for non-truncated terminal tasks and folds >30 changedFiles in model text', async () => {
+    const { client, repoDir } = await createCompactHarness({ autoWorktree: true });
+    const completed = (await client.callTool({
+      name: 'dispatch_task',
+      arguments: { prompt: 'WRITE_MERGE', cwd: repoDir, waitMs: 10_000 },
+    })) as unknown as ToolCallResult;
+    expect(completed.isError).not.toBe(true);
+    const completedSc = completed.structuredContent as {
+      status: string;
+      changedFiles?: Array<{ path: string }>;
+      diffStat?: string;
+    };
+    expect(completedSc.status).toBe('completed');
+    expect(completedSc.changedFiles?.map((file) => file.path)).toContain('merged.ts');
+    expect(completedSc.diffStat).toMatch(/^\d+ file\(s\) changed, \+\d+ \/ -\d+$/);
+    const completedText = getResponseText(completed);
+    expect(completedText).toContain('Changed files (1):');
+    expect(completedText).toMatch(/DiffStat: \d+ file\(s\) changed, \+\d+ \/ -\d+/);
+    expect(completedText).not.toContain('output truncated');
+
+    const many = (await client.callTool({
+      name: 'dispatch_task',
+      arguments: { prompt: 'MANY_FILES', cwd: repoDir, waitMs: 10_000 },
+    })) as unknown as ToolCallResult;
+    expect(many.isError).not.toBe(true);
+    const manySc = many.structuredContent as {
+      status: string;
+      changedFiles?: Array<{ path: string }>;
+      diffStat?: string;
+    };
+    expect(manySc.status).toBe('completed');
+    expect(manySc.changedFiles).toHaveLength(42);
+    expect(manySc.diffStat).toBe('42 file(s) changed, +0 / -0');
+    const manyText = getResponseText(many);
+    const changedLine = manyText.split('\n').find((line) => line.startsWith('Changed files (42):'));
+    expect(changedLine).toBeDefined();
+    expect(changedLine).toContain('... (+12 more)');
+    expect(changedLine?.match(/many-\d+\.txt/g)).toHaveLength(30);
+    expect(changedLine).not.toContain('many-31.txt');
+    expect(manyText).toContain('DiffStat: 42 file(s) changed, +0 / -0');
+
+    // Direct helper checks for insertion/deletion extraction from git --stat.
+    expect(
+      formatDiffStatSummary(
+        [
+          { path: 'a.ts', status: 'modified' },
+          { path: 'b.ts', status: 'added' },
+        ],
+        ' a.ts | 2 +-\n b.ts | 3 +++\n 2 files changed, 4 insertions(+), 1 deletion(-)',
+      ),
+    ).toBe('2 file(s) changed, +4 / -1');
+    expect(formatDiffStatSummary([], 'No changes.')).toBeUndefined();
   });
 });
 

@@ -85,11 +85,14 @@ export interface AtomicStagingMergeResult {
   dryRun: boolean;
   merged: boolean;
   conflict?: boolean;
+  strategy?: 'apply' | 'merge_commit';
   changedFiles: ChangedFileEntry[];
   conflictMatrix: ConflictMatrixResult;
   verifyPassed?: boolean;
   verifyExitCode?: number;
   verifyOutput?: string;
+  statText?: string;
+  mergeCommitSha?: string;
   stagingWorktree?: WorktreeInfo;
   note?: string;
   error?: string;
@@ -299,7 +302,7 @@ async function checkPatchAgainstRepo(
   };
 }
 
-async function cleanupWorktree(info: WorktreeInfo): Promise<void> {
+export async function cleanupWorktree(info: WorktreeInfo): Promise<void> {
   await removeWorktree(info);
   if (existsSync(info.worktreePath)) {
     await rm(info.worktreePath, { recursive: true, force: true }).catch(() => undefined);
@@ -1061,12 +1064,14 @@ export async function atomicStagingMerge(
   }
 
   let changedFiles: ChangedFileEntry[] = [];
+  let statText = '';
   try {
     const stagedDiff = await inspectWorktreeDiff(stagingPath, {
       baseSha: stagingBaseSha,
       maxChars: 2000,
     });
     changedFiles = stagedDiff.changedFiles;
+    statText = stagedDiff.statText;
   } catch {
     // Diff metadata is best-effort; landing still proceeds based on the git patch.
   }
@@ -1104,6 +1109,7 @@ export async function atomicStagingMerge(
       ? { verifyPassed, verifyExitCode: verifyExitCode ?? 0, verifyOutput: verifyOutput ?? '' }
       : {};
 
+  let mergeCommitSha: string | undefined;
   if (strategy === 'merge_commit') {
     const mergeResult = await runGitSafe(
       [
@@ -1135,6 +1141,10 @@ export async function atomicStagingMerge(
         stagingWorktree: staging,
         error: `Failed to merge staging branch ${staging.branch} into ${repoRoot}; main workspace restored and staging worktree preserved.${detail ? `\n${detail}` : ''}`,
       };
+    }
+    const headResult = await runGitSafe(['rev-parse', 'HEAD'], repoRoot);
+    if (headResult.code === 0) {
+      mergeCommitSha = headResult.stdout.trim() || undefined;
     }
   } else {
     const patch = await runGitBuffer(
@@ -1195,9 +1205,12 @@ export async function atomicStagingMerge(
     dryRun: false,
     merged: true,
     conflict: false,
+    strategy,
     changedFiles,
     conflictMatrix,
     ...verifyFields,
+    ...(statText ? { statText } : {}),
+    ...(mergeCommitSha ? { mergeCommitSha } : {}),
     note:
       strategy === 'merge_commit'
         ? `Merged staging branch ${staging.branch} into ${repoRoot} via merge commit; staging and source worktrees cleaned up.`

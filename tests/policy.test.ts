@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -25,6 +26,124 @@ describe('isPathInsideRoot', () => {
     expect(isPathInsideRoot(WORKSPACE, path.join(WORKSPACE, '..', 'OtherRepo', 'secret.txt'))).toBe(false);
     const outside = process.platform === 'win32' ? 'C:\\Temp\\evil.txt' : '/etc/passwd';
     expect(isPathInsideRoot(WORKSPACE, outside)).toBe(false);
+  });
+});
+
+describe('symlink and junction boundary enforcement', () => {
+  it('treats a workspace junction/symlink to an external directory as outside the workspace', () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), 'ac-policy-ext-'));
+    const workspace = path.join(base, 'workspace');
+    const external = path.join(base, 'external');
+    const linkPath = path.join(workspace, 'ext-link');
+    try {
+      fs.mkdirSync(workspace, { recursive: true });
+      fs.mkdirSync(external, { recursive: true });
+      fs.writeFileSync(path.join(external, 'payload.txt'), 'outside', 'utf8');
+      fs.symlinkSync(external, linkPath, process.platform === 'win32' ? 'junction' : 'dir');
+
+      const linkedPayload = path.join(linkPath, 'payload.txt');
+      expect(isPathInsideRoot(workspace, linkedPayload)).toBe(false);
+
+      const writeRes = evaluatePermission({
+        tier: 'workspace-write',
+        workspaceRoot: workspace,
+        toolName: 'write',
+        rawInput: { path: linkedPayload },
+      });
+      expect(writeRes.action).toBe('ask');
+      expect(writeRes.riskLevel).toBe('high');
+
+      const companionRead = evaluateCompanionPermission({
+        tier: 'read-only',
+        workspaceRoot: workspace,
+        toolName: 'read_file',
+        rawInput: { path: linkedPayload },
+      });
+      expect(companionRead.action).toBe('ask');
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it('flags sensitive targets reached through an in-workspace junction/symlink', () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), 'ac-policy-sensitive-'));
+    const workspace = path.join(base, 'workspace');
+    const gitDir = path.join(workspace, '.git');
+    const aliasPath = path.join(workspace, 'safe-alias');
+    try {
+      fs.mkdirSync(path.join(gitDir, 'hooks'), { recursive: true });
+      fs.writeFileSync(path.join(gitDir, 'config'), '[core]\n', 'utf8');
+      fs.writeFileSync(path.join(gitDir, 'HEAD'), 'ref: refs/heads/main\n', 'utf8');
+      fs.writeFileSync(path.join(gitDir, 'hooks', 'pre-commit'), '#!/bin/sh\n', 'utf8');
+      fs.symlinkSync(gitDir, aliasPath, process.platform === 'win32' ? 'junction' : 'dir');
+
+      const aliasHead = path.join(aliasPath, 'HEAD');
+      const aliasHook = path.join(aliasPath, 'hooks', 'pre-commit');
+      expect(isCompanionSensitivePath(workspace, aliasHead)).toBeTruthy();
+
+      for (const target of [aliasHead, aliasHook]) {
+        const writeRes = evaluatePermission({
+          tier: 'workspace-write',
+          workspaceRoot: workspace,
+          toolName: 'write',
+          rawInput: { path: target },
+        });
+        expect(writeRes.action).toBe('ask');
+        expect(writeRes.riskLevel).toBe('high');
+
+        const companionRead = evaluateCompanionPermission({
+          tier: 'read-only',
+          workspaceRoot: workspace,
+          toolName: 'read_file',
+          rawInput: { path: target },
+        });
+        expect(companionRead.action).toBe('ask');
+        expect(companionRead.riskLevel).toBe('high');
+      }
+
+      const companionWrite = evaluateCompanionPermission({
+        tier: 'workspace-write',
+        workspaceRoot: workspace,
+        toolName: 'write_file',
+        rawInput: { path: aliasHook },
+      });
+      expect(companionWrite.action).toBe('ask');
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it('flags .env files reached through an in-workspace junction/symlink', () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), 'ac-policy-env-'));
+    const workspace = path.join(base, 'workspace');
+    const configDir = path.join(workspace, 'config');
+    const aliasPath = path.join(workspace, 'safe-config');
+    try {
+      fs.mkdirSync(configDir, { recursive: true });
+      fs.writeFileSync(path.join(configDir, '.env'), 'SECRET=1\n', 'utf8');
+      fs.symlinkSync(configDir, aliasPath, process.platform === 'win32' ? 'junction' : 'dir');
+
+      const envThroughLink = path.join(aliasPath, '.env');
+      const writeRes = evaluatePermission({
+        tier: 'workspace-write',
+        workspaceRoot: workspace,
+        toolName: 'write',
+        rawInput: { path: envThroughLink },
+      });
+      expect(writeRes.action).toBe('ask');
+      expect(writeRes.riskLevel).toBe('high');
+
+      const companionRead = evaluateCompanionPermission({
+        tier: 'read-only',
+        workspaceRoot: workspace,
+        toolName: 'read_file',
+        rawInput: { path: envThroughLink },
+      });
+      expect(companionRead.action).toBe('ask');
+      expect(companionRead.riskLevel).toBe('high');
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
   });
 });
 

@@ -1212,13 +1212,23 @@ export class CliAdapter implements ExternalAgentAdapter {
       ...(prepared.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
     });
 
+    // A child that exits before reading stdin closes the pipe; without a listener
+    // the resulting EPIPE/EOF stream error crashes the whole MCP server.
+    child.stdin?.on('error', () => undefined);
+
     this.activeProcesses.set(sessionId, child);
     this.cancelledSessions.delete(sessionId);
 
-    if (cliOptions.promptVia === 'stdin') {
-      child.stdin.write(request.prompt);
+    if (child.stdin && !child.stdin.destroyed) {
+      try {
+        if (cliOptions.promptVia === 'stdin') {
+          child.stdin.write(request.prompt);
+        }
+        child.stdin.end();
+      } catch {
+        // Ignore writes to a pipe that the child already closed.
+      }
     }
-    child.stdin.end();
 
     const state: NdjsonParseState = {
       resolvedSessionId: sessionId,

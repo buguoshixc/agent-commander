@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -16,6 +17,7 @@ import type {
   ExternalAgentAdapter,
 } from '../src/server/adapters/types.js';
 import { ConfigStore } from '../src/server/config/store.js';
+import { runGit } from '../src/server/git/worktree.js';
 import { createCommanderMcpServer } from '../src/server/mcp/server.js';
 import {
   resolveEffectiveCompanionPermission,
@@ -175,6 +177,30 @@ class ControlledAdapter implements ExternalAgentAdapter {
         stopReason: 'end_turn',
         outputText: `approval:${decision}`,
       };
+    }
+
+    if (request.prompt.includes('WRITE_HANG_TIMEOUT')) {
+      await writeFile(path.join(request.cwd, 'timeout-work.txt'), 'timeout changes\n', 'utf8');
+      return await new Promise<AdapterTurnResult>((resolve) => {
+        this.hangResolvers.set(sessionId, resolve);
+      });
+    }
+
+    if (request.prompt.includes('WRITE_HANG_CANCEL')) {
+      await writeFile(path.join(request.cwd, 'cancel-work.txt'), 'cancel changes\n', 'utf8');
+      return await new Promise<AdapterTurnResult>((resolve) => {
+        this.hangResolvers.set(sessionId, resolve);
+      });
+    }
+
+    if (request.prompt.includes('WRITE_FAIL_429')) {
+      await writeFile(path.join(request.cwd, 'rate-limit-work.txt'), 'rate limited changes\n', 'utf8');
+      throw new Error('HTTP 429 Too Many Requests: rate limit exceeded');
+    }
+
+    if (request.prompt.includes('WRITE_FAIL_ERROR')) {
+      await writeFile(path.join(request.cwd, 'error-work.txt'), 'error changes\n', 'utf8');
+      throw new Error('upstream adapter crashed unexpectedly');
     }
 
     if (request.prompt.includes('CHECK_TOOL_PERMISSION')) {
@@ -538,6 +564,119 @@ describe('TaskManager timeout ceiling, idle watchdog, and enforceSettingsPermiss
     expect(task.error).toContain('Task timed out after 80ms');
     expect(dshAdapter.cancelCalls.length).toBeGreaterThanOrEqual(1);
   });
+
+  it('captures best-effort worktree diffSummary on timeout, error/429, and cancellation', async () => {
+    const { store, manager } = await createHarness();
+    await store.updateSchedulingSettings({ rpmBackoffEnabled: false });
+    const repoDir = await makeTempDir('ac-timeout-repo-');
+    await runGit(['init'], repoDir);
+    await runGit(['config', 'user.name', 'Tester'], repoDir);
+    await runGit(['config', 'user.email', 'tester@example.com'], repoDir);
+    await runGit(['config', 'core.autocrlf', 'false'], repoDir);
+    await writeFile(path.join(repoDir, 'base.txt'), 'init\n', 'utf8');
+    await runGit(['add', '.'], repoDir);
+    await runGit(['commit', '-m', 'init'], repoDir);
+
+    const waitForChangedFile = async (
+      taskId: string,
+      expectedFile: string,
+    ): Promise<void> => {
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        const rec = manager.getTask(taskId);
+        if (rec?.diffSummary?.changedFiles.some((f) => f.path === expectedFile)) return;
+        await sleep(30);
+      }
+      const rec = manager.getTask(taskId);
+      expect(rec?.diffSummary?.changedFiles.map((f) => f.path)).toContain(expectedFile);
+    };
+
+    // 1. Timeout
+    const timeoutTask = await manager.dispatchTask({
+      prompt: 'WRITE_HANG_TIMEOUT',
+      cwd: repoDir,
+      agentId: 'dsh',
+      isolation: 'worktree',
+      timeoutMs: 250,
+      waitMs: 5000,
+    });
+    expect(timeoutTask.status).toBe('failed');
+    expect(timeoutTask.error).toContain('timed out');
+    expect(timeoutTask.diffSummary?.changedFiles.map((f) => f.path)).toContain(
+      'timeout-work.txt',
+    );
+    await waitForChangedFile(timeoutTask.taskId, 'timeout-work.txt');
+    expect(
+      manager
+        .getTask(timeoutTask.taskId)
+        ?.diffSummary?.changedFiles.map((f) => f.path),
+    ).toContain('timeout-work.txt');
+
+    // 2. 429 rate-limit error
+    const rateLimitTask = await manager.dispatchTask({
+      prompt: 'WRITE_FAIL_429',
+      cwd: repoDir,
+      agentId: 'dsh',
+      isolation: 'worktree',
+      waitMs: 5000,
+    });
+    expect(rateLimitTask.status).toBe('failed');
+    expect(rateLimitTask.diffSummary?.changedFiles.map((f) => f.path)).toContain(
+      'rate-limit-work.txt',
+    );
+    await waitForChangedFile(rateLimitTask.taskId, 'rate-limit-work.txt');
+    expect(
+      manager
+        .getTask(rateLimitTask.taskId)
+        ?.diffSummary?.changedFiles.map((f) => f.path),
+    ).toContain('rate-limit-work.txt');
+
+    // 3. Generic adapter error
+    const errorTask = await manager.dispatchTask({
+      prompt: 'WRITE_FAIL_ERROR',
+      cwd: repoDir,
+      agentId: 'dsh',
+      isolation: 'worktree',
+      waitMs: 5000,
+    });
+    expect(errorTask.status).toBe('failed');
+    expect(errorTask.diffSummary?.changedFiles.map((f) => f.path)).toContain('error-work.txt');
+    await waitForChangedFile(errorTask.taskId, 'error-work.txt');
+    expect(
+      manager
+        .getTask(errorTask.taskId)
+        ?.diffSummary?.changedFiles.map((f) => f.path),
+    ).toContain('error-work.txt');
+
+    // 4. Cancellation exposes diffSummary immediately after cancelTask resolves
+    const cancelTask = await manager.dispatchTask({
+      prompt: 'WRITE_HANG_CANCEL',
+      cwd: repoDir,
+      agentId: 'dsh',
+      isolation: 'worktree',
+      waitMs: 0,
+    });
+    const cancelWorktreePath = cancelTask.worktree!.worktreePath;
+    const deadline = Date.now() + 5000;
+    while (
+      Date.now() < deadline &&
+      !existsSync(path.join(cancelWorktreePath, 'cancel-work.txt'))
+    ) {
+      await sleep(25);
+    }
+    expect(existsSync(path.join(cancelWorktreePath, 'cancel-work.txt'))).toBe(true);
+
+    const cancelled = await manager.cancelTask(cancelTask.taskId);
+    expect(cancelled.status).toBe('cancelled');
+    expect(cancelled.diffSummary?.changedFiles.map((f) => f.path)).toContain(
+      'cancel-work.txt',
+    );
+    expect(
+      manager
+        .getTask(cancelTask.taskId)
+        ?.diffSummary?.changedFiles.map((f) => f.path),
+    ).toContain('cancel-work.txt');
+  }, 30_000);
 
   it('triggers idle watchdog on silent hang and classifies failure as timeout', async () => {
     const { workspaceDir, store, manager } = await createHarness();

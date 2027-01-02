@@ -37,6 +37,7 @@ export interface MergeWorktreeResult {
   conflict?: boolean;
   conflictFiles?: string[];
   changedFiles: ChangedFileEntry[];
+  diffStat?: string;
   mergedFiles?: string[];
   remainingFiles?: string[];
   commitSha?: string;
@@ -259,6 +260,8 @@ export async function mergeWorktree(
   if (!hasUncommitted && !hasAheadCommits) {
     const keepWorktree = Boolean(options.keepWorktree);
     const keepBranch = Boolean(options.keepBranch || strategy === 'keep_branch');
+    const noChangeCommitSha =
+      strategy === 'keep_branch' ? worktreeHeadBefore.trim() || undefined : undefined;
     if (!keepWorktree) {
       await removeWorktree(info, { keepBranch, timeoutMs });
     }
@@ -267,6 +270,7 @@ export async function mergeWorktree(
       merged: true,
       strategy,
       changedFiles: [],
+      ...(noChangeCommitSha ? { commitSha: noChangeCommitSha } : {}),
       branch: info.branch,
       branchKept: keepBranch,
       worktreeKept: keepWorktree,

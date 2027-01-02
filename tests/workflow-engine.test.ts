@@ -15,7 +15,10 @@ import type {
 } from '../src/server/adapters/types.js';
 import { ConfigStore } from '../src/server/config/store.js';
 import { TaskManager } from '../src/server/tasks/manager.js';
-import { WorkflowEngine } from '../src/server/workflows/engine.js';
+import {
+  WorkflowEngine,
+  workflowHasProtectedWorktrees,
+} from '../src/server/workflows/engine.js';
 import type {
   AgentConfig,
   AgentQuotaConfig,
@@ -383,6 +386,133 @@ describe('WorkflowEngine', () => {
       expect(existsSync(path.join(repoDir, file))).toBe(true);
     }
   }, 30_000);
+
+  it('replays upstream and integrate diffs, cleans superseded worktrees, and marks merged state across tasks and workflow', async () => {
+    const { repoDir, engine, manager } = await createHarness({
+      behavior: async ({ request, sessionId }) => {
+        if (request.prompt.includes('API_WORK')) {
+          await writeFile(path.join(request.cwd, 'api.txt'), 'api change\n', 'utf8');
+          return { sessionId, stopReason: 'end_turn', outputText: 'api done', usage: usage(5) };
+        }
+        if (request.prompt.includes('UI_WORK')) {
+          await writeFile(path.join(request.cwd, 'ui.txt'), 'ui change\n', 'utf8');
+          return { sessionId, stopReason: 'end_turn', outputText: 'ui done', usage: usage(5) };
+        }
+        if (request.prompt.includes('INTEGRATE_WORK')) {
+          await writeFile(
+            path.join(request.cwd, 'integration.txt'),
+            'integrate change\n',
+            'utf8',
+          );
+          return {
+            sessionId,
+            stopReason: 'end_turn',
+            outputText: 'integrate done',
+            usage: usage(5),
+          };
+        }
+        return { sessionId, stopReason: 'end_turn', outputText: 'unexpected', usage: usage(1) };
+      },
+    });
+
+    const wf = await engine.dispatchWorkflow({
+      cwd: repoDir,
+      nodes: [
+        { nodeId: 'api', promptTemplate: 'API_WORK', workspaceMode: 'isolated' },
+        { nodeId: 'ui', promptTemplate: 'UI_WORK', workspaceMode: 'isolated' },
+        {
+          nodeId: 'integrate',
+          dependsOn: ['api', 'ui'],
+          workspaceMode: 'integrate',
+          promptTemplate: 'INTEGRATE_WORK',
+        },
+      ],
+    });
+    const done = await engine.waitWorkflow(wf.workflowId, {
+      mode: 'all_done',
+      waitMs: 20000,
+    });
+    expect(done.status).toBe('completed');
+    const apiNode = done.nodes.find((node) => node.nodeId === 'api')!;
+    const uiNode = done.nodes.find((node) => node.nodeId === 'ui')!;
+    const integrateNode = done.nodes.find((node) => node.nodeId === 'integrate')!;
+    for (const node of [apiNode, uiNode, integrateNode]) {
+      expect(node.taskId).toBeTruthy();
+      expect(node.worktree?.worktreePath).toBeTruthy();
+      expect(existsSync(node.worktree!.worktreePath)).toBe(true);
+    }
+
+    const merge = await engine.mergeWorkflow({
+      workflowId: wf.workflowId,
+      strategy: 'merge_commit',
+    });
+    expect(merge.ok).toBe(true);
+    expect(merge.merged).toBe(true);
+    expect(merge.nodeIds).toEqual(['integrate']);
+    expect(merge.mergeStrategy).toBe('merge_commit');
+    expect(merge.mergeCommitSha).toBeTruthy();
+    expect(merge.mergeCommitSha).toBe(await git(['rev-parse', 'HEAD'], repoDir));
+
+    expect(existsSync(apiNode.worktree!.worktreePath)).toBe(false);
+    expect(existsSync(uiNode.worktree!.worktreePath)).toBe(false);
+    expect(existsSync(integrateNode.worktree!.worktreePath)).toBe(false);
+
+    const workflow = engine.getWorkflow(wf.workflowId)!;
+    expect(workflow.mergeState).toBe('merged');
+    expect(workflowHasProtectedWorktrees(workflow)).toBe(false);
+    expect(workflow.mergeStrategy).toBe('merge_commit');
+    expect(workflow.mergeCommitSha).toBe(merge.mergeCommitSha);
+    expect(workflow.mergedChangedFiles?.map((file) => file.path).sort()).toEqual([
+      'api.txt',
+      'integration.txt',
+      'ui.txt',
+    ]);
+    expect(workflow.mergedStatText).toContain('api.txt');
+    expect(workflow.mergedStatText).toContain('ui.txt');
+    expect(workflow.mergedStatText).toContain('integration.txt');
+    for (const nodeId of ['api', 'ui', 'integrate']) {
+      expect(workflow.nodes.find((node) => node.nodeId === nodeId)?.worktreeState).toBe(
+        'merged',
+      );
+    }
+
+    for (const node of [apiNode, uiNode, integrateNode]) {
+      const task = manager.getTask(node.taskId!)!;
+      expect(task.worktreeState).toBe('merged');
+      expect(task.worktree?.mergeStrategy).toBe('merge_commit');
+      expect(task.worktree?.mergeCommitSha).toBe(merge.mergeCommitSha);
+      expect(task.worktree?.mergedAt).toBeTypeOf('number');
+      expect(task.worktree?.hasPersistedDiffSnapshot).toBe(true);
+    }
+
+    const apiOverview = await manager.inspectTaskDiff(apiNode.taskId!);
+    expect(apiOverview.diff.changedFiles.map((file) => file.path)).toContain('api.txt');
+    expect(apiOverview.diff.diffPreview).toContain('+api change');
+    const apiFile = await manager.inspectTaskDiff(apiNode.taskId!, { file: 'api.txt' });
+    expect(apiFile.diff.diffPreview).toContain('+++ b/api.txt');
+    expect(apiFile.diff.diffPreview).toContain('+api change');
+
+    const uiFile = await manager.inspectTaskDiff(uiNode.taskId!, { file: 'ui.txt' });
+    expect(uiFile.diff.diffPreview).toContain('+++ b/ui.txt');
+    expect(uiFile.diff.diffPreview).toContain('+ui change');
+
+    const integrateOverview = await manager.inspectTaskDiff(integrateNode.taskId!);
+    expect(integrateOverview.diff.changedFiles.map((file) => file.path)).toContain(
+      'integration.txt',
+    );
+    expect(integrateOverview.diff.diffPreview).toContain('+integrate change');
+    const integrateFile = await manager.inspectTaskDiff(integrateNode.taskId!, {
+      file: 'integration.txt',
+    });
+    expect(integrateFile.diff.diffPreview).toContain('+++ b/integration.txt');
+    expect(integrateFile.diff.diffPreview).toContain('+integrate change');
+
+    expect(await readFile(path.join(repoDir, 'api.txt'), 'utf8')).toBe('api change\n');
+    expect(await readFile(path.join(repoDir, 'ui.txt'), 'utf8')).toBe('ui change\n');
+    expect(await readFile(path.join(repoDir, 'integration.txt'), 'utf8')).toBe(
+      'integrate change\n',
+    );
+  }, 45_000);
 
   it('supports dynamic add_nodes, explicit gates with approve_gate continuation, and status aggregation', async () => {
     const { repoDir, engine } = await createHarness({

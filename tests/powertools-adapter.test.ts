@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1722,9 +1722,10 @@ console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 200,
     expect(filteredStats.ledgerCount).toBe(2);
     expect(filteredStats.byAgent).toHaveLength(1);
 
+    const emptyCommanderDir = path.join(tempDir, 'usage-actions-no-commander');
     const exportJson = await runExportAction(
       { format: 'json', range: 'all' },
-      { dataDir: actionDir },
+      { dataDir: actionDir, agentCommanderDataDir: emptyCommanderDir },
     );
     const exported = JSON.parse(exportJson) as UsageLedgerEntry[];
     expect(exported).toHaveLength(3);
@@ -1732,19 +1733,20 @@ console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 200,
     const exportDshJson = JSON.parse(
       await runExportAction(
         { format: 'json', range: 'all', agentId: 'dsh' },
-        { dataDir: actionDir },
+        { dataDir: actionDir, agentCommanderDataDir: emptyCommanderDir },
       ),
     ) as UsageLedgerEntry[];
     expect(exportDshJson).toHaveLength(2);
     const exportCsv = await runExportAction(
       { format: 'csv', range: 'all' },
-      { dataDir: actionDir },
+      { dataDir: actionDir, agentCommanderDataDir: emptyCommanderDir },
     );
     const csvLines = exportCsv.split(/\r?\n/);
     expect(csvLines[0]).toContain('id,taskId,sessionId,agentId');
     expect(csvLines).toHaveLength(4);
     expect(csvLines.some((line) => line.includes('led_a1'))).toBe(true);
     expect(csvLines.some((line) => line.includes('claude-acp'))).toBe(true);
+    expect(existsSync(emptyCommanderDir)).toBe(false);
 
     const statsAbsentDir = path.join(tempDir, 'usage-absent');
     const emptyStats = await runStatsAction(
@@ -1774,6 +1776,79 @@ console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 200,
       remaining: 0,
     });
     expect(existsSync(absentDir)).toBe(false);
+  });
+
+  it('merges companion and primary commander ledgers in export without writing to commanderDataDir', async () => {
+    const fixedNow = Date.now();
+    const companionExportDir = path.join(tempDir, 'usage-export-companion');
+    const commanderExportDir = path.join(tempDir, 'usage-export-commander');
+    await writeLedgerLines(companionExportDir, [
+      makeQuotaEntry({
+        id: 'led_export_companion',
+        agentId: 'dsh',
+        agentName: 'DSH',
+        timestamp: fixedNow - 2000,
+        totalTokens: 120,
+      }),
+    ]);
+    await writeLedgerLines(commanderExportDir, [
+      makeQuotaEntry({
+        id: 'led_export_commander',
+        agentId: 'claude-acp',
+        agentName: 'Claude',
+        timestamp: fixedNow - 1000,
+        totalTokens: 240,
+      }),
+    ]);
+
+    const snapshotDir = async (
+      dir: string,
+    ): Promise<Array<{ path: string; mtimeMs: number; size: number; content: string }>> => {
+      const entries: Array<{ path: string; mtimeMs: number; size: number; content: string }> = [];
+      const walk = async (current: string): Promise<void> => {
+        const items = await readdir(current, { withFileTypes: true });
+        items.sort((a, b) => a.name.localeCompare(b.name));
+        for (const item of items) {
+          const fullPath = path.join(current, item.name);
+          if (item.isDirectory()) {
+            await walk(fullPath);
+            continue;
+          }
+          const info = await stat(fullPath);
+          entries.push({
+            path: path.relative(dir, fullPath),
+            mtimeMs: info.mtimeMs,
+            size: info.size,
+            content: await readFile(fullPath, 'utf8'),
+          });
+        }
+      };
+      await walk(dir);
+      return entries;
+    };
+
+    const before = await snapshotDir(commanderExportDir);
+    expect(before.map((entry) => entry.path)).toEqual(['usage-ledger.jsonl']);
+
+    const exportJson = await runExportAction(
+      { format: 'json', range: 'all' },
+      { dataDir: companionExportDir, agentCommanderDataDir: commanderExportDir },
+    );
+    const exported = JSON.parse(exportJson) as UsageLedgerEntry[];
+    expect(exported.map((entry) => entry.id).sort()).toEqual([
+      'led_export_commander',
+      'led_export_companion',
+    ]);
+
+    const exportCsv = await runExportAction(
+      { format: 'csv', range: 'all' },
+      { dataDir: companionExportDir, agentCommanderDataDir: commanderExportDir },
+    );
+    expect(exportCsv).toContain('led_export_companion');
+    expect(exportCsv).toContain('led_export_commander');
+
+    const after = await snapshotDir(commanderExportDir);
+    expect(after).toEqual(before);
   });
 
   it('loads read-only catalog from config.json (preferring over settings.json) and upgrades legacy gemini-cli', async () => {

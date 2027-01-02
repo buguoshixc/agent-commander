@@ -58,5 +58,10 @@ For 2–4 simple independent tasks without downstream dependencies:
    - For workflows: run `manage_workflow({ workflowId, action: "merge", dryRun: true })` to inspect `conflictMatrix`, review diffs, then ask the user before `dryRun: false`.
    - For standalone tasks: inspect each task with `manage_worktree({ action: "diff", taskId })` and `manage_worktree({ action: "preflight", taskIds })`, then merge sequentially after user confirmation.
 
+### Landing, Review & Reporting Rules
+- **Never replay diffs via native edit tools**: Strictly never use the built-in `edit_file` / `write_file` (or equivalent native file-edit tools) to manually replay an external Worker's diff; always land changes through Agent Commander merge.
+- **Default `strategy="apply"` without auto-commit**: After landing changes into the main workspace (default `strategy="apply"`), unless the user explicitly asks to commit, do NOT run `git commit` or `git push`; keep the merged edits uncommitted in the main workspace so the user can review file-by-file in the IDE's native Git Review / Source Control view.
+- **Aggregated change summary**: When reporting completion, always provide the aggregated `diffStat` (changed file count and `+added / -deleted` lines) together with pointers to the Agent Commander Panel Diff Reviewer and native Git Review / Source Control.
+
 ## 5. Returning to Native Internal `/swarm`
 Only use Antigravity's native `swarm` tool if the user explicitly disables **接管原生 /swarm** (`interceptNativeSwarm: false`) or Commander Mode (`commanderEnabled: false`) in Agent Commander settings.

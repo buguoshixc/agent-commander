@@ -485,6 +485,9 @@ export class AcpClientManager {
         env: prepared.env,
         ...(prepared.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       });
+      // Guard against unhandled EPIPE/EOF errors when the ACP child exits early
+      // while a JSON-RPC frame is still being flushed to stdin.
+      child.stdin?.on('error', () => undefined);
       this.child = child;
 
       const stderrDecoder = new StringDecoder('utf8');
@@ -817,7 +820,9 @@ export class AcpClientManager {
     }
     if (child) {
       try {
-        child.stdin.end();
+        if (child.stdin && !child.stdin.destroyed) {
+          child.stdin.end();
+        }
       } catch {
         // ignore
       }
