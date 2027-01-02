@@ -590,5 +590,6 @@ describe('multi-host landing, review, and reporting rules sync', () => {
     expect(bytes).toBeLessThanOrEqual(2880);
     expect(Math.round(bytes / 4)).toBeLessThanOrEqual(720);
     expect(bytes).toBeLessThanOrEqual(2860);
+    expect(agentsMd.replace(/\r?\n/g, '\r\n').length).toBeLessThan(2500);
   });
 });

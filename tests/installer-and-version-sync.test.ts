@@ -212,4 +212,53 @@ describe('antigravity plugin installer runtime whitelist', () => {
     expect(existsSync(path.join(targetDir, 'data', 'keep.txt'))).toBe(true);
     expect(existsSync(path.join(targetDir, 'plugin.json'))).toBe(true);
   });
+
+  it('imports and runs a CRLF copy of the installer (windows-latest checkout)', async () => {
+    const tempRoot = await makeTempDir('ac-antigravity-install-crlf-');
+    const crlfScriptPath = path.join(tempRoot, 'install-plugin.crlf.mjs');
+    const source = await readFile(path.join(ROOT_DIR, 'scripts', 'install-plugin.mjs'), 'utf8');
+    const crlfSource = source.replace(/\r\n?/g, '\n').replace(/\n/g, '\r\n');
+    expect(crlfSource).toContain('\r\n');
+    await writeFile(crlfScriptPath, crlfSource, 'utf8');
+
+    const installerModule = (await import(pathToFileURL(crlfScriptPath).href)) as {
+      installPlugin: (options?: {
+        rootDir?: string;
+        pluginSrcDir?: string;
+        distSrcDir?: string;
+        targetDir?: string;
+      }) => Promise<string>;
+    };
+
+    const sourceRoot = path.join(tempRoot, 'source');
+    await mkdir(path.join(sourceRoot, 'plugin'), { recursive: true });
+    await writeFile(
+      path.join(sourceRoot, 'plugin', 'plugin.json'),
+      '{"name":"agent-commander"}\r\n',
+      'utf8',
+    );
+    const sourceDist = path.join(sourceRoot, 'dist');
+    for (const dir of ['server', 'ui', 'hooks']) {
+      await mkdir(path.join(sourceDist, dir), { recursive: true });
+    }
+    await writeFile(path.join(sourceDist, 'server', 'index.mjs'), '// runtime server\r\n', 'utf8');
+    await writeFile(
+      path.join(sourceDist, 'ui', 'commander.html'),
+      '<!doctype html>\r\n',
+      'utf8',
+    );
+    await writeFile(
+      path.join(sourceDist, 'hooks', 'swarm-guard.mjs'),
+      '// runtime guard\r\n',
+      'utf8',
+    );
+
+    const targetDir = path.join(tempRoot, 'target');
+    await expect(
+      installerModule.installPlugin({ rootDir: sourceRoot, targetDir }),
+    ).resolves.toBe(targetDir);
+    expect(await readFile(path.join(targetDir, 'dist', 'server', 'index.mjs'), 'utf8')).toBe(
+      '// runtime server\r\n',
+    );
+  });
 });
